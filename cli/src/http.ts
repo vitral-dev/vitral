@@ -57,25 +57,30 @@ export function requestHeaders(token: string, body: string): Record<string, stri
 
 export interface FunctionInfo {
   name: string;
-  /** The unit that registered it. Always `"app"` for now. */
+  /** The unit that registered it: `"app"`, or the name of the component that declared it. */
   unit: string;
   kind: string;
   visibility: string;
   access: string | null;
 }
 
-/** The project's own unit: the bundled scenes. The only unit the engine accepts for now. */
+/** The project's own unit: the bundled scenes. Every other unit is a component. */
 export const APP_UNIT = "app";
 
-/** One unit of a deploy: a name and its scene script. */
+/**
+ * One unit of a deploy: a name and its scene script. A component unit also carries its manifest
+ * (`vitral.component.json`); the app unit never does.
+ */
 export interface DeployUnit {
   name: string;
   js: string;
+  manifest?: Record<string, unknown>;
 }
 
 /**
  * The body of `POST /admin/deploy` and `POST /admin/codegen`: a list of units. The CLI sends the
- * app unit alone (components are not supported yet). The engine refuses the old `{ js }` body.
+ * app unit alone for now (installing components is a later CLI change).
+ * The engine refuses the old `{ js }` body.
  */
 export function deployBody(js: string): { units: DeployUnit[] } {
   return { units: [{ name: APP_UNIT, js }] };

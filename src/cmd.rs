@@ -139,6 +139,11 @@ pub enum Cmd {
         name: String,
         args: Value,
     },
+    /// The declarations that follow belong to this unit (a deploy with components; see
+    /// `deploy::Units::scene_js`). Only the prelude sends it, between unit blocks.
+    Unit {
+        name: String,
+    },
 }
 
 pub fn parse_cmd(op: &str, payload: Value) -> Result<Cmd, String> {
@@ -309,6 +314,7 @@ pub fn parse_cmd(op: &str, payload: Value) -> Result<Cmd, String> {
             strict: payload.get("strict").and_then(Value::as_bool).unwrap_or(true),
             protected: payload.get("protected").and_then(Value::as_bool).unwrap_or(false),
         }),
+        "unit" => Ok(Cmd::Unit { name: text("name")? }),
         "httpRoute" => Ok(Cmd::HttpRoute {
             method: text("method")?,
             path: text("path")?,

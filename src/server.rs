@@ -222,6 +222,7 @@ fn admin_routes() -> Router<Arc<Engine>> {
         .route("/admin/deploy", post(crate::deploy::http_deploy))
         .route("/admin/codegen", post(crate::deploy::http_codegen))
         .route("/admin/functions", get(crate::deploy::http_functions))
+        .route("/admin/components", get(crate::components::http_components))
         .route("/admin/data/tables", get(crate::databrowse::http_tables))
         .route(
             "/admin/data/tables/{table}/rows",

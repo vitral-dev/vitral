@@ -26,6 +26,7 @@ pub mod client;
 pub mod cpu;
 pub mod cmd;
 pub mod codegen;
+pub mod components;
 pub mod deploy;
 pub mod crons;
 pub mod databrowse;

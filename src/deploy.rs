@@ -16,9 +16,10 @@
 //! `auth.config.json` and `limits.json` still load from `SCENES_DIR` at boot only, in both modes.
 //!
 //! A deploy is a list of units (`{"units": [{"name": "app", "js": "<bundle>"}]}`), and the stored
-//! artifact is that list (`scene_bundles.units`). For now exactly one unit is accepted, the
-//! project's own scenes (`app`); components are later. The list shape is fixed now so that adding
-//! units does not mean migrating stored bundles or a CLI already in use.
+//! artifact is that list (`scene_bundles.units`). Exactly one unit is the project's own scenes
+//! (`app`); the others are components, each with its manifest (`{"name": "<ns>", "js": …,
+//! "manifest": {…}}`). Components are evaluated before the app, each in its own block, and the
+//! load-time rules of `components.rs` apply (nothing is enforced at run time).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,20 +91,23 @@ pub fn sha256_hex(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-/// The name of the project's own unit: the scenes the developer CLI bundles. The only unit this
-/// engine accepts today.
+/// The name of the project's own unit: the scenes the developer CLI bundles. Every other unit is a
+/// component (`components.rs`).
 pub const APP_UNIT: &str = "app";
 
-/// One unit of a deploy: a name and its scene script (an IIFE that registers at runtime).
+/// One unit of a deploy: a name, its scene script (an IIFE that registers at runtime) and, for a
+/// component, its manifest. The app unit has no manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
     pub js: String,
+    pub manifest: Option<crate::components::Manifest>,
 }
 
 /// The units of a deploy, as `POST /admin/deploy` and `POST /admin/codegen` receive them and as
-/// `scene_bundles.units` stores them. A value of this type always holds exactly one unit, `app`
-/// (`Units::parse` rejects anything else): components are not supported yet.
+/// `scene_bundles.units` stores them. A value of this type always holds exactly one `app` unit
+/// and any number of components with distinct names, each with a valid manifest
+/// (`Units::parse`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Units(Vec<Unit>);
 
@@ -119,8 +123,8 @@ impl UnitsError {
         Self { code: "bad_request", message: message.into() }
     }
 
-    fn unsupported(message: impl Into<String>) -> Self {
-        Self { code: "components_unsupported", message: message.into() }
+    fn manifest(message: impl Into<String>) -> Self {
+        Self { code: "invalid_manifest", message: message.into() }
     }
 }
 
@@ -130,27 +134,60 @@ const UNITS_SHAPE: &str = r#"{"units": [{"name": "app", "js": "<bundle>"}]}"#;
 impl Units {
     /// The single `app` unit with `js`.
     pub fn app(js: impl Into<String>) -> Self {
-        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into() }])
+        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into(), manifest: None }])
     }
 
     pub fn list(&self) -> &[Unit] {
         &self.0
     }
 
-    /// The `app` unit's script: the live scene JS.
+    /// The `app` unit's script.
     pub fn app_js(&self) -> &str {
-        // `parse` and `app` guarantee the one unit is `app`.
-        self.0.first().map(|unit| unit.js.as_str()).unwrap_or("")
+        // `parse` and `app` guarantee there is exactly one `app` unit.
+        self.0.iter().find(|unit| unit.name == APP_UNIT).map_or("", |unit| unit.js.as_str())
     }
 
-    pub fn into_app_js(self) -> String {
-        self.0.into_iter().next().map(|unit| unit.js).unwrap_or_default()
+    /// The manifests of the component units, in list order.
+    pub fn components(&self) -> Vec<&crate::components::Manifest> {
+        self.0.iter().filter_map(|unit| unit.manifest.as_ref()).collect()
     }
 
-    /// Validates a units list (the `units` of a request body or of a stored row). Rules today:
-    /// a JSON array of exactly one object with string `name` and `js`, and that name is
-    /// `app`. Other properties of a unit are ignored (room for a package, version or manifest
-    /// later) and are not kept.
+    /// Bytes of JS across every unit (the `MAX_BUNDLE_BYTES` limit applies to the sum).
+    pub fn js_len(&self) -> usize {
+        self.0.iter().map(|unit| unit.js.len()).sum()
+    }
+
+    /// The scene JS the engine runs. The app unit alone is its script, unchanged. With
+    /// components, each unit is its own block, components first in list order and the app last,
+    /// each preceded by the prelude's unit marker (`__vitralUnit`, see `script.rs`) so the
+    /// registry records the unit of every declaration. Inside a block the marker is shadowed, so
+    /// a unit's own code cannot reattribute declarations through the marker; this is not
+    /// isolation (the JS is spliced in as text). A `const`, `let` or `class` stays inside its
+    /// unit's block; a function declaration is still visible from later blocks, as in one script.
+    pub fn scene_js(&self) -> String {
+        if self.0.len() == 1 {
+            return self.app_js().to_string();
+        }
+        let ordered = self
+            .0
+            .iter()
+            .filter(|unit| unit.name != APP_UNIT)
+            .chain(self.0.iter().filter(|unit| unit.name == APP_UNIT));
+        let mut out = String::new();
+        for unit in ordered {
+            let name = serde_json::to_string(&unit.name).unwrap_or_default();
+            out.push_str(&format!("__vitralUnit({name});\n{{ let __vitralUnit; {{\n"));
+            out.push_str(&unit.js);
+            out.push_str("\n} }\n");
+        }
+        out
+    }
+
+    /// Validates a units list (the `units` of a request body or of a stored row): a non-empty
+    /// JSON array of objects with string `name` and `js`; exactly one unit named `app`, without a
+    /// `manifest`; every other unit a component with a valid name and a `manifest` object that
+    /// passes `Manifest::parse` (code `invalid_manifest` otherwise); no name twice. Other
+    /// properties of a unit are ignored and not kept.
     pub fn parse(value: &Value) -> Result<Self, UnitsError> {
         let Value::Array(items) = value else {
             return Err(UnitsError::bad(format!("\"units\" must be an array: expected {UNITS_SHAPE}")));
@@ -160,7 +197,7 @@ impl Units {
                 "\"units\" is empty: send exactly one unit named \"{APP_UNIT}\", {UNITS_SHAPE}"
             )));
         }
-        let mut units = Vec::with_capacity(items.len());
+        let mut units: Vec<Unit> = Vec::with_capacity(items.len());
         for (at, item) in items.iter().enumerate() {
             let Value::Object(map) = item else {
                 return Err(UnitsError::bad(format!("units[{at}] must be an object with \"name\" and \"js\"")));
@@ -171,32 +208,66 @@ impl Units {
             let Some(Value::String(js)) = map.get("js") else {
                 return Err(UnitsError::bad(format!("units[{at}].js must be a string")));
             };
-            units.push(Unit { name: name.clone(), js: js.clone() });
+            // Postgres cannot store it: refused here, before a deploy reconciles anything.
+            if js.contains('\0') {
+                return Err(UnitsError::bad(format!("units[{at}].js contains the NUL character (\\u0000)")));
+            }
+            if units.iter().any(|seen| seen.name == *name) {
+                return Err(UnitsError::bad(if name == APP_UNIT {
+                    format!("units[{at}]: a second unit named \"{APP_UNIT}\"; send exactly one")
+                } else {
+                    format!("units[{at}]: unit {name:?} appears twice")
+                }));
+            }
+            let manifest = if name == APP_UNIT {
+                if map.contains_key("manifest") {
+                    return Err(UnitsError::bad(format!(
+                        "units[{at}]: the \"{APP_UNIT}\" unit has no manifest (only components carry one)"
+                    )));
+                }
+                None
+            } else {
+                crate::components::validate_name(name)
+                    .map_err(|err| UnitsError::bad(format!("units[{at}]: {err}")))?;
+                let Some(raw) = map.get("manifest") else {
+                    return Err(UnitsError::manifest(format!(
+                        "units[{at}]: component unit {name:?} needs its \"manifest\" (vitral.component.json)"
+                    )));
+                };
+                let manifest = crate::components::Manifest::parse(name, raw)
+                    .map_err(|err| UnitsError::manifest(format!("unit {name:?}: manifest: {err}")))?;
+                Some(manifest)
+            };
+            units.push(Unit { name: name.clone(), js: js.clone(), manifest });
         }
-        if let Some(other) = units.iter().find(|unit| unit.name != APP_UNIT) {
-            return Err(UnitsError::unsupported(format!(
-                "unit {:?}: components are not supported yet; only the \"{APP_UNIT}\" unit is accepted",
-                other.name
-            )));
-        }
-        if units.len() > 1 {
-            return Err(UnitsError::unsupported(format!(
-                "{} units sent: only one unit, \"{APP_UNIT}\", is accepted for now (components are not supported yet)",
-                units.len()
+        if !units.iter().any(|unit| unit.name == APP_UNIT) {
+            return Err(UnitsError::bad(format!(
+                "no unit named \"{APP_UNIT}\": send exactly one, next to the components, {UNITS_SHAPE}"
             )));
         }
         Ok(Self(units))
     }
 
-    /// The JSON stored in `scene_bundles.units`: `[{"name": …, "js": …}, …]`.
+    /// The JSON stored in `scene_bundles.units`: `[{"name": …, "js": …, "manifest"?: …}, …]`. The
+    /// manifest is stored as it was sent.
     pub fn to_json(&self) -> Value {
-        Value::Array(self.0.iter().map(|unit| json!({ "name": unit.name, "js": unit.js })).collect())
+        Value::Array(
+            self.0
+                .iter()
+                .map(|unit| match &unit.manifest {
+                    Some(manifest) => json!({ "name": unit.name, "js": unit.js, "manifest": manifest.raw }),
+                    None => json!({ "name": unit.name, "js": unit.js }),
+                })
+                .collect(),
+        )
     }
 
     /// The canonical encoding the bundle hash is taken over. Compact JSON (no whitespace) of the
-    /// array of units in list order; each unit is an object with exactly the keys `js` and `name`,
-    /// in that (lexicographic) order; strings are escaped as `serde_json` writes them, which for
-    /// any valid UTF-8 text is what `JSON.stringify` writes too. For the app unit alone:
+    /// array of units in list order; each unit is an object with its keys in lexicographic order:
+    /// `js` and `name` for the app, `js`, `manifest` and `name` for a component; the manifest
+    /// has its object keys sorted at every level (`components::canonical_json`); strings are
+    /// escaped as `serde_json` writes them, which for any valid UTF-8 text is what
+    /// `JSON.stringify` writes too (and so are integers). For the app unit alone:
     /// `[{"js":"<bundle>","name":"app"}]`. Built by hand so it does not depend on how a
     /// `serde_json::Map` orders keys.
     pub fn canonical(&self) -> String {
@@ -204,7 +275,15 @@ impl Units {
         let items: Vec<String> = self
             .0
             .iter()
-            .map(|unit| format!("{{\"js\":{},\"name\":{}}}", text(&unit.js), text(&unit.name)))
+            .map(|unit| match &unit.manifest {
+                Some(manifest) => format!(
+                    "{{\"js\":{},\"manifest\":{},\"name\":{}}}",
+                    text(&unit.js),
+                    crate::components::canonical_json(&manifest.raw),
+                    text(&unit.name)
+                ),
+                None => format!("{{\"js\":{},\"name\":{}}}", text(&unit.js), text(&unit.name)),
+            })
             .collect();
         format!("[{}]", items.join(","))
     }
@@ -238,7 +317,7 @@ pub struct Bundle {
     pub sha256: String,
     /// The stored units. A row without `units` (written before the column existed) is the single
     /// `app` unit with its `js`. `Err` if the stored list does not pass `Units::parse` (for
-    /// example a list with components, written by a newer engine).
+    /// example a manifest a newer engine accepted and this one does not).
     pub units: Result<Units, String>,
     pub applied_at: DateTime<Utc>,
 }
@@ -266,6 +345,7 @@ pub async fn latest(pool: &PgPool) -> Result<Option<Bundle>, String> {
 /// Stores a bundle that passed validation and reconciliation, and prunes old history. `Engine::deploy`
 /// calls it right before the swap, which cannot fail: a crash between the two boots from this
 /// bundle through the normal boot path. `units` holds the list; `js` keeps the app unit's script.
+/// The `components` table follows the bundle in the same transaction.
 pub(crate) async fn store(pool: &PgPool, sha256: &str, units: &Units) -> Result<(i64, DateTime<Utc>), String> {
     let e = |err: sqlx::Error| format!("scene_bundles: {err}");
     let mut tx = pool.begin().await.map_err(e)?;
@@ -286,6 +366,9 @@ pub(crate) async fn store(pool: &PgPool, sha256: &str, units: &Units) -> Result<
     .execute(&mut *tx)
     .await
     .map_err(e)?;
+    crate::components::sync_rows(&mut tx, &units.components())
+        .await
+        .map_err(|err| format!("components: {err}"))?;
     tx.commit().await.map_err(e)?;
     Ok((id, applied_at))
 }
@@ -299,10 +382,13 @@ pub enum DeployError {
     PushRequired,
     /// Another deploy is running in this process.
     InProgress,
-    /// The JS exceeds `MAX_BUNDLE_BYTES`.
+    /// The JS of all units together exceeds `MAX_BUNDLE_BYTES`.
     TooLarge(usize),
     /// Evaluation, registration, `access` or cron validation failed. Nothing changed.
     Invalid(String),
+    /// A component load-time rule failed (`components.rs`: namespaces, a name two units declare,
+    /// `conflicts`, a required variable, an engine capability). Nothing changed.
+    Component(String),
     /// Search or index reconciliation failed. The old code still runs.
     Reconcile(String),
     /// The bundle could not be stored. The old code still runs.
@@ -317,9 +403,9 @@ impl DeployError {
             ),
             Self::InProgress => "another deploy is in progress".into(),
             Self::TooLarge(len) => {
-                format!("bundle too large: {len} bytes (limit {MAX_BUNDLE_BYTES})")
+                format!("bundle too large: {len} bytes of JS across all units (limit {MAX_BUNDLE_BYTES})")
             }
-            Self::Invalid(err) => err.clone(),
+            Self::Invalid(err) | Self::Component(err) => err.clone(),
             Self::Reconcile(err) => format!("reconcile failed: {err}"),
             Self::Store(err) => format!("could not store the bundle: {err}"),
         }
@@ -331,6 +417,7 @@ impl DeployError {
             Self::InProgress => "deploy_in_progress",
             Self::TooLarge(_) => "bundle_too_large",
             Self::Invalid(_) => "invalid_bundle",
+            Self::Component(_) => "component_load_error",
             Self::Reconcile(_) => "reconcile_failed",
             Self::Store(_) => "store_failed",
         }
@@ -340,7 +427,7 @@ impl DeployError {
         match self {
             Self::PushRequired | Self::InProgress => StatusCode::CONFLICT,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Invalid(_) | Self::Reconcile(_) => StatusCode::BAD_REQUEST,
+            Self::Invalid(_) | Self::Component(_) | Self::Reconcile(_) => StatusCode::BAD_REQUEST,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -360,6 +447,8 @@ pub struct Applied {
     pub registry: Registry,
     /// Steps after the swap that failed without undoing it (read-only SQL views, cron table).
     pub warnings: Vec<String>,
+    /// The manifests of the components now live.
+    pub components: Arc<Vec<crate::components::Manifest>>,
 }
 
 #[derive(Clone)]
@@ -376,6 +465,8 @@ struct Status {
     /// When the live bundle was applied (push mode). `None` in dir mode and for an empty registry.
     applied_at: Option<DateTime<Utc>>,
     last_error: Option<LastError>,
+    /// The manifests of the live bundle's components, in list order (`GET /admin/components`).
+    components: Arc<Vec<crate::components::Manifest>>,
 }
 
 /// Deploy state of one engine: source, the live bundle, the last failure, and whether a deploy runs.
@@ -395,10 +486,10 @@ impl Drop for Running<'_> {
 }
 
 impl Tracker {
-    /// `sha256` is the hash of the live units (`Units::sha256`).
+    /// `live` are the units the engine runs (their hash and components are reported).
     pub(crate) fn new(
         source: ScenesSource,
-        sha256: String,
+        live: &Units,
         applied_at: Option<DateTime<Utc>>,
         boot_error: Option<String>,
     ) -> Self {
@@ -407,11 +498,22 @@ impl Tracker {
             sha256: String::new(),
             at: Utc::now(),
         });
+        let status = Status {
+            sha256: live.sha256(),
+            applied_at,
+            last_error,
+            components: Arc::new(live.components().into_iter().cloned().collect()),
+        };
         Self {
             source,
             busy: AtomicBool::new(false),
-            status: std::sync::Mutex::new(Status { sha256, applied_at, last_error }),
+            status: std::sync::Mutex::new(status),
         }
+    }
+
+    /// The manifests of the live components, in list order.
+    pub fn components(&self) -> Arc<Vec<crate::components::Manifest>> {
+        self.snapshot().components
     }
 
     pub fn source(&self) -> ScenesSource {
@@ -430,11 +532,12 @@ impl Tracker {
             .map(|_| Running(&self.busy))
     }
 
-    pub(crate) fn note_applied(&self, sha256: &str, applied_at: DateTime<Utc>) {
+    pub(crate) fn note_applied(&self, applied: &Applied) {
         let mut status = self.status.lock().unwrap_or_else(|err| err.into_inner());
-        status.sha256 = sha256.to_string();
-        status.applied_at = Some(applied_at);
+        status.sha256 = applied.sha256.clone();
+        status.applied_at = Some(applied.applied_at);
         status.last_error = None;
+        status.components = applied.components.clone();
     }
 
     pub(crate) fn note_failed(&self, sha256: &str, err: &DeployError) {
@@ -471,7 +574,7 @@ impl Tracker {
     }
 }
 
-/// The live registry as a list: name, owning unit (always `app` for now), kind, visibility
+/// The live registry as a list: name, owning unit (`app` or a component's name), kind, visibility
 /// (`public`, `internal` or `http`) and the declared `access` mode (`null` if none).
 pub fn functions_json(registry: &Registry) -> Value {
     let functions: Vec<Value> = registry
@@ -486,7 +589,7 @@ pub fn functions_json(registry: &Registry) -> Value {
             };
             json!({
                 "name": name,
-                "unit": APP_UNIT,
+                "unit": registry.func_unit(name),
                 "kind": func.kind.as_str(),
                 "visibility": visibility,
                 "access": func.access.as_ref().map(|access| access.label()),
@@ -582,8 +685,8 @@ fn ok_json(body: Value) -> Response {
     res
 }
 
-/// `POST /admin/deploy` with `{"units": [{"name": "app", "js": "<scene bundle>"}]}`. Admin token
-/// only, never from a browser. Push mode only (development). See the module docs and
+/// `POST /admin/deploy` with `{"units": [{"name": "app", "js": "<scene bundle>"}, …components]}`.
+/// Admin token only, never from a browser. Push mode only (development). See the module docs and
 /// `docs/operations/admin.md`.
 pub async fn http_deploy(State(engine): State<Arc<Engine>>, headers: HeaderMap, body: Body) -> Response {
     let units = match bundle_request(&engine, &headers, body).await {
@@ -703,23 +806,92 @@ mod tests {
             json!([{ "name": "app" }]),
             json!([{ "name": 1, "js": "x();" }]),
             json!([{ "name": "app", "js": null }]),
+            json!([{ "name": "app", "js": "x(\"\u{0}\");" }]),
         ] {
             let err = Units::parse(&units).unwrap_err();
             assert_eq!(err.code, "bad_request", "{units}: {}", err.message);
         }
     }
 
+    fn manifest(name: &str) -> Value {
+        json!({ "name": name, "package": format!("@vitral-dev/{name}"), "version": "1.0.0", "mode": "library" })
+    }
+
     #[test]
-    fn components_are_not_supported_yet() {
-        let err = Units::parse(&json!([{ "name": "auth", "js": "x();" }])).unwrap_err();
-        assert_eq!(err.code, "components_unsupported");
-        assert!(err.message.contains("\"auth\"") && err.message.contains("not supported yet"), "{}", err.message);
-        let two = json!([{ "name": "app", "js": "x();" }, { "name": "auth", "js": "y();" }]);
-        assert_eq!(Units::parse(&two).unwrap_err().code, "components_unsupported");
-        let twice = json!([{ "name": "app", "js": "x();" }, { "name": "app", "js": "y();" }]);
-        let err = Units::parse(&twice).unwrap_err();
-        assert_eq!(err.code, "components_unsupported");
-        assert!(err.message.contains("only one unit"), "{}", err.message);
+    fn components_need_a_manifest_and_one_app_unit() {
+        let units = json!([
+            { "name": "orgs", "js": "o();", "manifest": manifest("orgs") },
+            { "name": "app", "js": "a();" },
+            { "name": "cf", "js": "c();", "manifest": manifest("cf"), "extra": 1 }
+        ]);
+        let parsed = Units::parse(&units).unwrap();
+        assert_eq!(parsed.app_js(), "a();");
+        assert_eq!(parsed.js_len(), 12);
+        let names: Vec<&str> = parsed.components().iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["orgs", "cf"]);
+        // Stored as sent, minus unknown unit properties; the manifest as it came.
+        assert_eq!(
+            parsed.to_json(),
+            json!([
+                { "name": "orgs", "js": "o();", "manifest": manifest("orgs") },
+                { "name": "app", "js": "a();" },
+                { "name": "cf", "js": "c();", "manifest": manifest("cf") }
+            ])
+        );
+        assert_eq!(Units::parse(&parsed.to_json()).unwrap(), parsed);
+
+        let cases = [
+            // A component without the app unit.
+            (json!([{ "name": "orgs", "js": "", "manifest": manifest("orgs") }]), "bad_request", "no unit named"),
+            // Two app units.
+            (json!([{ "name": "app", "js": "" }, { "name": "app", "js": "" }]), "bad_request", "second unit"),
+            // The same component twice.
+            (
+                json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "", "manifest": manifest("cf") },
+                       { "name": "cf", "js": "", "manifest": manifest("cf") }]),
+                "bad_request",
+                "twice",
+            ),
+            // A manifest on the app unit, even null.
+            (json!([{ "name": "app", "js": "", "manifest": manifest("app") }]), "bad_request", "no manifest"),
+            (json!([{ "name": "app", "js": "", "manifest": null }]), "bad_request", "no manifest"),
+            // A component name that is not valid or is reserved.
+            (json!([{ "name": "app", "js": "" }, { "name": "Cf", "js": "", "manifest": manifest("Cf") }]), "bad_request", "not valid"),
+            (json!([{ "name": "app", "js": "" }, { "name": "auth", "js": "", "manifest": manifest("auth") }]), "bad_request", "reserved"),
+            // A component without a manifest, or with a bad one.
+            (json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "" }]), "invalid_manifest", "needs its \"manifest\""),
+            (
+                json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "", "manifest": manifest("orgs") }]),
+                "invalid_manifest",
+                "must equal the unit name",
+            ),
+            (
+                json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "", "manifest": { "name": "cf" } }]),
+                "invalid_manifest",
+                "unit \"cf\": manifest: package is required",
+            ),
+        ];
+        for (units, code, needle) in cases {
+            let err = Units::parse(&units).unwrap_err();
+            assert_eq!(err.code, code, "{units}: {}", err.message);
+            assert!(err.message.contains(needle), "{units}: {} (expected {needle:?})", err.message);
+        }
+    }
+
+    #[test]
+    fn components_are_evaluated_first_each_in_its_own_marked_block() {
+        // The app alone runs unchanged (dir mode and app-only bundles).
+        assert_eq!(Units::app("a();").scene_js(), "a();");
+        let units = Units::parse(&json!([
+            { "name": "app", "js": "a();" },
+            { "name": "orgs", "js": "o();", "manifest": manifest("orgs") }
+        ]))
+        .unwrap();
+        let js = units.scene_js();
+        let orgs = js.find("__vitralUnit(\"orgs\");").unwrap();
+        let app = js.find("__vitralUnit(\"app\");").unwrap();
+        assert!(orgs < js.find("o();").unwrap() && js.find("o();").unwrap() < app && app < js.find("a();").unwrap(), "{js}");
+        assert_eq!(js.matches("{ let __vitralUnit; {").count(), 2, "{js}");
     }
 
     #[test]
@@ -728,27 +900,60 @@ mod tests {
         assert_eq!(units.canonical(), "[{\"js\":\"q(\\\"a\\\");\\n\\u0001ñ/\",\"name\":\"app\"}]");
         assert_eq!(units.sha256(), sha256_hex(&units.canonical()));
         assert_ne!(units.sha256(), sha256_hex(units.app_js()));
-        // A second unit changes the hash even with the same app JS.
-        let mut two = units.clone();
-        two.0.push(Unit { name: "auth".into(), js: String::new() });
+        // A component changes the hash even with the same app JS, and its manifest is part of it,
+        // with keys sorted at every level.
+        let two = Units::parse(&json!([
+            { "name": "app", "js": units.app_js() },
+            { "name": "cf", "js": "", "manifest": { "version": "1", "name": "cf", "package": "p", "mode": "isolated" } }
+        ]))
+        .unwrap();
         assert_ne!(two.sha256(), units.sha256());
+        assert_eq!(
+            two.canonical(),
+            "[{\"js\":\"q(\\\"a\\\");\\n\\u0001ñ/\",\"name\":\"app\"},\
+             {\"js\":\"\",\"manifest\":{\"mode\":\"isolated\",\"name\":\"cf\",\"package\":\"p\",\"version\":\"1\"},\"name\":\"cf\"}]"
+        );
+        let bumped = Units::parse(&json!([
+            { "name": "app", "js": units.app_js() },
+            { "name": "cf", "js": "", "manifest": { "version": "2", "name": "cf", "package": "p", "mode": "isolated" } }
+        ]))
+        .unwrap();
+        assert_ne!(bumped.sha256(), two.sha256());
+    }
+
+    #[test]
+    fn a_component_load_error_is_a_400_with_its_own_code_and_counts_as_an_attempt() {
+        let err = DeployError::Component("unit \"cf\": …".into());
+        assert_eq!(err.code(), "component_load_error");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(err.is_attempt());
+    }
+
+    fn applied(sha256: &str) -> Applied {
+        Applied {
+            sha256: sha256.into(),
+            applied_at: Utc::now(),
+            registry: Registry::default(),
+            warnings: Vec::new(),
+            components: Arc::new(Vec::new()),
+        }
     }
 
     #[test]
     fn a_refused_deploy_does_not_count_as_the_last_error() {
-        let tracker = Tracker::new(ScenesSource::Push, Units::app("").sha256(), None, None);
+        let tracker = Tracker::new(ScenesSource::Push, &Units::app(""), None, None);
         tracker.note_failed("abc", &DeployError::InProgress);
         assert!(tracker.status_json()["lastError"].is_null());
         tracker.note_failed("abc", &DeployError::Invalid("boom".into()));
         assert_eq!(tracker.status_json()["lastError"]["message"], "boom");
-        tracker.note_applied("def", Utc::now());
+        tracker.note_applied(&applied("def"));
         assert!(tracker.status_json()["lastError"].is_null());
         assert_eq!(tracker.status_json()["sha256"], "def");
     }
 
     #[test]
     fn one_deploy_at_a_time() {
-        let tracker = Tracker::new(ScenesSource::Push, Units::app("").sha256(), None, None);
+        let tracker = Tracker::new(ScenesSource::Push, &Units::app(""), None, None);
         let first = tracker.begin().expect("first");
         assert!(tracker.in_progress());
         assert!(tracker.begin().is_none());

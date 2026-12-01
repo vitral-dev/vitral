@@ -489,11 +489,13 @@ pub fn is_local(cmd: &Cmd) -> bool {
             | Cmd::HttpRoute { .. }
             | Cmd::SearchIndex { .. }
             | Cmd::VectorIndex { .. }
+            | Cmd::Unit { .. }
     )
 }
 
 /// The ops that change the registry (register, defineTable, cron, migration, index, searchIndex,
-/// vectorIndex, httpRoute): they are only valid while loading the scene.
+/// vectorIndex, httpRoute, and the `unit` marker of a deploy with components): they are only
+/// valid while loading the scene.
 pub fn is_declaration(cmd: &Cmd) -> bool {
     is_local(cmd) && !matches!(cmd, Cmd::NewId | Cmd::IdentityUsed)
 }
@@ -610,6 +612,14 @@ pub fn run_local(session: &mut Session, cmd: Cmd) -> Result<Value, Fail> {
                 .map_err(Fail::User)?;
             Ok(Value::Null)
         }
+        Cmd::Unit { name } => {
+            session
+                .registry
+                .lock()
+                .map_err(|_| Fail::Internal("registry lock poisoned".into()))?
+                .set_unit(name);
+            Ok(Value::Null)
+        }
         _ => Err(Fail::Internal("not a local op".into())),
     }
 }
@@ -651,6 +661,11 @@ pub fn register_in(
     let mut reg = registry
         .lock()
         .map_err(|_| "registry lock poisoned".to_string())?;
+    // A name another unit already registered: dropped here, and the load fails with the clash
+    // (`components::check_registry`). Within one unit the rules below stay as they were.
+    if !reg.claim_func(&name) {
+        return Ok(());
+    }
     // The scene is evaluated on every call: the same name comes back unchanged. With a different kind it is a clash.
     if let Some(old) = reg.get(&name)
         && (old.kind != kind || old.internal != internal || old.http != http)

@@ -799,10 +799,10 @@ create index if not exists auth_challenges_expires
 -- Scene bundles pushed with `POST /admin/deploy` (src/deploy.rs, development only). A push-mode
 -- engine (`VITRAL_SCENES_SOURCE=push`) boots from the row with the highest id. Only bundles that
 -- passed validation and reconciliation are stored, and the last 50 are kept. Not a document table.
--- `units` is the deployed artifact: the list `[{"name": "app", "js": ...}]` (only the app unit
--- is accepted today). `js` repeats the app unit's script, and `sha256` hashes the canonical units
--- list (`Units::canonical`). A row from before `units` existed has it NULL and is the app unit
--- alone, with `sha256` over `js`.
+-- `units` is the deployed artifact: the list `[{"name": "app", "js": ...}, {"name": "<ns>", "js":
+-- ..., "manifest": {...}}]` (the app unit and its components). `js` repeats the app unit's script,
+-- and `sha256` hashes the canonical units list (`Units::canonical`). A row from before `units`
+-- existed has it NULL and is the app unit alone, with `sha256` over `js`.
 create table if not exists scene_bundles (
   id bigserial primary key,
   sha256 text not null,
@@ -810,3 +810,18 @@ create table if not exists scene_bundles (
   applied_at timestamptz not null default now()
 );
 alter table scene_bundles add column if not exists units jsonb;
+
+-- Installed components (src/components.rs): one row per component unit of the latest stored
+-- bundle, written in the same transaction as its `scene_bundles` row. A component that leaves the
+-- bundle loses its row. `installed_at` is the first deploy that had it, and `updated_at` moves
+-- when its manifest changes. `manifest` is the manifest as deployed. Not a document table.
+create table if not exists components (
+  name text primary key,
+  package text not null,
+  version text not null,
+  schema_version bigint,
+  mode text not null,
+  manifest jsonb not null,
+  installed_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
