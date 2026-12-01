@@ -67,13 +67,13 @@ afterEach(() => {
 });
 
 describe("logs page", () => {
-  test("the OSS console lists Logs after the data browser (then Env vars) and keeps /data home", async () => {
+  test("the OSS console lists Logs after the data browser (then Env vars and Keys) and keeps /data home", async () => {
     go("/logs");
     const { client } = fakeClient();
     render(<ConsoleApp console={createOssConsole({ logs: { client } })} session={session} />);
     const nav = screen.getByRole("navigation", { name: "Console" });
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars"]);
+    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys"]);
     expect(links[1]?.getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["Logs"]);
     expect(document.title).toBe("Logs · Vitral console");
@@ -214,10 +214,10 @@ describe("logs page", () => {
     });
     await waitFor(() => expect(bodyRows().map((row) => row.dataset.logId)).toEqual(["3", "4", "5"]));
     expect(screen.getByRole("status").textContent).toContain("showing the latest 3");
-    await act(async () => call.finish(new LogsRequestError("stream", null, "error interno")));
+    await act(async () => call.finish(new LogsRequestError("stream", null, "internal error")));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The engine stopped the live stream after an error.");
-    expect(alert.textContent).toContain("error interno");
+    expect(alert.textContent).toContain("internal error");
     expect(screen.getByRole("button", { name: "Live" }).getAttribute("aria-pressed")).toBe("false");
   });
 
@@ -250,10 +250,10 @@ describe("logs page through the console server", () => {
     const encoder = new TextEncoder();
     const feed: { push?: (row: LogEntry) => void; cancelled: boolean; aborted: boolean } = { cancelled: false, aborted: false };
     const engine = mockEngine((request) => {
-      if (request.headers.get("authorization") !== `Bearer ${ADMIN_TOKEN}`) return engineJson(401, { error: "no autorizado" });
+      if (request.headers.get("authorization") !== `Bearer ${ADMIN_TOKEN}`) return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } });
       const url = new URL(request.url);
       if (url.pathname === "/admin/data/tables") return engineJson(200, { tables: [] });
-      if (url.pathname !== "/admin/logs") return engineJson(404, { error: "no encontrado" });
+      if (url.pathname !== "/admin/logs") return new Response(null, { status: 404 });
       if (url.searchParams.get("follow") !== "1") return engineJson(200, { logs: ROWS.slice(0, 2) });
       request.signal.addEventListener("abort", () => (feed.aborted = true));
       const stream = new ReadableStream<Uint8Array>({

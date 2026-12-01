@@ -186,9 +186,8 @@ describe("env routes through the proxy", () => {
     const cookie = await signIn(app);
     const before = engine.requests.length;
     const paths = [
-      "/api/engine/admin/keys",
-      "/api/engine/admin/keys/k1",
-      "/api/engine/admin/admin-keys",
+      "/api/engine/admin/keys/k1/extra",
+      "/api/engine/admin/admin-keys/k1/extra",
       "/api/engine/admin/sql-readers",
       "/api/engine/admin/export",
       "/api/engine/metrics",

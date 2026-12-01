@@ -45,7 +45,7 @@ export interface ConsoleServerOptions {
   /** Mark cookies `Secure` (and use the `__Host-` name). Turn off only for plain-HTTP development. */
   secureCookies: boolean;
   sessionTtlSeconds?: number;
-  /** Engine routes the proxy allows. Default: `OSS_ENGINE_ROUTES` (data browser, logs, and env vars). */
+  /** Engine routes the proxy allows. Default: `OSS_ENGINE_ROUTES` (data browser, logs, env vars, and keys). */
   engineRoutes?: readonly EngineRoute[];
   assets?: AssetSource;
   /** Replaces `fetch` for engine calls (tests). */
