@@ -104,7 +104,7 @@ afterEach(() => {
 });
 
 describe("env vars page", () => {
-  test("the OSS console lists Env vars after Logs (then Keys) and keeps /data home", async () => {
+  test("the OSS console lists Env vars after Logs (then Keys and SQL readers) and keeps /data home", async () => {
     go("/env");
     const { client } = fakeClient();
     const definition = createOssConsole({ env: { client } });
@@ -112,7 +112,7 @@ describe("env vars page", () => {
     render(<ConsoleApp console={definition} session={session} />);
     const nav = screen.getByRole("navigation", { name: "Console" });
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys"]);
+    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers"]);
     expect(links[2]?.getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["Env vars"]);
     expect(document.title).toBe("Env vars · Vitral console");
