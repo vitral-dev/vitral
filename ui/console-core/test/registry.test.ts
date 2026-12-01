@@ -7,19 +7,23 @@ function module(overrides: Partial<ConsoleModule> & Pick<ConsoleModule, "id" | "
 }
 
 describe("open console", () => {
-  test("registers the data browser, then logs; the data browser stays home", () => {
+  test("registers the data browser, then logs, then env vars; the data browser stays home", () => {
     const modules = ossModules();
-    expect(modules.map((item) => item.id)).toEqual(["data-browser", "logs"]);
+    expect(modules.map((item) => item.id)).toEqual(["data-browser", "logs", "env"]);
     const definition = createOssConsole();
     expect(definition.nav.map((item) => [item.id, item.title, item.path])).toEqual([
       ["data-browser", "Data browser", "/data"],
       ["logs", "Logs", "/logs"],
+      ["env", "Env vars", "/env"],
     ]);
     expect(definition.home).toBe("/data");
     expect(definition.resolve("/data")?.id).toBe("data-browser");
     expect(definition.resolve("/logs")?.id).toBe("logs");
     expect(definition.resolve("/logs/anything")?.id).toBe("logs");
-    expect(definition.resolve("/env")).toBeNull();
+    expect(definition.resolve("/env")?.id).toBe("env");
+    expect(definition.resolve("/env/API_URL")?.id).toBe("env");
+    expect(definition.resolve("/environment")).toBeNull();
+    expect(definition.resolve("/keys")).toBeNull();
   });
 
   test("open capability ids are typed for later screens", () => {
@@ -42,7 +46,7 @@ describe("createConsole", () => {
   test("accepts a host's extra module next to the open ones, without registry changes", () => {
     const extra = module({ id: "cloud:example", title: "Example", path: "/example", order: 10 });
     const definition = createConsole({ modules: [...ossModules(), extra] });
-    expect(definition.nav.map((item) => item.id)).toEqual(["data-browser", "logs", "cloud:example"]);
+    expect(definition.nav.map((item) => item.id)).toEqual(["data-browser", "logs", "env", "cloud:example"]);
     expect(definition.resolve("/example/settings")?.id).toBe("cloud:example");
     expect(definition.has("cloud:example")).toBe(true);
     expect(definition.has("data-browser")).toBe(true);

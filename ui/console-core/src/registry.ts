@@ -12,8 +12,9 @@
 import type { ReactNode } from "react";
 
 /**
- * Capabilities of the open console. `data-browser` and `logs` ship today;
- * the other ids are reserved for later screens so hosts can plan around them.
+ * Capabilities of the open console. `data-browser`, `logs`, and `env` ship
+ * today; the other ids are reserved for later screens so hosts can plan
+ * around them.
  */
 export const OSS_CAPABILITY_IDS = [
   "data-browser",
