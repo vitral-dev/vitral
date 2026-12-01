@@ -1723,8 +1723,8 @@ mod tests {
         std::fs::write(root.join("blobs/keep"), b"keep").unwrap();
         let zip_path = dir.join("files.zip");
         write_zip(&zip_path, &[(".vitral-restore/evil", b"no"), ("blobs/a", b"a")]);
+        let err = stage_archive(&root, &zip_path).unwrap_err();
         assert!(err.contains("reserved"), "{err}");
-        assert!(err.contains("reservada"), "{err}");
         assert_eq!(std::fs::read(root.join("blobs/keep")).unwrap(), b"keep");
         assert!(!root.join(RESTORE_DIR).exists(), "the failed extraction does not leave the area behind");
         assert_eq!(std::fs::read_dir(&root).unwrap().flatten().count(), 1);

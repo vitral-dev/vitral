@@ -512,7 +512,7 @@ mod tests {
     async fn length_rejects_without_using_a_slot() {
         let _guard = lock().lock().await;
         assert_eq!(hash_password("short").await.unwrap_err(), PasswordErr::TooShort);
-        assert_eq!("password".chars().count(), 10);
+        assert_eq!("passwörd12".chars().count(), 10);
         let long = "ñ".repeat(600);
         assert!(long.chars().count() >= MIN_PASSWORD_CHARS);
         assert!(long.len() > MAX_PASSWORD_BYTES);
