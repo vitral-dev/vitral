@@ -300,7 +300,10 @@ A component is a package that ships its own unit next to the app: its scenes and
 enforced at run time: once loaded, a function of any unit can read and write any table, every
 unit sees the same `process.env`, the access gate is unchanged, and `hooks`, `exports` and `load`
 are stored but not acted on. Components arrive only through a push-mode deploy; `SCENES_DIR` is
-always the `app` unit alone. The npm CLI does not install components yet.
+always the `app` unit alone. The npm CLI (`@vitral-dev/cli`) builds this body from the project's
+`vitral.config.ts`: one unit per listed component, in config order, with its
+`vitral.component.json` as `manifest` and its server entry bundled on its own, then the `app`
+unit (see [cli/README.md](../../cli/README.md#components)).
 
 ### The manifest
 

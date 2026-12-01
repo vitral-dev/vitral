@@ -13,6 +13,13 @@
   "bin": {
     "vitral": "dist/vitral.js"
   },
+  "exports": {
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "default": "./dist/config.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "LICENSE",

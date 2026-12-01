@@ -78,12 +78,13 @@ export interface DeployUnit {
 }
 
 /**
- * The body of `POST /admin/deploy` and `POST /admin/codegen`: a list of units. The CLI sends the
- * app unit alone for now (installing components is a later CLI change).
- * The engine refuses the old `{ js }` body.
+ * The body of `POST /admin/deploy` and `POST /admin/codegen`: a list of units. The components of
+ * `vitral.config.ts` come first, in config order, each with its manifest; the app unit (the
+ * bundled scenes) is last. Without components it is `{"units":[{"name":"app","js":…}]}`. The
+ * engine refuses the old `{ js }` body.
  */
-export function deployBody(js: string): { units: DeployUnit[] } {
-  return { units: [{ name: APP_UNIT, js }] };
+export function deployBody(js: string, components: readonly DeployUnit[] = []): { units: DeployUnit[] } {
+  return { units: [...components, { name: APP_UNIT, js }] };
 }
 
 /** A successful `POST /admin/deploy` or `POST /admin/codegen`. */
@@ -117,6 +118,8 @@ function hint(status: number, code: string, route: string): string | undefined {
   }
   if (code === "push_mode_required") return "start the development engine with VITRAL_SCENES_SOURCE=push";
   if (code === "deploy_in_progress") return "another deploy is running on this engine; save again or retry";
+  if (code === "invalid_manifest") return "a component's vitral.component.json was refused (see the reason above; check the package version)";
+  if (code === "component_load_error") return "the components in vitral.config.ts and the app cannot be loaded together (each finding names the unit)";
   return undefined;
 }
 
@@ -169,18 +172,18 @@ export class EngineClient {
     private readonly transport: Transport = nodeTransport,
   ) {}
 
-  /** `POST /admin/deploy`: validate, reconcile, store and swap the bundle (as the app unit). */
-  deploy(js: string): Promise<EngineResult> {
-    return this.post("/admin/deploy", js);
+  /** `POST /admin/deploy`: validate, reconcile, store and swap the units (components, then the app). */
+  deploy(js: string, components: readonly DeployUnit[] = []): Promise<EngineResult> {
+    return this.post("/admin/deploy", js, components);
   }
 
-  /** `POST /admin/codegen`: validate the bundle (as the app unit) and return its types without applying it. */
-  codegen(js: string): Promise<EngineResult> {
-    return this.post("/admin/codegen", js);
+  /** `POST /admin/codegen`: validate the units and return their types without applying them. */
+  codegen(js: string, components: readonly DeployUnit[] = []): Promise<EngineResult> {
+    return this.post("/admin/codegen", js, components);
   }
 
-  private async post(route: string, js: string): Promise<EngineResult> {
-    const body = JSON.stringify(deployBody(js));
+  private async post(route: string, js: string, components: readonly DeployUnit[]): Promise<EngineResult> {
+    const body = JSON.stringify(deployBody(js, components));
     let res: HttpResponse;
     try {
       res = await this.transport({ url: `${this.baseUrl}${route}`, headers: requestHeaders(this.token, body), body });
