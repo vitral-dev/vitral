@@ -468,8 +468,8 @@ impl Engine {
         self.deploys.status_json()
     }
 
-    /// The manifests of the live bundle's components (`GET /admin/components`).
-    pub fn live_components(&self) -> Arc<Vec<crate::components::Manifest>> {
+    /// The live bundle's components, manifest and options (`GET /admin/components`).
+    pub fn live_components(&self) -> Arc<Vec<crate::components::Installed>> {
         self.deploys.components()
     }
 
@@ -550,7 +550,7 @@ impl Engine {
         let closed = || DeployError::Store("registry lock poisoned".into());
         // 1. Validate in a registry of its own. The live code, registry and indexes stay as they are.
         let (next, crons) = self.evaluate_bundle(&units).await?;
-        let components = Arc::new(units.components().into_iter().cloned().collect::<Vec<_>>());
+        let components = Arc::new(units.installed());
         let plan = next.plan();
         let declared = next.all_indexes();
         // 2. New mutations wait (in-flight ones finish first): old code never runs against the new
@@ -1867,8 +1867,8 @@ pub fn test_delay_next_register(ms: u64) {
 }
 
 /// Evaluates `scenes` (the JS of `units`) into `registry` and runs the checks that boot and deploy
-/// share: the component rules (`components.rs`; the manifest ones before any code runs), public
-/// functions without `access` (a warning in `warn`, an error in `enforce`) and the cron
+/// share: the component rules (`components.rs`; the manifest ones before any code runs, the hook
+/// bindings after the namespace rules), public functions without `access` (a warning in `warn`, an error in `enforce`) and the cron
 /// declarations. Returns the crons. Touches no index, cron row or worker.
 async fn load_checked(
     pool: &PgPool,
@@ -1889,6 +1889,7 @@ async fn load_checked(
         .map_err(|_| DeployError::Invalid("registry lock poisoned".into()))?
         .clone();
     crate::components::check_registry(&components, &reg).map_err(DeployError::Component)?;
+    crate::components::check_hooks(&units.installed(), &reg).map_err(DeployError::Component)?;
     let report = crate::access::report(&reg);
     crate::access::apply(&report, access).map_err(DeployError::Invalid)?;
     validate_crons(&reg).map_err(DeployError::Invalid)

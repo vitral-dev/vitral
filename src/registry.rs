@@ -841,7 +841,7 @@ pub fn validate_args(schema: &BTreeMap<String, V>, args: &Value) -> Result<(), S
     Ok(())
 }
 
-fn validate_value(validator: &V, value: &Value) -> Result<(), String> {
+pub(crate) fn validate_value(validator: &V, value: &Value) -> Result<(), String> {
     match validator {
         V::Optional(inner) => {
             if value.is_null() {

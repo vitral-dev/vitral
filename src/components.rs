@@ -15,11 +15,16 @@
 //! - a unit (the app or another component) declares something inside a component's namespace;
 //! - a component lists another installed one in `conflicts`;
 //! - a `required` variable of a manifest's `env` is not set;
-//! - a manifest requires an engine capability (`engine.requires`) this engine does not announce.
+//! - a manifest requires an engine capability (`engine.requires`) this engine does not announce;
+//! - a declared hook that is not optional is not bound in the unit's `options.hooks`, or a binding
+//!   names something that is not a function of the app with the hook's kind, or whose `args` do
+//!   not accept what the manifest says the component sends; or `options.hooks` binds a hook the
+//!   manifest does not declare.
 //!
 //! Nothing is enforced at run time: after a load, a function of any unit reads and writes any
 //! table, `process.env` is one object for every unit, and the access gate is the same as before.
-//! `hooks`, `exports` and `load` are parsed and stored only. `SCENES_DIR` stays app-only.
+//! A hook binding is checked at load only; the component still calls the bound name itself.
+//! `exports` and `load` are parsed and stored only. `SCENES_DIR` stays app-only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,7 +36,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
-use crate::registry::Registry;
+use crate::registry::{Kind, Registry, V};
 use crate::subscribe::Engine;
 
 /// What this engine announces to `engine.requires`. Only what is built: `protected-tables` and
@@ -129,6 +134,108 @@ impl TableRole {
     }
 }
 
+/// The kind of function a hook is bound to: one of the engine's internal function classes that
+/// something can call today (the scheduler, `ctx.runMutation`). `internalQuery` is not one of
+/// them: nothing can call an internal query yet, so a manifest that declares such a hook is
+/// refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    InternalAction,
+    InternalMutation,
+}
+
+impl HookKind {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "internalAction" => Some(Self::InternalAction),
+            "internalMutation" => Some(Self::InternalMutation),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InternalAction => "internalAction",
+            Self::InternalMutation => "internalMutation",
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::InternalAction => Kind::Action,
+            Self::InternalMutation => Kind::Mutation,
+        }
+    }
+}
+
+/// The type of one argument a hook sends. `Any` is any JSON value except `null`: a field the
+/// component may leave out or send as `null` is declared optional (`"string?"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgType {
+    String,
+    Number,
+    Boolean,
+    Any,
+}
+
+impl ArgType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Any => "any",
+        }
+    }
+}
+
+/// One field of what a hook sends: its type, and whether the component may leave it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookArg {
+    pub ty: ArgType,
+    pub optional: bool,
+}
+
+impl HookArg {
+    /// `string`, `number`, `boolean` or `any`, with an optional `?` suffix.
+    fn parse(text: &str) -> Option<Self> {
+        let (base, optional) = match text.strip_suffix('?') {
+            Some(base) => (base, true),
+            None => (text, false),
+        };
+        let ty = match base {
+            "string" => ArgType::String,
+            "number" => ArgType::Number,
+            "boolean" => ArgType::Boolean,
+            "any" => ArgType::Any,
+            _ => return None,
+        };
+        Some(Self { ty, optional })
+    }
+
+    fn label(self) -> String {
+        format!("{}{}", self.ty.as_str(), if self.optional { "?" } else { "" })
+    }
+}
+
+/// A hook a manifest declares: a function of the app the component calls by the name the
+/// install binds (`options.hooks.<name>`), the class that function must be, and the arguments
+/// the component sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub name: String,
+    pub kind: HookKind,
+    /// An optional hook may stay unbound; the component then does without it.
+    pub optional: bool,
+    pub args: BTreeMap<String, HookArg>,
+}
+
+/// Longest hook name.
+pub const MAX_HOOK_NAME_LEN: usize = 64;
+
+/// Largest `options` of a component unit, in bytes of compact JSON.
+pub const MAX_OPTIONS_BYTES: usize = 64 * 1024;
+
 /// A component's manifest (`vitral.component.json`), validated. `raw` is the JSON as sent: it is
 /// what `scene_bundles.units` stores and what the bundle hash covers. Unknown top-level keys are
 /// kept in `raw` and otherwise ignored; `engine.requires` is how a manifest asks for something
@@ -145,8 +252,8 @@ pub struct Manifest {
     /// Function names (a string or `{ "name", … }`), as given. Not enforced at run time.
     pub exports: Vec<Value>,
     pub load: Vec<String>,
-    /// Parsed and stored only.
-    pub hooks: Value,
+    /// The hooks the component calls, checked at load against the unit's `options.hooks`.
+    pub hooks: Vec<Hook>,
     pub conflicts: Vec<String>,
     pub tables: BTreeMap<String, TableRole>,
     pub legacy_names: Vec<String>,
@@ -300,11 +407,7 @@ impl Manifest {
             }
         }
         let load = strings(map, "load", 128)?;
-        let hooks = match map.get("hooks") {
-            None | Some(Value::Null) => Value::Null,
-            Some(value @ (Value::Array(_) | Value::Object(_))) => value.clone(),
-            Some(_) => return Err("hooks must be an array or an object".into()),
-        };
+        let hooks = parse_hooks(map.get("hooks"))?;
         let mut conflicts = strings(map, "conflicts", MAX_NAME_LEN)?;
         for other in &conflicts {
             validate_name(other).map_err(|err| format!("conflicts: {err}"))?;
@@ -386,9 +489,11 @@ impl Manifest {
         prefixed(&self.name, '.', name)
     }
 
-    /// The fields of `GET /admin/components` that come from the manifest. `env` says whether each
-    /// variable is set in `env` (for a pattern: whether any variable matches), never its value.
-    pub fn to_json(&self, env: &crate::envvars::Snapshot) -> Value {
+    /// The fields of `GET /admin/components` that come from the manifest and the unit's
+    /// `options`. `env` says whether each variable is set in `env` (for a pattern: whether any
+    /// variable matches), never its value. Each hook carries the function `options.hooks` binds it
+    /// to (`target`, `null` when unbound).
+    pub fn to_json(&self, env: &crate::envvars::Snapshot, options: Option<&Value>) -> Value {
         let env: Vec<Value> = self
             .env
             .iter()
@@ -407,6 +512,21 @@ impl Manifest {
             .collect();
         let tables: Map<String, Value> =
             self.tables.iter().map(|(table, role)| (table.clone(), json!(role.as_str()))).collect();
+        let hooks: Vec<Value> = self
+            .hooks
+            .iter()
+            .map(|hook| {
+                let args: Map<String, Value> =
+                    hook.args.iter().map(|(field, arg)| (field.clone(), json!(arg.label()))).collect();
+                json!({
+                    "name": hook.name,
+                    "kind": hook.kind.as_str(),
+                    "optional": hook.optional,
+                    "args": args,
+                    "target": hook_binding(options, &hook.name).and_then(Value::as_str),
+                })
+            })
+            .collect();
         json!({
             "name": self.name,
             "package": self.package,
@@ -417,12 +537,119 @@ impl Manifest {
             "env": env,
             "exports": self.exports,
             "load": self.load,
-            "hooks": self.hooks,
+            "hooks": hooks,
             "conflicts": self.conflicts,
             "tables": tables,
             "legacyNames": self.legacy_names,
+            "options": options,
         })
     }
+}
+
+/// A component as installed: its manifest and the `options` its unit carried (`None` when the
+/// unit had none). What the engine keeps of the live bundle's components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub manifest: Manifest,
+    pub options: Option<Value>,
+}
+
+/// Validates a component unit's `options`: a JSON object, at most `MAX_OPTIONS_BYTES` of compact
+/// JSON, with the same stored-form rules as a manifest (no NUL, integers only). What a known key
+/// means is checked at load (`check_hooks` for `hooks`); other keys are stored and returned only.
+pub fn parse_options(raw: &Value) -> Result<Value, String> {
+    if !raw.is_object() {
+        return Err("options must be a JSON object".into());
+    }
+    check_stored_form(raw, "options")?;
+    let len = canonical_json(raw).len();
+    if len > MAX_OPTIONS_BYTES {
+        return Err(format!("options is {len} bytes of JSON (limit {MAX_OPTIONS_BYTES})"));
+    }
+    Ok(raw.clone())
+}
+
+/// `options.hooks.<name>` as sent, if `options.hooks` is an object that has it. `options.hooks:
+/// null` binds nothing, like an absent `hooks`.
+fn hook_binding<'a>(options: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    options?.get("hooks")?.as_object()?.get(name)
+}
+
+/// Reads a manifest's `hooks`: absent or `null` is none; otherwise an array of
+/// `{ "name", "kind", "optional"?, "args"? }`. The list-of-names form is refused with a message
+/// that names the object form, and so is `kind: "internalQuery"`: nothing can call an internal
+/// query yet, so such a hook could never run.
+fn parse_hooks(value: Option<&Value>) -> Result<Vec<Hook>, String> {
+    const SHAPE: &str = r#"{"name": "sendInvitation", "kind": "internalAction", "args": {"email": "string"}}"#;
+    let items = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(format!("hooks must be an array of hook declarations, each like {SHAPE}")),
+    };
+    let mut out: Vec<Hook> = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        let entry = match item {
+            Value::Object(entry) => entry,
+            Value::String(_) => {
+                return Err(format!(
+                    "hooks[{at}] is a bare name: the list-of-names form is not accepted; declare each hook as an object like {SHAPE}"
+                ));
+            }
+            _ => return Err(format!("hooks[{at}] must be an object like {SHAPE}")),
+        };
+        let name = match entry.get("name") {
+            Some(Value::String(name)) if valid_hook_name(name) => name.clone(),
+            _ => {
+                return Err(format!(
+                    "hooks[{at}].name must be a letter, then letters, digits or '_', up to {MAX_HOOK_NAME_LEN}"
+                ));
+            }
+        };
+        if out.iter().any(|seen| seen.name == name) {
+            return Err(format!("hooks[{at}]: hook {name:?} is declared twice"));
+        }
+        let kind = match entry.get("kind") {
+            Some(Value::String(kind)) if kind == "internalQuery" => {
+                return Err(format!(
+                    "hooks[{at}].kind \"internalQuery\" is not accepted: nothing can call an internal query yet; use \"internalAction\" or \"internalMutation\""
+                ));
+            }
+            Some(Value::String(kind)) => HookKind::parse(kind),
+            _ => None,
+        }
+        .ok_or_else(|| format!("hooks[{at}].kind must be \"internalAction\" or \"internalMutation\""))?;
+        let optional = match entry.get("optional") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(format!("hooks[{at}].optional must be a boolean")),
+        };
+        let mut args = BTreeMap::new();
+        match entry.get("args") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(fields)) => {
+                for (field, ty) in fields {
+                    if field.is_empty() {
+                        return Err(format!("hooks[{at}].args has an empty field name"));
+                    }
+                    let arg = ty.as_str().and_then(HookArg::parse).ok_or_else(|| {
+                        format!(
+                            "hooks[{at}].args.{field} must be \"string\", \"number\", \"boolean\" or \"any\", optionally with a \"?\" suffix"
+                        )
+                    })?;
+                    args.insert(field.clone(), arg);
+                }
+            }
+            Some(_) => return Err(format!("hooks[{at}].args must be an object of field name to type")),
+        }
+        out.push(Hook { name, kind, optional, args });
+    }
+    Ok(out)
+}
+
+fn valid_hook_name(name: &str) -> bool {
+    name.len() <= MAX_HOOK_NAME_LEN
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn parse_env(value: Option<&Value>) -> Result<Vec<EnvEntry>, String> {
@@ -671,6 +898,163 @@ pub fn check_registry(components: &[&Manifest], registry: &Registry) -> Result<(
     findings(out)
 }
 
+/// The engine's name for a function's class, as a scene declares it (`internalAction`, `query`,
+/// `httpAction`, …).
+fn func_class(func: &crate::registry::Func) -> &'static str {
+    if func.http {
+        return "httpAction";
+    }
+    match (func.internal, func.kind) {
+        (true, Kind::Action) => "internalAction",
+        (true, Kind::Mutation) => "internalMutation",
+        (true, Kind::Query) => "internalQuery",
+        (false, Kind::Action) => "action",
+        (false, Kind::Mutation) => "mutation",
+        (false, Kind::Query) => "query",
+    }
+}
+
+/// Whether `validator` accepts every non-null value of `ty`. Exact for `boolean` (both values are
+/// tried). For the others it is structural: `v.any()` accepts everything, `v.optional(x)` what
+/// `x` does, `v.string()` / `v.number()` their type, and a union what one of its members accepts
+/// whole (a union that covers a type only between several members, such as an id and the literal
+/// `""`, is reported as not accepting it). `v.id(…)` refuses `""` and `v.int64()` refuses
+/// fractions, so neither accepts every `string` / `number`.
+fn accepts(validator: &V, ty: ArgType) -> bool {
+    if ty == ArgType::Boolean {
+        return [true, false]
+            .iter()
+            .all(|value| crate::registry::validate_value(validator, &json!(value)).is_ok());
+    }
+    match validator {
+        V::Any => true,
+        V::Optional(inner) => accepts(inner, ty),
+        V::Union(members) => members.iter().any(|member| accepts(member, ty)),
+        V::String => ty == ArgType::String,
+        V::Number => ty == ArgType::Number,
+        _ => false,
+    }
+}
+
+/// Why the args validator `target` (a function's `args`) would refuse a call with what `hook`
+/// sends. The engine checks a call's arguments with `registry::validate_args`: an argument the
+/// target does not declare is refused, and so is a required one that is absent or `null`.
+fn args_findings(hook: &Hook, target: &BTreeMap<String, V>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (field, arg) in &hook.args {
+        let Some(validator) = target.get(field) else {
+            out.push(format!("it has no argument \"{field}\", which the hook sends ({})", arg.label()));
+            continue;
+        };
+        if arg.optional && !matches!(validator, V::Optional(_)) {
+            out.push(format!(
+                "\"{field}\" may be absent or null ({}) but it requires it (declare it with v.optional)",
+                arg.label()
+            ));
+        }
+        if !accepts(validator, arg.ty) {
+            out.push(format!("its validator for \"{field}\" does not accept every {}", arg.ty.as_str()));
+        }
+    }
+    for (field, validator) in target {
+        if !hook.args.contains_key(field) && !matches!(validator, V::Optional(_)) {
+            out.push(format!("it requires \"{field}\", which the hook does not send"));
+        }
+    }
+    out
+}
+
+/// The hook rules, on the evaluated registry. For each installed component: every key of
+/// `options.hooks` is a hook its manifest declares; every hook that is not optional is bound; and
+/// every binding names a function the app unit declares (not a route, a migration, or anything in
+/// a component's namespace, its own included), of the hook's kind, whose `args` accept what the
+/// hook sends (`args_findings`). `options.hooks` absent or `null` binds nothing.
+pub fn check_hooks(installed: &[Installed], registry: &Registry) -> Result<(), String> {
+    let mut out = Vec::new();
+    for component in installed {
+        let manifest = &component.manifest;
+        let unit = &manifest.name;
+        let options = component.options.as_ref();
+        match options.and_then(|options| options.get("hooks")) {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(bound)) => {
+                for name in bound.keys() {
+                    if !manifest.hooks.iter().any(|hook| hook.name == *name) {
+                        let declared: Vec<&str> = manifest.hooks.iter().map(|hook| hook.name.as_str()).collect();
+                        let declared =
+                            if declared.is_empty() { "none".to_string() } else { declared.join(", ") };
+                        out.push(format!(
+                            "unit \"{unit}\": options.hooks.{name} binds a hook its manifest does not declare (declared: {declared})"
+                        ));
+                    }
+                }
+            }
+            Some(_) => {
+                out.push(format!(
+                    "unit \"{unit}\": options.hooks must be an object of hook name to app function name"
+                ));
+                continue;
+            }
+        }
+        for hook in &manifest.hooks {
+            let what = format!("unit \"{unit}\": hook \"{}\"", hook.name);
+            let kind = hook.kind.as_str();
+            let target = match hook_binding(options, &hook.name) {
+                None | Some(Value::Null) if hook.optional => continue,
+                None | Some(Value::Null) => {
+                    out.push(format!(
+                        "{what} is not bound: set options.hooks.{} to a function of the app, an {kind}",
+                        hook.name
+                    ));
+                    continue;
+                }
+                Some(Value::String(target)) if !target.is_empty() => target.as_str(),
+                Some(_) => {
+                    out.push(format!("{what}: options.hooks.{} must be a function name (a string)", hook.name));
+                    continue;
+                }
+            };
+            let bound = format!("{what} is bound to \"{target}\"");
+            if target.starts_with("http:") || target.starts_with("migration:") {
+                out.push(format!(
+                    "{bound}, a route or migration function (a hook is bound to an {kind} of the app)"
+                ));
+                continue;
+            }
+            if let Some(owner) = installed.iter().find(|other| other.manifest.owns_func(target)) {
+                let whose = if owner.manifest.name == *unit {
+                    "its own namespace".to_string()
+                } else {
+                    format!("the namespace of component \"{}\"", owner.manifest.name)
+                };
+                out.push(format!("{bound}, which is inside {whose} (a hook is bound to a function of the app)"));
+                continue;
+            }
+            let Some(func) = registry.get(target) else {
+                out.push(format!("{bound}, which the app does not declare (declare it as an {kind})"));
+                continue;
+            };
+            let declared_by = registry.func_unit(target);
+            if declared_by != crate::deploy::APP_UNIT {
+                out.push(format!("{bound}, which unit \"{declared_by}\" declares (a hook is bound to a function of the app)"));
+                continue;
+            }
+            if func.http || !func.internal || func.kind != hook.kind.kind() {
+                out.push(format!("{bound}, which is declared as {}; the hook needs an {kind}", func_class(func)));
+                continue;
+            }
+            let problems = args_findings(hook, &func.args);
+            if !problems.is_empty() {
+                out.push(format!(
+                    "{bound}, whose args do not accept what the hook sends: {}",
+                    problems.join(", ")
+                ));
+            }
+        }
+    }
+    findings(out)
+}
+
 /// A `components` row: name, installed_at, updated_at.
 type TimesRow = (String, DateTime<Utc>, DateTime<Utc>);
 
@@ -701,8 +1085,9 @@ pub async fn http_components(State(engine): State<Arc<Engine>>, headers: HeaderM
     };
     let components: Vec<Value> = live
         .iter()
-        .map(|manifest| {
-            let mut out = manifest.to_json(&env);
+        .map(|component| {
+            let manifest = &component.manifest;
+            let mut out = manifest.to_json(&env, component.options.as_ref());
             let at = times.get(&manifest.name);
             if let Value::Object(map) = &mut out {
                 map.insert("installedAt".into(), json!(at.map(|(i, _)| i.to_rfc3339())));
@@ -816,7 +1201,7 @@ mod tests {
         assert_eq!(m.mode, Mode::Library);
         assert_eq!(m.schema_version, None);
         assert!(m.engine_requires.is_empty() && m.env.is_empty() && m.conflicts.is_empty());
-        assert!(m.hooks.is_null());
+        assert!(m.hooks.is_empty());
         // Unknown keys are kept in `raw` and otherwise ignored.
         let extra = with(raw, "description", json!("x"));
         assert!(Manifest::parse("orgs", &extra).is_ok());
@@ -1184,5 +1569,333 @@ mod tests {
     fn the_canonical_manifest_sorts_keys_at_every_level() {
         let raw = json!({ "b": 1, "a": { "d": [true, null], "c": "x\"" } });
         assert_eq!(canonical_json(&raw), r#"{"a":{"c":"x\"","d":[true,null]},"b":1}"#);
+    }
+
+    fn orgs_with_hooks(hooks: Value) -> Manifest {
+        let raw = json!({ "name": "orgs", "package": "p", "version": "1", "mode": "library",
+                          "legacyNames": ["memberAdd"], "hooks": hooks });
+        Manifest::parse("orgs", &raw).unwrap()
+    }
+
+    fn send_invitation() -> Value {
+        json!([{ "name": "sendInvitation", "kind": "internalAction",
+                 "args": { "tenantId": "string", "email": "string", "expiresAt": "number",
+                           "resend": "boolean", "inviterName": "string?" } }])
+    }
+
+    #[test]
+    fn hooks_are_declared_as_objects_with_a_kind_and_typed_args() {
+        let m = orgs_with_hooks(json!([
+            { "name": "sendInvitation", "kind": "internalAction", "args": { "email": "string", "meta": "any?" } },
+            { "name": "onJoin", "kind": "internalMutation", "optional": true },
+            { "name": "check_it", "kind": "internalMutation", "args": null, "note": "unknown keys are ignored" }
+        ]));
+        assert_eq!(m.hooks.len(), 3);
+        assert_eq!(m.hooks[0].kind, HookKind::InternalAction);
+        assert!(!m.hooks[0].optional);
+        assert_eq!(m.hooks[0].args["email"], HookArg { ty: ArgType::String, optional: false });
+        assert_eq!(m.hooks[0].args["meta"], HookArg { ty: ArgType::Any, optional: true });
+        assert!(m.hooks[1].optional && m.hooks[1].args.is_empty());
+        assert_eq!(m.hooks[2].kind, HookKind::InternalMutation);
+        assert!(!m.hooks[2].optional && m.hooks[2].args.is_empty());
+
+        let cases = [
+            (json!({ "sendInvitation": { "args": {} } }), "hooks must be an array of hook declarations"),
+            (json!(["sendInvitation"]), "hooks[0] is a bare name: the list-of-names form is not accepted"),
+            (json!([1]), "hooks[0] must be an object"),
+            (json!([{ "kind": "internalAction" }]), "hooks[0].name"),
+            (json!([{ "name": "1x", "kind": "internalAction" }]), "hooks[0].name"),
+            (json!([{ "name": "a-b", "kind": "internalAction" }]), "hooks[0].name"),
+            (json!([{ "name": "x".repeat(65), "kind": "internalAction" }]), "hooks[0].name"),
+            (json!([{ "name": "x" }]), "hooks[0].kind must be \"internalAction\" or \"internalMutation\""),
+            (json!([{ "name": "x", "kind": "action" }]), "hooks[0].kind must be"),
+            (
+                json!([{ "name": "x", "kind": "internalQuery" }]),
+                "hooks[0].kind \"internalQuery\" is not accepted: nothing can call an internal query yet",
+            ),
+            (json!([{ "name": "x", "kind": "internalAction", "optional": "no" }]), "hooks[0].optional"),
+            (json!([{ "name": "x", "kind": "internalAction", "args": [] }]), "hooks[0].args must be an object"),
+            (json!([{ "name": "x", "kind": "internalAction", "args": { "a": "int64" } }]), "hooks[0].args.a must be"),
+            (json!([{ "name": "x", "kind": "internalAction", "args": { "a": "string??" } }]), "hooks[0].args.a must be"),
+            (json!([{ "name": "x", "kind": "internalAction", "args": { "": "string" } }]), "empty field name"),
+            (
+                json!([{ "name": "x", "kind": "internalAction" }, { "name": "x", "kind": "internalMutation" }]),
+                "hooks[1]: hook \"x\" is declared twice",
+            ),
+        ];
+        for (hooks, needle) in cases {
+            let raw = json!({ "name": "orgs", "package": "p", "version": "1", "mode": "library", "hooks": hooks });
+            let err = Manifest::parse("orgs", &raw).unwrap_err();
+            assert!(err.contains(needle), "{hooks}: {err} (expected {needle:?})");
+        }
+    }
+
+    #[test]
+    fn options_are_a_bounded_object_in_stored_form() {
+        let ok = json!({ "hooks": { "sendInvitation": "mail:send" }, "limits": { "n": 3 } });
+        assert_eq!(parse_options(&ok).unwrap(), ok);
+        assert_eq!(parse_options(&json!({})).unwrap(), json!({}));
+        let big = json!({ "text": "x".repeat(MAX_OPTIONS_BYTES) });
+        let cases = [
+            (json!(null), "options must be a JSON object"),
+            (json!(["x"]), "options must be a JSON object"),
+            (json!({ "hooks": { "a": "b\u{0}" } }), "options.hooks.a contains the NUL"),
+            (json!({ "n": 1.5 }), "options.n must be an integer"),
+            (big, "limit 65536"),
+        ];
+        for (raw, needle) in cases {
+            let err = parse_options(&raw).unwrap_err();
+            assert!(err.contains(needle), "{err} (expected {needle:?})");
+        }
+    }
+
+    /// A registry with `name` declared by `unit` as `class` with `args`.
+    fn declare_fn(reg: &mut Registry, unit: &str, name: &str, class: &str, args: &[(&str, V)]) {
+        let (kind, internal, http) = match class {
+            "internalAction" => (Kind::Action, true, false),
+            "internalMutation" => (Kind::Mutation, true, false),
+            "internalQuery" => (Kind::Query, true, false),
+            "mutation" => (Kind::Mutation, false, false),
+            "httpAction" => (Kind::Action, true, true),
+            other => panic!("{other}"),
+        };
+        reg.set_unit(unit.into());
+        assert!(reg.claim_func(name));
+        let args = args.iter().map(|(field, v)| (field.to_string(), v.clone())).collect();
+        reg.insert(
+            name.into(),
+            crate::registry::Func { kind, args, returns: None, internal, http, access: None },
+        );
+    }
+
+    fn opt(v: V) -> V {
+        V::Optional(Box::new(v))
+    }
+
+    /// The args `docs/operations/orgs.md` asks of the invitation hook's target, as the app writes them.
+    fn mail_args() -> Vec<(&'static str, V)> {
+        vec![
+            ("tenantId", V::String),
+            ("email", V::String),
+            ("expiresAt", V::Number),
+            ("resend", V::Boolean),
+            ("inviterName", opt(V::String)),
+        ]
+    }
+
+    fn installed(manifest: Manifest, options: Value) -> Installed {
+        Installed { manifest, options: Some(options) }
+    }
+
+    fn bound(target: &str) -> Value {
+        json!({ "hooks": { "sendInvitation": target } })
+    }
+
+    #[test]
+    fn a_hook_is_bound_to_an_app_function_of_its_kind() {
+        let orgs = orgs_with_hooks(send_invitation());
+        let mut reg = Registry::default();
+        declare_fn(&mut reg, "orgs", "orgs:create", "mutation", &[]);
+        declare_fn(&mut reg, "orgs", "memberAdd", "mutation", &[]);
+        declare_fn(&mut reg, "orgs", "orgs:mail", "internalAction", &mail_args());
+        declare_fn(&mut reg, "app", "mail:send", "internalAction", &mail_args());
+        declare_fn(&mut reg, "app", "mail:queue", "internalMutation", &mail_args());
+        declare_fn(&mut reg, "app", "mail:public", "mutation", &mail_args());
+        declare_fn(&mut reg, "app", "mail:read", "internalQuery", &mail_args());
+        declare_fn(&mut reg, "app", "http:POST /mail", "httpAction", &[]);
+
+        check_hooks(&[installed(orgs.clone(), bound("mail:send"))], &reg).unwrap();
+
+        let check = |options: Option<Value>| {
+            check_hooks(&[Installed { manifest: orgs.clone(), options }], &reg).unwrap_err()
+        };
+        let cases = [
+            (None, "unit \"orgs\": hook \"sendInvitation\" is not bound: set options.hooks.sendInvitation to a function of the app, an internalAction"),
+            (Some(json!({})), "is not bound"),
+            (Some(json!({ "hooks": {} })), "is not bound"),
+            (Some(bound("mail:sned")), "is bound to \"mail:sned\", which the app does not declare"),
+            (Some(bound("mail:queue")), "is bound to \"mail:queue\", which is declared as internalMutation; the hook needs an internalAction"),
+            (Some(bound("mail:public")), "which is declared as mutation; the hook needs an internalAction"),
+            (Some(bound("mail:read")), "which is declared as internalQuery; the hook needs an internalAction"),
+            (Some(bound("http:POST /mail")), "a route or migration function"),
+            (Some(bound("orgs:mail")), "is bound to \"orgs:mail\", which is inside its own namespace"),
+            (Some(bound("memberAdd")), "is bound to \"memberAdd\", which is inside its own namespace"),
+            (Some(bound("")), "options.hooks.sendInvitation must be a function name"),
+            (Some(json!({ "hooks": { "sendInvitation": 1 } })), "must be a function name"),
+            (Some(json!({ "hooks": ["mail:send"] })), "unit \"orgs\": options.hooks must be an object"),
+            (
+                Some(json!({ "hooks": { "sendInvitation": "mail:send", "sendInvitaton": "mail:send" } })),
+                "unit \"orgs\": options.hooks.sendInvitaton binds a hook its manifest does not declare (declared: sendInvitation)",
+            ),
+        ];
+        for (options, needle) in cases {
+            let err = check(options.clone());
+            assert!(err.contains(needle), "{options:?}: {err} (expected {needle:?})");
+        }
+
+        // A manifest without hooks: any binding is a typo.
+        let bare = orgs_with_hooks(json!([]));
+        let err = check_hooks(&[installed(bare, bound("mail:send"))], &reg).unwrap_err();
+        assert!(err.contains("(declared: none)"), "{err}");
+
+        // An optional hook may stay unbound (absent or null), and is checked when bound.
+        let optional = orgs_with_hooks(json!([{ "name": "sendInvitation", "kind": "internalAction", "optional": true }]));
+        check_hooks(&[Installed { manifest: optional.clone(), options: None }], &reg).unwrap();
+        check_hooks(&[installed(optional.clone(), json!({ "hooks": { "sendInvitation": null } }))], &reg).unwrap();
+        let err = check_hooks(&[installed(optional, bound("mail:queue"))], &reg).unwrap_err();
+        assert!(err.contains("internalMutation"), "{err}");
+
+        // A target inside another installed component's namespace.
+        let cf = Manifest::parse("cf", &json!({ "name": "cf", "package": "p", "version": "1", "mode": "isolated" })).unwrap();
+        declare_fn(&mut reg, "cf", "cf:mail", "internalAction", &mail_args());
+        let err = check_hooks(
+            &[installed(orgs.clone(), bound("cf:mail")), Installed { manifest: cf, options: None }],
+            &reg,
+        )
+        .unwrap_err();
+        assert!(err.contains("is bound to \"cf:mail\", which is inside the namespace of component \"cf\""), "{err}");
+    }
+
+    #[test]
+    fn options_hooks_null_is_treated_like_absent() {
+        let reg = Registry::default();
+        // A required hook: `hooks: null` reports it unbound, exactly as an absent `hooks` does.
+        let orgs = orgs_with_hooks(send_invitation());
+        let null = check_hooks(&[installed(orgs.clone(), json!({ "hooks": null }))], &reg).unwrap_err();
+        let absent = check_hooks(&[installed(orgs.clone(), json!({}))], &reg).unwrap_err();
+        assert_eq!(null, absent);
+        assert!(null.contains("hook \"sendInvitation\" is not bound"), "{null}");
+        assert!(!null.contains("options.hooks must be an object"), "{null}");
+        // Only optional hooks, or none: `hooks: null` passes.
+        let optional = orgs_with_hooks(json!([{ "name": "onJoin", "kind": "internalMutation", "optional": true }]));
+        check_hooks(&[installed(optional.clone(), json!({ "hooks": null, "brand": "Acme" }))], &reg).unwrap();
+        check_hooks(&[installed(orgs_with_hooks(json!([])), json!({ "hooks": null }))], &reg).unwrap();
+        // `GET /admin/components` shows the hook unbound and the options as sent.
+        let env = crate::envvars::compose(BTreeMap::new(), BTreeMap::new(), 0);
+        let options = json!({ "hooks": null });
+        let out = optional.to_json(&env, Some(&options));
+        assert!(out["hooks"][0]["target"].is_null(), "{out}");
+        assert_eq!(out["options"], options);
+    }
+
+    #[test]
+    fn a_hook_target_must_accept_every_call_the_hook_makes() {
+        let orgs = orgs_with_hooks(send_invitation());
+        let run = |args: Vec<(&str, V)>| {
+            let mut reg = Registry::default();
+            declare_fn(&mut reg, "app", "mail:send", "internalAction", &args);
+            check_hooks(&[installed(orgs.clone(), bound("mail:send"))], &reg)
+        };
+        let with = |field: &'static str, v: Option<V>| {
+            let mut args: Vec<(&str, V)> = mail_args().into_iter().filter(|(f, _)| *f != field).collect();
+            if let Some(v) = v {
+                args.push((field, v));
+            }
+            args
+        };
+        // Wider validators accept.
+        for args in [
+            with("email", Some(V::Any)),
+            with("email", Some(opt(V::String))),
+            with("expiresAt", Some(V::Union(vec![V::Null, V::Number]))),
+            with("resend", Some(V::Union(vec![V::Literal(json!(true)), V::Literal(json!(false))]))),
+            with("inviterName", Some(opt(V::Any))),
+            {
+                let mut args = mail_args();
+                args.push(("locale", opt(V::String)));
+                args
+            },
+        ] {
+            run(args.clone()).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        }
+        // Narrower ones do not, and the message names the field.
+        let cases = [
+            (with("email", None), "it has no argument \"email\", which the hook sends (string)"),
+            (with("inviterName", None), "it has no argument \"inviterName\""),
+            (with("inviterName", Some(V::String)), "\"inviterName\" may be absent or null (string?) but it requires it"),
+            (with("email", Some(V::Number)), "its validator for \"email\" does not accept every string"),
+            (with("email", Some(V::Id("users".into()))), "\"email\" does not accept every string"),
+            (with("expiresAt", Some(V::Int64)), "\"expiresAt\" does not accept every number"),
+            (with("resend", Some(V::Literal(json!(true)))), "\"resend\" does not accept every boolean"),
+            (with("email", Some(V::Union(vec![V::Id("users".into()), V::Literal(json!(""))]))), "\"email\" does not accept every string"),
+            (
+                {
+                    let mut args = mail_args();
+                    args.push(("orgName", V::String));
+                    args
+                },
+                "it requires \"orgName\", which the hook does not send",
+            ),
+        ];
+        for (args, needle) in cases {
+            let err = run(args.clone()).unwrap_err();
+            assert!(err.contains("is bound to \"mail:send\", whose args do not accept what the hook sends"), "{err}");
+            assert!(err.contains(needle), "{args:?}: {err} (expected {needle:?})");
+        }
+        // `any` needs a validator that takes every non-null value.
+        let anything = orgs_with_hooks(json!([{ "name": "sendInvitation", "kind": "internalAction", "args": { "payload": "any" } }]));
+        let mut reg = Registry::default();
+        declare_fn(&mut reg, "app", "mail:send", "internalAction", &[("payload", V::Any)]);
+        check_hooks(&[installed(anything.clone(), bound("mail:send"))], &reg).unwrap();
+        let mut reg = Registry::default();
+        declare_fn(&mut reg, "app", "mail:send", "internalAction", &[("payload", V::Record(Box::new(V::Any)))]);
+        let err = check_hooks(&[installed(anything, bound("mail:send"))], &reg).unwrap_err();
+        assert!(err.contains("\"payload\" does not accept every any"), "{err}");
+    }
+
+    /// The same check on a registry V8 builds from real units, so the validators are the ones
+    /// `v.*` produces.
+    #[tokio::test]
+    async fn hook_bindings_are_checked_against_the_evaluated_app() {
+        let manifest = json!({ "name": "orgs", "package": "p", "version": "1", "mode": "library", "hooks": send_invitation() });
+        let orgs = r#"internalMutation("orgs:invite", { args: {}, handler: async () => null });"#;
+        let app = |args: &str| {
+            format!(
+                r#"internalAction("mail:send", {{ args: {{ {args} }}, handler: async () => null }});
+                   internalMutation("mail:queue", {{ args: {{}}, handler: async () => null }});"#
+            )
+        };
+        let good = "tenantId: v.string(), email: v.string(), expiresAt: v.number(), resend: v.boolean(), inviterName: v.optional(v.string())";
+        let load = |app_js: String, options: Value| {
+            let units = units_of(json!([
+                { "name": "orgs", "js": orgs, "manifest": manifest.clone(), "options": options },
+                { "name": "app", "js": app_js }
+            ]));
+            async move {
+                let reg = register(&units).await.unwrap();
+                check_registry(&units.components(), &reg).unwrap();
+                check_hooks(&units.installed(), &reg)
+            }
+        };
+        load(app(good), bound("mail:send")).await.unwrap();
+        let err = load(app(good), bound("mail:queue")).await.unwrap_err();
+        assert!(err.contains("declared as internalMutation"), "{err}");
+        let err = load(app(&good.replace("v.optional(v.string())", "v.string()")), bound("mail:send")).await.unwrap_err();
+        assert!(err.contains("\"inviterName\" may be absent or null"), "{err}");
+        let err = load(app(&good.replace("expiresAt: v.number()", "expiresAt: v.int64()")), bound("mail:send"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("\"expiresAt\" does not accept every number"), "{err}");
+    }
+
+    #[test]
+    fn get_components_lists_hooks_with_their_targets_and_the_options() {
+        let orgs = orgs_with_hooks(json!([
+            { "name": "sendInvitation", "kind": "internalAction", "args": { "email": "string", "name": "string?" } },
+            { "name": "onJoin", "kind": "internalMutation", "optional": true }
+        ]));
+        let env = crate::envvars::compose(BTreeMap::new(), BTreeMap::new(), 0);
+        let options = json!({ "hooks": { "sendInvitation": "mail:send" }, "brand": "Acme" });
+        let out = orgs.to_json(&env, Some(&options));
+        assert_eq!(
+            out["hooks"],
+            json!([
+                { "name": "sendInvitation", "kind": "internalAction", "optional": false,
+                  "args": { "email": "string", "name": "string?" }, "target": "mail:send" },
+                { "name": "onJoin", "kind": "internalMutation", "optional": true, "args": {}, "target": null }
+            ])
+        );
+        assert_eq!(out["options"], options);
+        assert!(orgs.to_json(&env, None)["options"].is_null());
     }
 }
