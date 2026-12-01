@@ -261,8 +261,11 @@ const TEMPLATE: &str = r#"
   // Declarations (register, index, cron...) reach the engine only while the scene loads, when the registry
   // is built. During a call the registry is already complete: repeating them cost ~16 ops per call and, in a
   // mutation, one savepoint each. During a call the scene only fills __handlers.
+  // While loading, a declaration that arrives after the scene was evaluated (a promise that
+  // declares when it resolves) is rejected: it is not attributed to the last unit.
   function __decl(op, payload) {
     if (__vitralInput.call) return null;
+    if (__loaded) throw new Error("declaration outside the scene load: " + op);
     return __loadCall(op, payload);
   }
 
@@ -737,6 +740,14 @@ const TEMPLATE: &str = r#"
       },
     };
   }
+
+  // Components (src/components.rs): a bundle with components is one block per unit, each one
+  // preceded by this marker, so the engine records which unit declares what. The marker is
+  // written by the engine (`deploy::Units::scene_js`); inside each unit's block the name is
+  // shadowed, so a unit's own code cannot reattribute declarations through the marker. This is
+  // not isolation: the units are spliced in as text. Without markers (the app unit alone,
+  // `SCENES_DIR`) everything belongs to `app`.
+  const __vitralUnit = (name) => { __decl("unit", { name }); };
 
   // The scene cannot reach engine internals: these names are shadowed in its block (the public
   // functions above still see the real ones, through lexical scope).

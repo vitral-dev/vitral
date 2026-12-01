@@ -13,11 +13,16 @@ use vitral::subscribe::Principal;
 
 const ADMIN: &str = "admin-token-for-deploy-tests-0123456789";
 
+/// The value of `DEPLOY_TEST_PRESENT`, the variable a test component requires. Never returned by
+/// `GET /admin/components`.
+const PRESENT_VALUE: &str = "deploy-test-secret-value-7c1f";
+
 /// Once, before any engine: process variables are shared by the whole binary.
 fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         std::env::set_var("VITRAL_ADMIN_TOKEN", ADMIN);
+        std::env::set_var("VITRAL_ENV_DEPLOY_TEST_PRESENT", PRESENT_VALUE);
     });
 }
 
@@ -454,11 +459,11 @@ async fn a_push_engine_boots_an_old_row_without_units() {
 }
 
 #[tokio::test]
-async fn a_stored_units_list_with_a_component_boots_empty_and_says_why() {
+async fn a_stored_units_list_that_no_longer_parses_boots_empty_and_says_why() {
     init();
     let dir = TempDir::new("stored-component");
     let server = TestServer::start_push(&dir.0, false).await.unwrap();
-    // As a newer engine with components might store it: this one only loads the app unit.
+    // A list this engine does not accept (a reserved component name, without a manifest).
     let units = json!([{ "name": "app", "js": NOTES_V1 }, { "name": "auth", "js": "" }]);
     sqlx::query("INSERT INTO scene_bundles (sha256, js, units) VALUES ($1, $2, $3)")
         .bind("0".repeat(64))
@@ -476,15 +481,16 @@ async fn a_stored_units_list_with_a_component_boots_empty_and_says_why() {
     assert!(engine.registry_snapshot().is_empty());
     let status = engine.deploy_status();
     let message = status["lastError"]["message"].as_str().unwrap_or("");
-    assert!(message.contains("did not load at boot") && message.contains("not supported yet"), "{status}");
+    assert!(message.contains("did not load at boot") && message.contains("reserved"), "{status}");
     assert_eq!(status["sha256"], app_sha(""));
+    assert!(engine.live_components().is_empty());
     engine.request_shutdown();
     engine.pool().close().await;
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn the_old_body_and_unsupported_units_are_rejected_and_change_nothing() {
+async fn the_old_body_and_malformed_units_are_rejected_and_change_nothing() {
     init();
     let dir = TempDir::new("units");
     let server = TestServer::start_push(&dir.0, false).await.unwrap();
@@ -501,15 +507,21 @@ async fn the_old_body_and_unsupported_units_are_rejected_and_change_nothing() {
         (json!({ "units": [{ "name": "app" }] }), "bad_request"),
         (json!({ "units": [{ "js": v2 }] }), "bad_request"),
         (json!({ "units": [{ "name": "app", "js": 1 }] }), "bad_request"),
-        // A component, alone or next to the app: not supported yet, never evaluated or stored.
-        (json!({ "units": [{ "name": "auth", "js": v2 }] }), "components_unsupported"),
+        // A reserved component name, alone or next to the app; two app units; a manifest on the
+        // app; a component without a manifest. Never evaluated or stored.
+        (json!({ "units": [{ "name": "auth", "js": v2, "manifest": {} }] }), "bad_request"),
         (
-            json!({ "units": [{ "name": "app", "js": v2 }, { "name": "auth", "js": v2 }] }),
-            "components_unsupported",
+            json!({ "units": [{ "name": "app", "js": v2 }, { "name": "auth", "js": v2, "manifest": {} }] }),
+            "bad_request",
         ),
         (
             json!({ "units": [{ "name": "app", "js": v2 }, { "name": "app", "js": v2 }] }),
-            "components_unsupported",
+            "bad_request",
+        ),
+        (json!({ "units": [{ "name": "app", "js": v2, "manifest": orgs_manifest() }] }), "bad_request"),
+        (
+            json!({ "units": [{ "name": "app", "js": v2 }, { "name": "orgs", "js": ORGS_JS }] }),
+            "invalid_manifest",
         ),
     ];
     for route in ["deploy", "codegen"] {
@@ -527,8 +539,10 @@ async fn the_old_body_and_unsupported_units_are_rejected_and_change_nothing() {
             "the old body's error names the new shape: {message}"
         );
     }
-    let (_, component) = post_admin(&server, "deploy", &json!({ "units": [{ "name": "auth", "js": v2 }] })).await;
-    assert!(component["error"].as_str().unwrap().contains("components are not supported yet"), "{component}");
+    let (_, component) =
+        post_admin(&server, "deploy", &json!({ "units": [{ "name": "app", "js": v2 }, { "name": "orgs", "js": "" }] }))
+            .await;
+    assert!(component["error"].as_str().unwrap().contains("needs its \"manifest\""), "{component}");
 
     // None of the rejected requests changed the live code, stored a bundle or counted as a failed
     // deploy.
@@ -573,6 +587,9 @@ async fn dir_mode_rejects_deploys_and_still_loads_scenes_dir() {
     assert_eq!(names(&listed), vec!["addNote", "listNotes"]);
     assert!(listed["appliedAt"].is_null(), "{listed}");
     assert!(listed["lastError"].is_null(), "a refused deploy is not a failed one: {listed}");
+    // `SCENES_DIR` is the app unit alone: no components, the capabilities still listed.
+    let (listed, _) = components(&server).await;
+    assert_eq!(listed, json!({ "components": [], "capabilities": ["components-v1"] }));
 
     let ws = WsClient::connect(&server.url).await.unwrap();
     let first = ws.subscribe("s", "listNotes", json!({})).await.unwrap();
@@ -630,6 +647,23 @@ async fn deploy_and_functions_need_the_admin_token() {
 
     let list = http.get(format!("{base}/admin/functions")).send().await.unwrap();
     assert_eq!(list.status(), 401);
+    let components = http.get(format!("{base}/admin/components")).send().await.unwrap();
+    assert_eq!(components.status(), 401);
+    let components = http
+        .get(format!("{base}/admin/components"))
+        .bearer_auth(&key.plaintext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(components.status(), 401, "a server key is not an admin token");
+    let data_key = vitral::adminkeys::create(server.pool(), "data-reader", "data:read").await.unwrap();
+    let components = http
+        .get(format!("{base}/admin/components"))
+        .bearer_auth(&data_key.plaintext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(components.status(), 401, "a data-browser key is not an admin token");
 
     // None of those deployed anything.
     assert!(stored_bundles(&server).await.is_empty());
@@ -899,5 +933,439 @@ async fn codegen_needs_the_admin_token_and_refuses_a_browser() {
 
     assert!(stored_bundles(&server).await.is_empty());
     assert_eq!(functions(&server).await["functions"], json!([]));
+    server.shutdown().await;
+}
+
+// Components: a component unit next to the app, the load-time rules, and restart.
+
+/// A small library-mode component: its own table and index, the shared `members` table, a legacy
+/// function name, a route, a cron, and a file-level `const` that the app declares too (each unit
+/// is evaluated in its own block, so the two do not collide).
+const ORGS_JS: &str = r#"
+const LABEL = "orgs";
+defineTable("orgs", { slug: v.string() });
+defineTable("members", { userId: v.string(), role: v.string() });
+index("orgs", "by_slug", ["slug"]);
+
+mutation("orgs:create", {
+  access: { public: "deploy test fixture, open on purpose" },
+  args: { slug: v.string() },
+  handler: async (ctx, args) => {
+    await ctx.db.insert("orgs", { id: ctx.newId(), tenantId: "t", slug: args.slug });
+    return LABEL;
+  },
+});
+
+query("memberCount", {
+  access: { public: "deploy test fixture, open on purpose" },
+  args: {},
+  handler: async (ctx) => (await ctx.db.query("members").where({ tenantId: "t" }).collect()).length,
+});
+
+internalMutation("orgs:sweep", { args: {}, handler: async () => null });
+cronJobs().interval("orgs.sweep", { hours: 1 }, "orgs:sweep", {});
+
+httpAction({
+  path: "/orgs/ping",
+  method: "GET",
+  access: { public: "deploy test fixture, open on purpose" },
+  handler: async () => ({ status: 200, body: LABEL }),
+});
+"#;
+
+/// A public declaration's `access`, for the scripts the rule cases build.
+const PUBLIC: &str = r#"access: { public: "deploy test fixture, open on purpose" }"#;
+
+fn orgs_manifest() -> Value {
+    json!({
+        "name": "orgs",
+        "package": "@vitral-dev/orgs",
+        "version": "1.0.0",
+        "schemaVersion": 1,
+        "mode": "library",
+        "engine": { "requires": ["components-v1"] },
+        "env": [
+            { "name": "DEPLOY_TEST_PRESENT", "required": true, "secret": true },
+            { "pattern": "ORGS_*_URL" }
+        ],
+        "exports": ["orgs:sweep"],
+        "hooks": { "sendInvitation": { "args": {} } },
+        "conflicts": ["members"],
+        "tables": { "members": "shared" },
+        "legacyNames": ["memberCount"]
+    })
+}
+
+/// The app next to the component: the notes app plus its own `LABEL`.
+fn app_with_label() -> String {
+    let label = r#"
+const LABEL = "app";
+query("appLabel", {
+  access: { public: "deploy test fixture, open on purpose" },
+  args: {},
+  handler: async () => LABEL,
+});
+"#;
+    format!("{NOTES_V1}\n{label}")
+}
+
+fn unit(name: &str, js: &str, manifest: Value) -> Value {
+    json!({ "name": name, "js": js, "manifest": manifest })
+}
+
+/// `{"units": [orgs, app]}` with the given component script, manifest and app script.
+fn with_orgs(orgs_js: &str, manifest: Value, app_js: &str) -> Value {
+    json!({ "units": [unit("orgs", orgs_js, manifest), { "name": "app", "js": app_js }] })
+}
+
+fn component_body() -> Value {
+    with_orgs(ORGS_JS, orgs_manifest(), &app_with_label())
+}
+
+fn units_sha(body: &Value) -> String {
+    Units::parse(&body["units"]).unwrap().sha256()
+}
+
+async fn components(server: &TestServer) -> (Value, String) {
+    let res = reqwest::Client::new()
+        .get(format!("{}/admin/components", http_base(server)))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers().get("cache-control").unwrap(), "no-store");
+    let (status, body) = read_json(res).await;
+    assert_eq!(status, 200, "{body}");
+    let text = body.to_string();
+    (body, text)
+}
+
+fn unit_of(listed: &Value, name: &str) -> String {
+    let found = listed["functions"].as_array().unwrap().iter().find(|f| f["name"] == name);
+    let found = found.unwrap_or_else(|| panic!("{name} not listed: {listed}"));
+    found["unit"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_component_deploys_next_to_the_app_and_every_declaration_has_its_unit() {
+    init();
+    let dir = TempDir::new("component");
+    let server = TestServer::start_push(&dir.0, false).await.unwrap();
+
+    let body = component_body();
+    let (status, applied) = post_admin(&server, "deploy", &body).await;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["sha256"], units_sha(&body));
+    let listed = functions(&server).await;
+    assert_eq!(listed["sha256"], units_sha(&body));
+    for (name, owner) in [
+        ("orgs:create", "orgs"),
+        ("memberCount", "orgs"),
+        ("orgs:sweep", "orgs"),
+        ("http:GET /orgs/ping", "orgs"),
+        ("addNote", "app"),
+        ("listNotes", "app"),
+        ("appLabel", "app"),
+    ] {
+        assert_eq!(unit_of(&applied, name), owner, "{name}");
+        assert_eq!(unit_of(&listed, name), owner, "{name}");
+    }
+    // Codegen still walks the whole registry: the component's public functions are typed too.
+    assert!(listed["api"].as_str().unwrap().contains("\"orgs:create\""), "{listed}");
+
+    // Both units run, and each sees its own `LABEL`.
+    let ws = WsClient::connect(&server.url).await.unwrap();
+    let m = ws.mutate("m", "orgs:create", json!({ "slug": "acme" })).await.unwrap();
+    assert_eq!(m["type"], "mutation_ok", "{m}");
+    assert_eq!(m["result"], "orgs");
+    let label = ws.subscribe("s", "appLabel", json!({})).await.unwrap();
+    assert_eq!(label["result"], "app", "{label}");
+    let ping = reqwest::get(format!("{}/http/orgs/ping", http_base(&server))).await.unwrap();
+    assert_eq!(ping.status(), 200);
+    assert_eq!(ping.text().await.unwrap(), "orgs");
+
+    // `GET /admin/components`: the manifest, which variables are set (never their values), the
+    // engine capabilities, and when the component was installed.
+    let (listed, text) = components(&server).await;
+    assert!(!text.contains(PRESENT_VALUE), "a variable value leaked: {text}");
+    assert_eq!(listed["capabilities"], json!(["components-v1"]));
+    assert_eq!(listed["components"].as_array().unwrap().len(), 1, "{listed}");
+    let orgs = &listed["components"][0];
+    assert_eq!(orgs["name"], "orgs");
+    assert_eq!(orgs["package"], "@vitral-dev/orgs");
+    assert_eq!(orgs["version"], "1.0.0");
+    assert_eq!(orgs["schemaVersion"], 1);
+    assert_eq!(orgs["mode"], "library");
+    assert_eq!(orgs["engineRequires"], json!(["components-v1"]));
+    assert_eq!(
+        orgs["env"],
+        json!([
+            { "name": "DEPLOY_TEST_PRESENT", "required": true, "secret": true, "set": true },
+            { "pattern": "ORGS_*_URL", "required": false, "secret": false, "set": false }
+        ])
+    );
+    assert_eq!(orgs["exports"], json!(["orgs:sweep"]));
+    assert_eq!(orgs["conflicts"], json!(["members"]));
+    assert_eq!(orgs["tables"], json!({ "members": "shared" }));
+    assert_eq!(orgs["legacyNames"], json!(["memberCount"]));
+    let installed = orgs["installedAt"].as_str().unwrap().to_string();
+    assert_eq!(orgs["updatedAt"], orgs["installedAt"]);
+
+    // The stored artifact is the units list as sent, manifest included.
+    let units: Value = sqlx::query_scalar("SELECT units FROM scene_bundles ORDER BY id DESC LIMIT 1")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    assert_eq!(units, body["units"]);
+
+    // A new version keeps the install time and moves the update time; leaving the bundle removes it.
+    let mut bumped = orgs_manifest();
+    bumped["version"] = json!("1.1.0");
+    let (status, out) = post_admin(&server, "deploy", &with_orgs(ORGS_JS, bumped, &app_with_label())).await;
+    assert_eq!(status, 200, "{out}");
+    let (listed, _) = components(&server).await;
+    assert_eq!(listed["components"][0]["version"], "1.1.0");
+    assert_eq!(listed["components"][0]["installedAt"], installed.as_str());
+    assert_ne!(listed["components"][0]["updatedAt"], installed.as_str());
+    let (status, out) = deploy(&server, NOTES_V1).await;
+    assert_eq!(status, 200, "{out}");
+    let (listed, _) = components(&server).await;
+    assert_eq!(listed["components"], json!([]));
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM components").fetch_one(server.pool()).await.unwrap();
+    assert_eq!(rows, 0);
+    assert!(names(&functions(&server).await).iter().all(|n| !n.starts_with("orgs:")));
+    server.shutdown().await;
+}
+
+/// One rejected request: what it is, the body, the expected `code` and texts of the error.
+struct Case {
+    label: &'static str,
+    body: Value,
+    code: &'static str,
+    needles: Vec<&'static str>,
+}
+
+fn rule_cases() -> Vec<Case> {
+    let app = app_with_label();
+    let manifest_with = |key: &str, value: Value| {
+        let mut m = orgs_manifest();
+        m[key] = value;
+        m
+    };
+    let members_manifest =
+        json!({ "name": "members", "package": "@vitral-dev/members", "version": "1.0.0", "mode": "library" });
+    let extra_query = format!("{ORGS_JS}\nquery(\"listOrgs\", {{ {PUBLIC}, args: {{}}, handler: async () => 1 }});");
+    let extra_route =
+        format!("{ORGS_JS}\nhttpAction({{ path: \"/hooks/x\", method: \"POST\", {PUBLIC}, handler: async () => null }});");
+    let app_twin =
+        format!("{app}\nmutation(\"orgs:create\", {{ {PUBLIC}, args: {{ slug: v.string() }}, handler: async () => null }});");
+    let app_inside = format!(
+        "{app}\ninternalAction(\"orgs:sendInvitation\", {{ args: {{}}, handler: async () => null }});\ndefineTable(\"orgs_extra\", {{}});"
+    );
+    // An index on the component's table and a route under /http/orgs/, both new.
+    let app_inside_index_route = format!(
+        "{app}\nindex(\"orgs\", \"by_owner\", [\"owner\"]);\nhttpAction({{ path: \"/orgs/extra\", method: \"POST\", {PUBLIC}, handler: async () => null }});"
+    );
+    // The same index and route the component already declares (`ORGS_JS`).
+    let app_twin_index_route = format!(
+        "{app}\nindex(\"orgs\", \"by_slug\", [\"slug\"]);\nhttpAction({{ path: \"/orgs/ping\", method: \"GET\", {PUBLIC}, handler: async () => null }});"
+    );
+    vec![
+        Case {
+            label: "component function outside its namespace",
+            body: with_orgs(&extra_query, orgs_manifest(), &app),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": function \"listOrgs\" is outside its namespace", "\"orgs:<name>\""],
+        },
+        Case {
+            label: "component table outside its namespace",
+            body: with_orgs(&format!("{ORGS_JS}\ndefineTable(\"teams\", {{}});"), orgs_manifest(), &app),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": table \"teams\" is outside its namespace"],
+        },
+        Case {
+            label: "component route outside /http/orgs/",
+            body: with_orgs(&extra_route, orgs_manifest(), &app),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": route POST /http/hooks/x is outside its namespace", "/http/orgs/"],
+        },
+        Case {
+            label: "component cron without the dot prefix",
+            body: with_orgs(
+                &format!("{ORGS_JS}\ncronJobs().interval(\"sweep\", {{ hours: 2 }}, \"orgs:sweep\", {{}});"),
+                orgs_manifest(),
+                &app,
+            ),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": cron \"sweep\" is outside its namespace", "\"orgs.<name>\""],
+        },
+        Case {
+            label: "the same function in two units",
+            body: with_orgs(ORGS_JS, orgs_manifest(), &app_twin),
+            code: "component_load_error",
+            needles: vec!["function \"orgs:create\" is declared by unit \"orgs\" and by unit \"app\""],
+        },
+        Case {
+            label: "the app inside the component's namespace",
+            body: with_orgs(ORGS_JS, orgs_manifest(), &app_inside),
+            code: "component_load_error",
+            needles: vec![
+                "unit \"app\": function \"orgs:sendInvitation\" is inside the namespace of component \"orgs\"",
+                "unit \"app\": table \"orgs_extra\" is inside the namespace of component \"orgs\"",
+            ],
+        },
+        Case {
+            label: "the app's index and route inside the component's namespace",
+            body: with_orgs(ORGS_JS, orgs_manifest(), &app_inside_index_route),
+            code: "component_load_error",
+            needles: vec![
+                "unit \"app\": index \"by_owner\" on table \"orgs\" is inside the namespace of component \"orgs\"",
+                "unit \"app\": route POST /http/orgs/extra is inside the namespace of component \"orgs\"",
+            ],
+        },
+        Case {
+            label: "the same index and route in two units",
+            body: with_orgs(ORGS_JS, orgs_manifest(), &app_twin_index_route),
+            code: "component_load_error",
+            needles: vec![
+                "index \"by_slug\" on table \"orgs\" is declared by unit \"orgs\" and by unit \"app\"",
+                "route GET /http/orgs/ping is declared by unit \"orgs\" and by unit \"app\"",
+            ],
+        },
+        Case {
+            label: "conflicting components installed together",
+            body: json!({ "units": [
+                unit("orgs", ORGS_JS, orgs_manifest()),
+                unit("members", "", members_manifest),
+                { "name": "app", "js": app },
+            ] }),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": conflicts with component \"members\""],
+        },
+        Case {
+            label: "a required variable is missing",
+            body: with_orgs(
+                ORGS_JS,
+                manifest_with("env", json!([{ "name": "DEPLOY_TEST_MISSING", "required": true }])),
+                &app,
+            ),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": required environment variable DEPLOY_TEST_MISSING is not set"],
+        },
+        Case {
+            label: "an engine capability this engine does not announce",
+            body: with_orgs(
+                ORGS_JS,
+                manifest_with("engine", json!({ "requires": ["components-v1", "protected-tables"] })),
+                &app,
+            ),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": requires engine capability \"protected-tables\""],
+        },
+        Case {
+            label: "a bad manifest",
+            body: with_orgs(ORGS_JS, manifest_with("mode", json!("sandbox")), &app),
+            code: "invalid_manifest",
+            needles: vec!["unit \"orgs\": manifest: mode must be"],
+        },
+        Case {
+            label: "two app units",
+            body: json!({ "units": [
+                unit("orgs", ORGS_JS, orgs_manifest()),
+                { "name": "app", "js": app },
+                { "name": "app", "js": app },
+            ] }),
+            code: "bad_request",
+            needles: vec!["second unit named \"app\""],
+        },
+        Case {
+            label: "a manifest on the app unit",
+            body: json!({ "units": [
+                unit("orgs", ORGS_JS, orgs_manifest()),
+                { "name": "app", "js": app, "manifest": orgs_manifest() },
+            ] }),
+            code: "bad_request",
+            needles: vec!["has no manifest"],
+        },
+    ]
+}
+
+#[tokio::test]
+async fn component_rules_reject_the_whole_deploy_and_change_nothing() {
+    init();
+    let dir = TempDir::new("component-rules");
+    let server = TestServer::start_push(&dir.0, false).await.unwrap();
+    let good = component_body();
+    let (status, body) = post_admin(&server, "deploy", &good).await;
+    assert_eq!(status, 200, "{body}");
+    let before = functions(&server).await;
+
+    // The dry run applies the same rules; the deploy runs last so `lastError` is a deploy's.
+    for route in ["codegen", "deploy"] {
+        for case in rule_cases() {
+            let (status, body) = post_admin(&server, route, &case.body).await;
+            assert_eq!(status, 400, "{route} {}: {body}", case.label);
+            assert_eq!(body["code"], case.code, "{route} {}: {body}", case.label);
+            let message = body["error"].as_str().unwrap_or("");
+            for needle in &case.needles {
+                assert!(message.contains(needle), "{route} {}: {message} (expected {needle:?})", case.label);
+            }
+        }
+    }
+
+    // Nothing changed: the live hash, the registry, the stored bundles and the components.
+    let after = functions(&server).await;
+    assert_eq!(after["sha256"], units_sha(&good));
+    assert_eq!(after["appliedAt"], before["appliedAt"]);
+    assert_eq!(names(&after), names(&before));
+    assert_eq!(after["api"], before["api"]);
+    // A rejected component load counts as a failed deploy, like any load error; a rejected request
+    // body (the last cases) does not.
+    let message = after["lastError"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("protected-tables"), "{after}");
+    assert_eq!(stored_bundles(&server).await, vec![units_sha(&good)]);
+    let (listed, _) = components(&server).await;
+    assert_eq!(listed["components"][0]["version"], "1.0.0");
+    // The old code still serves.
+    let ws = WsClient::connect(&server.url).await.unwrap();
+    let m = ws.mutate("m", "orgs:create", json!({ "slug": "still" })).await.unwrap();
+    assert_eq!(m["result"], "orgs", "{m}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restarted_push_engine_boots_the_stored_component_list() {
+    init();
+    let dir = TempDir::new("component-restart");
+    let server = TestServer::start_push(&dir.0, false).await.unwrap();
+    let body = component_body();
+    let (status, out) = post_admin(&server, "deploy", &body).await;
+    assert_eq!(status, 200, "{out}");
+    server.engine.request_shutdown();
+
+    let engine = server
+        .boot_again(&dir.0, vitral::access::Mode::Enforce, ScenesSource::Push)
+        .await
+        .unwrap();
+    for (name, expected) in [("appLabel", json!("app")), ("memberCount", json!(0))] {
+        let out = engine
+            .query(name, &json!({}), &Principal::Server(None))
+            .await
+            .map_err(|err| err.into_message())
+            .unwrap();
+        assert_eq!(out.result, expected, "{name}");
+    }
+    let registry = engine.registry_snapshot();
+    assert_eq!(registry.func_unit("orgs:create"), "orgs");
+    assert_eq!(registry.func_unit("listNotes"), "app");
+    let status = engine.deploy_status();
+    assert_eq!(status["sha256"], units_sha(&body));
+    assert!(status["appliedAt"].is_string(), "{status}");
+    assert!(status["lastError"].is_null(), "{status}");
+    let live = engine.live_components();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].name, "orgs");
+    engine.request_shutdown();
+    engine.pool().close().await;
     server.shutdown().await;
 }

@@ -265,22 +265,23 @@ impl Engine {
         // Before any task: if the issuer fails, no stray writer or worker is left behind.
         auth.activate_native(&pool).await?;
         let mut boot_error = None;
-        let (js, mut applied_at) = match source {
-            ScenesSource::Dir => (script::load_dir(scenes_dir)?, None),
-            // The live JS is the stored `app` unit (a row from before `units` is that unit alone).
+        let (mut units, mut applied_at) = match source {
+            // `SCENES_DIR` is the app unit alone.
+            ScenesSource::Dir => (crate::deploy::Units::app(script::load_dir(scenes_dir)?), None),
+            // The stored units list (a row from before `units` is the app unit alone).
             ScenesSource::Push => match crate::deploy::latest(&pool).await? {
                 Some(bundle) => match bundle.units {
-                    Ok(units) => (units.into_app_js(), Some(bundle.applied_at)),
+                    Ok(units) => (units, Some(bundle.applied_at)),
                     Err(err) => {
                         eprintln!("vitral: the stored scene bundle does not load; booting with no functions: {err}");
                         boot_error = Some(format!("the stored bundle did not load at boot: {err}"));
-                        (String::new(), None)
+                        (crate::deploy::Units::app(""), None)
                     }
                 },
-                None => (String::new(), None),
+                None => (crate::deploy::Units::app(""), None),
             },
         };
-        let scenes = Arc::new(script::Scenes::new(js, env));
+        let scenes = Arc::new(script::Scenes::new(units.scene_js(), env));
         scenes.set_access_enforce(access.is_enforce());
         scenes.set_log_writer(crate::logs::Writer::spawn(&pool));
         let limits_file = crate::quota::file_path(scenes_dir);
@@ -296,17 +297,19 @@ impl Engine {
         ));
         // Registration, `access` (a warning in `warn`, an error in `enforce`) and crons, before
         // touching indexes, crons or workers: an engine that fails to start leaves nothing half done.
-        let crons = match load_checked(&pool, &isolates, &scenes, &registry, access).await {
+        let crons = match load_checked(&pool, &isolates, &scenes, &units, &registry, access).await {
             Ok(crons) => crons,
             Err(err) if source == ScenesSource::Push => {
+                let err = err.message();
                 eprintln!("vitral: the stored scene bundle does not load; booting with no functions: {err}");
                 *registry.lock().map_err(|_| "registry lock poisoned".to_string())? = Registry::default();
-                scenes.install_js(String::new());
+                units = crate::deploy::Units::app("");
+                scenes.install_js(units.scene_js());
                 applied_at = None;
                 boot_error = Some(format!("the stored bundle did not load at boot: {err}"));
                 Vec::new()
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.message()),
         };
         if source == ScenesSource::Dir
             && registry
@@ -367,10 +370,9 @@ impl Engine {
             )
             .min_connections(0)
             .connect_lazy_with((*pool.connect_options()).clone());
-        // The live code is the app unit alone (the only unit this engine loads), so its hash is
-        // the hash of that one-unit list: the same `sha256` a deploy of it stores.
-        let live_sha256 = crate::deploy::Units::app(scenes.js().to_string()).sha256();
-        let deploys = crate::deploy::Tracker::new(source, live_sha256, applied_at, boot_error);
+        // The hash of the live units list (in dir mode the app unit alone): the same `sha256` a
+        // deploy of it stores.
+        let deploys = crate::deploy::Tracker::new(source, &units, applied_at, boot_error);
         let auth_proxy = crate::auth_limits::TrustedProxy::from_env();
         let oauth = crate::auth_oauth::Settings::from_env();
         oauth.note_closed(auth.has_method("google"), auth.has_method("github"));
@@ -466,8 +468,14 @@ impl Engine {
         self.deploys.status_json()
     }
 
-    /// `POST /admin/deploy` (push mode, development only). Validates the app unit's JS in a fresh
-    /// registry with the same checks as boot; nothing changes if that fails. Then, with new
+    /// The manifests of the live bundle's components (`GET /admin/components`).
+    pub fn live_components(&self) -> Arc<Vec<crate::components::Manifest>> {
+        self.deploys.components()
+    }
+
+    /// `POST /admin/deploy` (push mode, development only). Validates the units (the app and its
+    /// components) in a fresh registry with the same checks as boot, the component rules
+    /// included; nothing changes if that fails. Then, with new
     /// mutations paused (in-flight ones finish first), reconciles search and indexes, stores the
     /// units, and swaps the scene JS and the registry together. After the swap it syncs the read-only SQL views
     /// and, on a worker, the `crons` table, and re-runs open subscriptions with the new code.
@@ -485,22 +493,23 @@ impl Engine {
             return Err(DeployError::InProgress);
         };
         let sha256 = units.sha256();
-        let len = units.app_js().len();
+        let len = units.js_len();
         let out = if len > crate::deploy::MAX_BUNDLE_BYTES {
             Err(DeployError::TooLarge(len))
         } else {
             self.deploy_checked(units, &sha256).await
         };
         match &out {
-            Ok(applied) => self.deploys.note_applied(&applied.sha256, applied.applied_at),
+            Ok(applied) => self.deploys.note_applied(applied),
             Err(err) => self.deploys.note_failed(&sha256, err),
         }
         out
     }
 
     /// `POST /admin/codegen` (push mode, development only): the first step of `deploy` and nothing
-    /// else. Evaluates the app unit's JS into a fresh registry with the same checks (registration, `access`,
-    /// crons) and returns that registry, for the codegen texts. It stores no bundle, swaps no code,
+    /// else. Evaluates the units into a fresh registry with the same checks (registration, the
+    /// component rules, `access`, crons) and returns that registry, for the codegen texts. It
+    /// stores no bundle, swaps no code,
     /// pauses no writes, reconciles no index or search row and re-runs no subscription. It does not
     /// take the one-deploy-at-a-time slot and does not change `GET /admin/functions`.
     pub async fn codegen(&self, units: &crate::deploy::Units) -> Result<Registry, crate::deploy::DeployError> {
@@ -508,25 +517,23 @@ impl Engine {
         if self.deploys.source() != ScenesSource::Push {
             return Err(DeployError::PushRequired);
         }
-        let js = units.app_js();
-        if js.len() > crate::deploy::MAX_BUNDLE_BYTES {
-            return Err(DeployError::TooLarge(js.len()));
+        let len = units.js_len();
+        if len > crate::deploy::MAX_BUNDLE_BYTES {
+            return Err(DeployError::TooLarge(len));
         }
-        Ok(self.evaluate_bundle(js).await?.0)
+        Ok(self.evaluate_bundle(units).await?.0)
     }
 
-    /// Evaluates `js` into a registry of its own with the boot checks. Touches nothing live.
+    /// Evaluates `units` into a registry of its own with the boot checks. Touches nothing live.
     async fn evaluate_bundle(
         &self,
-        js: &str,
+        units: &crate::deploy::Units,
     ) -> Result<(Registry, Vec<crate::crons::CronDecl>), crate::deploy::DeployError> {
         use crate::deploy::DeployError;
-        let candidate = script::Scenes::new(js.to_string(), (*self.scenes.env()).clone());
+        let candidate = script::Scenes::new(units.scene_js(), (*self.scenes.env()).clone());
         candidate.set_access_enforce(self.access.is_enforce());
         let fresh = Arc::new(Mutex::new(Registry::default()));
-        let crons = load_checked(&self.pool, &self.isolates, &candidate, &fresh, self.access)
-            .await
-            .map_err(DeployError::Invalid)?;
+        let crons = load_checked(&self.pool, &self.isolates, &candidate, units, &fresh, self.access).await?;
         let next = fresh
             .lock()
             .map_err(|_| DeployError::Store("registry lock poisoned".into()))?
@@ -542,7 +549,8 @@ impl Engine {
         use crate::deploy::DeployError;
         let closed = || DeployError::Store("registry lock poisoned".into());
         // 1. Validate in a registry of its own. The live code, registry and indexes stay as they are.
-        let (next, crons) = self.evaluate_bundle(units.app_js()).await?;
+        let (next, crons) = self.evaluate_bundle(&units).await?;
+        let components = Arc::new(units.components().into_iter().cloned().collect::<Vec<_>>());
         let plan = next.plan();
         let declared = next.all_indexes();
         // 2. New mutations wait (in-flight ones finish first): old code never runs against the new
@@ -564,7 +572,7 @@ impl Engine {
             // with the new JS: it fails or returns once, and the drain below re-runs it.
             let mut live = self.registry.lock().map_err(|_| closed())?;
             *live = next.clone();
-            self.scenes.install_js(units.into_app_js());
+            self.scenes.install_js(units.scene_js());
             drop(live);
             // Subscriptions ran with the old generation (`Scenes::generation`): the drain re-runs
             // them. Scheduled here, before any later await, so a failure below cannot leave
@@ -590,6 +598,7 @@ impl Engine {
             applied_at,
             registry: next,
             warnings,
+            components,
         })
     }
 
@@ -1857,21 +1866,32 @@ pub fn test_delay_next_register(ms: u64) {
     REGISTER_HOST_DELAY_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Evaluates `scenes` into `registry` and runs the checks that boot and deploy share: public
+/// Evaluates `scenes` (the JS of `units`) into `registry` and runs the checks that boot and deploy
+/// share: the component rules (`components.rs`; the manifest ones before any code runs), public
 /// functions without `access` (a warning in `warn`, an error in `enforce`) and the cron
 /// declarations. Returns the crons. Touches no index, cron row or worker.
 async fn load_checked(
     pool: &PgPool,
     isolates: &Pool,
     scenes: &crate::script::Scenes,
+    units: &crate::deploy::Units,
     registry: &Arc<Mutex<Registry>>,
     access: crate::access::Mode,
-) -> Result<Vec<crate::crons::CronDecl>, String> {
-    register_scenes(pool, isolates, scenes, registry).await?;
-    let reg = registry.lock().map_err(|_| "registry lock poisoned".to_string())?.clone();
+) -> Result<Vec<crate::crons::CronDecl>, crate::deploy::DeployError> {
+    use crate::deploy::DeployError;
+    let components = units.components();
+    crate::components::check_manifests(&components, &scenes.env()).map_err(DeployError::Component)?;
+    register_scenes(pool, isolates, scenes, registry)
+        .await
+        .map_err(DeployError::Invalid)?;
+    let reg = registry
+        .lock()
+        .map_err(|_| DeployError::Invalid("registry lock poisoned".into()))?
+        .clone();
+    crate::components::check_registry(&components, &reg).map_err(DeployError::Component)?;
     let report = crate::access::report(&reg);
-    crate::access::apply(&report, access)?;
-    validate_crons(&reg)
+    crate::access::apply(&report, access).map_err(DeployError::Invalid)?;
+    validate_crons(&reg).map_err(DeployError::Invalid)
 }
 
 /// Crons are always validated: each one calls a registered mutation or action, with valid args.

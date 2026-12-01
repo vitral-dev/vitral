@@ -1,6 +1,6 @@
 # Admin API: keys, data-browser keys, export, and development deploy
 
-`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/deploy`, `/admin/codegen` and `/admin/functions` are the development hot reload (see [Development deploy](#development-deploy)).
+`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/deploy`, `/admin/codegen`, `/admin/functions` and `/admin/components` are the development hot reload (see [Development deploy](#development-deploy) and [Components](#components)).
 
 ## Auth
 
@@ -37,7 +37,7 @@ curl -sS -X DELETE -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
 
 ## Data-browser keys
 
-A `vak_` key is not a server key. It lives in `admin_keys`, not `api_keys`, so it never passes `POST /api/query` or `POST /api/mutation`, and a `vtk_` never passes `/admin/data/*`. The text is `vak_` plus 32 bytes from the system RNG, in hex. The table stores the SHA-256 and a short prefix (the `vak_` mark plus the first 8 hex characters). Scopes are exactly one of `data:read`, `data:write`, or `auth:admin` (one per key; a console that needs both holds two keys). `data:read` and `data:write` may call the document read routes; only `data:write` writes, and only with `VITRAL_DATA_BROWSER_WRITES` on. `auth:admin` may call `/admin/auth/*` and the redacted Data Browser view (`_auth.users`, `_auth.sessions`), and never writes documents. None of them may call `/admin/env`, `/admin/logs`, `/admin/keys`, `/admin/admin-keys`, `/admin/sql-readers`, `/admin/export`, `/admin/deploy`, `/admin/codegen` or `/admin/functions`. A database created before the `auth:admin` scope has a check that admits only the two data scopes; the engine widens `admin_keys_scopes_ok` at startup (it drops and re-adds that named check only when its definition does not mention `auth:admin`). The routes call `adminkeys::list`, `adminkeys::create` and `adminkeys::revoke`, the same functions the CLI uses. Only the admin token can call them.
+A `vak_` key is not a server key. It lives in `admin_keys`, not `api_keys`, so it never passes `POST /api/query` or `POST /api/mutation`, and a `vtk_` never passes `/admin/data/*`. The text is `vak_` plus 32 bytes from the system RNG, in hex. The table stores the SHA-256 and a short prefix (the `vak_` mark plus the first 8 hex characters). Scopes are exactly one of `data:read`, `data:write`, or `auth:admin` (one per key; a console that needs both holds two keys). `data:read` and `data:write` may call the document read routes; only `data:write` writes, and only with `VITRAL_DATA_BROWSER_WRITES` on. `auth:admin` may call `/admin/auth/*` and the redacted Data Browser view (`_auth.users`, `_auth.sessions`), and never writes documents. None of them may call `/admin/env`, `/admin/logs`, `/admin/keys`, `/admin/admin-keys`, `/admin/sql-readers`, `/admin/export`, `/admin/deploy`, `/admin/codegen`, `/admin/functions` or `/admin/components`. A database created before the `auth:admin` scope has a check that admits only the two data scopes; the engine widens `admin_keys_scopes_ok` at startup (it drops and re-adds that named check only when its definition does not mention `auth:admin`). The routes call `adminkeys::list`, `adminkeys::create` and `adminkeys::revoke`, the same functions the CLI uses. Only the admin token can call them.
 
 | route | what it does |
 |---|---|
@@ -108,9 +108,10 @@ In push mode the scene code comes from the `scene_bundles` table:
   There is no rollback route yet.
 - The stored artifact is the **list of units** the deploy sent (`scene_bundles.units`, see
   below), not only the script. A row written before that column existed has no units and loads
-  as the `app` unit alone with its `js`. A stored list this engine cannot load (for example one
-  with a component, written by a newer engine) boots with no functions and a `lastError`, like a
-  bundle that no longer evaluates.
+  as the `app` unit alone with its `js`. A stored list with components loads them like a deploy
+  does (see [Components](#components)). A stored list this engine cannot load (a manifest a
+  newer engine accepted, a component rule that no longer holds, such as a required variable that
+  was unset) boots with no functions and a `lastError`, like a bundle that no longer evaluates.
 
 ### `POST /admin/deploy`
 
@@ -120,37 +121,55 @@ Body: a list of **units**, each a name and a script (up to 8 MiB of JSON):
 { "units": [{ "name": "app", "js": "<bundle>" }] }
 ```
 
-Exactly one unit is accepted today, the project's own scenes, named `app`. Components (other
-units) are not supported yet; the list shape exists so that adding them later does not change
-the route, the stored bundles, or the CLI. The rules:
+With components, each component is one more unit with its manifest (see
+[Components](#components)):
+
+```json
+{ "units": [
+  { "name": "orgs", "js": "<bundle>", "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" } },
+  { "name": "app", "js": "<bundle>" }
+] }
+```
+
+The rules:
 
 - `units` is required and must be an array. An empty array is **400** `bad_request`.
 - Each unit is an object with a string `name` and a string `js`; anything else is **400**
-  `bad_request`. Other properties of a unit are ignored and not stored.
-- A unit not named `app`, or more than one unit, is **400** `components_unsupported`
-  (`… components are not supported yet …`). Nothing is evaluated or stored.
+  `bad_request`. Other properties of a unit (besides `manifest`) are ignored and not stored.
+- Exactly one unit is named `app` (the project's own scenes) and it has no `manifest`, not even
+  `null`. A missing `app` unit, a second one, a manifest on it, or the same unit name twice is
+  **400** `bad_request`.
+- Every other unit is a component: its name is a valid component name (otherwise **400**
+  `bad_request`) and it carries a `manifest` object that passes the manifest rules (otherwise
+  **400** `invalid_manifest`). Nothing is evaluated or stored in any of these cases, and they do
+  not count as a failed deploy.
 - A body with top-level `js` (`{"js": "<bundle>"}`) is refused with **400** `bad_request` and a
   message that names the new shape. There is no fallback for it.
 
-The `app` unit's `js` is up to 2 MiB (otherwise **413** `bundle_too_large`). It is plain
-JavaScript in the shape the engine evaluates: the same calls as a scene file (`query(…)`,
-`mutation(…)`, `defineTable(…)`, `index(…)`, `cronJobs()…`), in one script with one global scope.
+The `js` of all units together is up to 2 MiB (otherwise **413** `bundle_too_large`). Each is
+plain JavaScript in the shape the engine evaluates: the same calls as a scene file (`query(…)`,
+`mutation(…)`, `defineTable(…)`, `index(…)`, `cronJobs()…`). The app unit alone runs as one
+script with one global scope; with components each unit runs in its own block (see below).
 TypeScript syntax and `import` are not accepted; the CLI bundles and strips types before it
 pushes.
 
 The bundle hash (`sha256` in the answers and in `scene_bundles`) is the SHA-256, lowercase hex, of
 a canonical encoding of the units list: compact JSON (no whitespace) of the array in order, each
-unit an object with exactly the keys `js` and `name` in that order, strings escaped as
+unit an object with its keys in lexicographic order (`js` and `name` for the app; `js`,
+`manifest` and `name` for a component), strings escaped as `JSON.stringify` writes them. The
+manifest is encoded with its object keys sorted at every level; integers are written as
 `JSON.stringify` writes them. For the app unit alone that is `[{"js":"<bundle>","name":"app"}]`.
-It covers every unit, so a second unit will change it even when the app JS does not. The row also
-keeps the app unit's script in `js`, which is what the engine runs.
+It covers every unit and every manifest, so adding a component, or a new manifest version, changes
+it even when the app JS does not. The row also keeps the app unit's script in `js`.
 
 What the engine does, in order:
 
-1. Evaluates the bundle into a fresh registry, with the same checks as start-up: registration,
-   `access` (a warning in `warn`, an error in `enforce`), and cron declarations. If anything fails
-   the answer is **400** `invalid_bundle` with the error, and nothing changed: the old code,
-   registry, indexes and subscriptions stay as they were.
+1. Evaluates the bundle into a fresh registry, with the same checks as start-up: the component
+   rules (see [Components](#components)), registration, `access` (a warning in `warn`, an error
+   in `enforce`), and cron declarations. If anything fails the answer is **400**
+   (`component_load_error` for a component rule, `invalid_bundle` for anything else) with the
+   error, and nothing changed: the old code, registry, indexes, subscriptions, stored bundles and
+   the `components` table stay as they were. Both count as a failed deploy (`lastError`).
 2. Pauses new mutations (from clients, jobs, actions and auth hooks). Mutations already running
    finish first. Queries keep running. Data-browser writes and `vitral import` do not run scene
    code and are not paused.
@@ -189,9 +208,21 @@ retried a bounded number of times (the next deploy may bring the function back).
 ```
 
 `dataModel` and `api` are the texts `vitral codegen` writes to `dataModel.d.ts` and `api.d.ts`,
-built from the registry that was just applied (no second engine is started). Errors have the shape
-`{"error": "…", "code": "…"}`; a failure to store the bundle is **500** `store_failed` and leaves
-the old code running.
+built from the registry that was just applied (no second engine is started); they cover every
+unit, components included. Errors have the shape `{"error": "…", "code": "…"}`; a failure to
+store the bundle is **500** `store_failed` and leaves the old code running.
+
+| code | status | when |
+|---|---|---|
+| `bad_request` | 400 | the body or the units list is malformed (see the rules above) |
+| `invalid_manifest` | 400 | a component's manifest does not pass the manifest rules |
+| `bundle_too_large` | 413 | the body or the JS of all units is over its limit |
+| `push_mode_required` | 409 | the engine runs in `dir` mode |
+| `deploy_in_progress` | 409 | another deploy is running |
+| `component_load_error` | 400 | a component load-time rule failed; the message names the unit, the declaration and the rule |
+| `invalid_bundle` | 400 | evaluation, registration, `access` or cron validation failed |
+| `reconcile_failed` | 400 | search or index reconciliation failed |
+| `store_failed` | 500 | the bundle could not be stored |
 
 ```bash
 jq -Rs '{units: [{name: "app", js: .}]}' bundle.js | curl -sS -X POST -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
@@ -203,12 +234,12 @@ jq -Rs '{units: [{name: "app", js: .}]}' bundle.js | curl -sS -X POST -H "Author
 A dry run of `POST /admin/deploy` for the types: the npm CLI's `vitral codegen` calls it to type
 the **local** sources without deploying them. Same auth, same browser rule (**403**), same push-mode
 rule (**409** `push_mode_required` in `dir` mode), same body (`{"units": [{"name": "app", "js":
-"<bundle>"}]}`, with the same unit rules: `components_unsupported` for anything but the one `app`
-unit, and a body with top-level `js` refused) and limits (**413** `bundle_too_large`), and the same
-error shape.
+"<bundle>"}, …components]}`, with the same unit and manifest rules, and a body with top-level
+`js` refused) and limits (**413** `bundle_too_large`), and the same error shape.
 
 It runs only step 1 of a deploy: the bundle is evaluated into a registry of its own with the
-start-up checks (registration, `access`, crons). A failure is **400** `invalid_bundle`. It does
+start-up checks (the component rules, registration, `access`, crons). A failure is **400**
+`component_load_error` or `invalid_bundle`. It does
 **not** store the bundle, swap the code, pause writes, reconcile search or indexes, re-run
 subscriptions, or touch `GET /admin/functions` (a failed dry run is not a `lastError`), and it
 does not wait for or block a deploy. **200**, `Cache-Control: no-store`, with what a deploy would
@@ -253,9 +284,125 @@ instead). **200**, `Cache-Control: no-store`:
 }
 ```
 
-`unit` is the unit that registered the function (always `app` today; in `dir` mode the scenes
-of `SCENES_DIR` are the `app` unit too, and `sha256` is the hash of that one-unit list).
+`unit` is the unit that registered the function: `app`, or the name of the component whose unit
+declared it (an `httpAction` route and the function of a `migration(…)` belong to the unit that
+declared them). In `dir` mode the scenes of `SCENES_DIR` are the `app` unit, and `sha256` is the
+hash of that one-unit list.
 `visibility` is `public`, `internal` or `http` (an `httpAction` route, named `http:<METHOD> <path>`).
 `access` is the declared mode (`member`, `role`, `public`, …) or `null`. `lastError` is the most
 recent failed deploy since the last successful one (or a stored bundle that did not load at
 start-up); a refused request (wrong mode, a deploy already running) does not count.
+
+## Components
+
+A component is a package that ships its own unit next to the app: its scenes and a manifest
+(`vitral.component.json`). Components are packaging and **load-time** checks only. Nothing is
+enforced at run time: once loaded, a function of any unit can read and write any table, every
+unit sees the same `process.env`, the access gate is unchanged, and `hooks`, `exports` and `load`
+are stored but not acted on. Components arrive only through a push-mode deploy; `SCENES_DIR` is
+always the `app` unit alone. The npm CLI does not install components yet.
+
+### The manifest
+
+```json
+{
+  "name": "cf",
+  "package": "@example/cf",
+  "version": "0.2.0",
+  "schemaVersion": 3,
+  "mode": "isolated",
+  "engine": { "requires": ["components-v1"] },
+  "env": [
+    { "name": "CF_ENCRYPTION_KEY", "required": true, "secret": true },
+    { "name": "CF_PUBLIC_URL" },
+    { "pattern": "CF_*_CLIENT_SECRET", "secret": true }
+  ],
+  "exports": ["cf:trigger", { "name": "cf:fetch", "tenant": "caller" }],
+  "load": ["defineAutomation"],
+  "hooks": [],
+  "conflicts": [],
+  "tables": { "cf_connections": "hidden" },
+  "legacyNames": []
+}
+```
+
+| key | rule |
+|---|---|
+| `name` | required; equal to the unit's name. A lowercase letter, then lowercase letters or digits, up to 32 (no `_` or `-`). Not `app`, `auth`, `vitral`, `http`, `migration`, `admin` or `system`. It is the component's **namespace** |
+| `package`, `version` | required non-empty strings without spaces |
+| `schemaVersion` | optional non-negative integer (stored; migrations between versions are a later change) |
+| `mode` | required: `library` or `isolated`. The engine applies the same load-time checks to both |
+| `engine.requires` | optional list of capabilities the engine must announce (`GET /admin/components` lists them; today only `components-v1`) |
+| `env` | optional list of `{ "name" \| "pattern", "required"?, "secret"? }`. A pattern has exactly one `*`, after its first character. `required` applies only to an exact name |
+| `exports` | optional list of function names (a string, or an object with `name`) in the namespace or in `legacyNames` |
+| `load`, `hooks` | optional; stored only |
+| `conflicts` | optional list of component names that cannot be installed next to this one |
+| `tables` | optional map of table name to `"shared"` (a table outside the prefix that the component declares, such as `members`) or `"hidden"` (one of its own tables; stored only for now) |
+| `legacyNames` | optional list of exact function names the component may declare outside `<ns>:` (for example `memberAdd`) |
+
+Other top-level keys are kept in the stored manifest and otherwise ignored; a manifest that needs
+the engine to understand something new says so in `engine.requires`. Anywhere in the manifest
+(keys and values, known keys or not), a string with the NUL character (`\u0000`) or a number that
+is not an integer (`1.5`, `1e2`) is `invalid_manifest`: Postgres cannot store the first, and it
+rewrites the second, which would change the bundle hash after a restart. A unit's `js` with NUL
+is `bad_request`.
+
+### Load-time rules
+
+Each unit is evaluated in its own block: components first, in list order, then the app. A
+`const`, `let` or `class` stays inside its unit's block (two units may both declare `const LABEL`);
+a top-level function declaration is still visible to later blocks, as in one script. The engine
+records which unit declared every function, table, index, search and vector index, route, cron
+and migration, and rejects the deploy (**400** `component_load_error`, nothing changed) when:
+
+- a component declares something outside its namespace. Functions are `<ns>:<name>` or one of
+  its `legacyNames`; tables are `<ns>` or `<ns>_<name>`, or listed as `"shared"`; indexes,
+  search and vector indexes and migrations are on those tables; `httpAction` routes are under
+  `/http/<ns>/`; crons and migrations are named `<ns>.<name>`;
+- two units declare the same function, table, index, route (method and path), cron or migration
+  (within one unit the usual rules apply: the same declaration again is fine);
+- a unit (the app or another component) declares anything inside a component's namespace,
+  including its `"shared"` tables and its `legacyNames`;
+- two installed components share a `"shared"` table or a legacy name, or one's is inside the
+  other's namespace;
+- a component lists another installed component in `conflicts`;
+- a `required` variable is not set in the deployment's environment (`VITRAL_ENV_<NAME>` or
+  `vitral env set <NAME>`, the same source as `process.env`). The check runs at load; unsetting
+  the variable later does not stop a running engine, but the next start or deploy fails. In push
+  mode, if the stored bundle stops passing these rules (for example a required variable was
+  unset), the next start boots with no functions, the app's included, until it is fixed and
+  redeployed;
+- `engine.requires` names a capability this engine does not announce.
+
+The message lists each finding with the unit, the declaration and the rule, for example
+`unit "cf": function "listRuns" is outside its namespace (component functions are named
+"cf:<name>" or listed in legacyNames)`.
+
+### `GET /admin/components`
+
+Same auth as `GET /admin/functions`; works in both modes (in `dir` mode the list is empty).
+**200**, `Cache-Control: no-store`:
+
+```json
+{
+  "components": [{
+    "name": "cf", "package": "@example/cf", "version": "0.2.0",
+    "schemaVersion": 3, "mode": "isolated", "engineRequires": ["components-v1"],
+    "env": [
+      { "name": "CF_ENCRYPTION_KEY", "required": true, "secret": true, "set": true },
+      { "pattern": "CF_*_CLIENT_SECRET", "required": false, "secret": true, "set": false }
+    ],
+    "exports": ["cf:trigger"], "load": [], "hooks": [], "conflicts": [],
+    "tables": { "cf_connections": "hidden" }, "legacyNames": [],
+    "installedAt": "2026-12-01T18:04:05.123+00:00", "updatedAt": "2026-12-01T18:04:05.123+00:00"
+  }],
+  "capabilities": ["components-v1"]
+}
+```
+
+The list is the components of the live bundle, in deploy order. `set` says whether the variable
+exists (for a pattern, whether any variable matches); values are never returned. `installedAt` and
+`updatedAt` come from the `components` table, which a successful deploy rewrites in the same
+transaction as the stored bundle: a component keeps its install time across deploys, its update
+time moves when its manifest changes, and a component that leaves the bundle loses its row. If
+that table cannot be read the answer is **500** `{"error": "internal error", "code": "internal"}`.

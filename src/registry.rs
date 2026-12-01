@@ -250,8 +250,64 @@ pub fn normalize_filter_fields(
     Ok(out)
 }
 
+/// The unit that declared each name (components; see `components.rs`). The prelude sends a `unit`
+/// marker before each unit's block (`Registry::set_unit`); without one every declaration belongs
+/// to `app`, so `SCENES_DIR` and a bundle with the app unit alone own everything as `app`.
+/// Keys are the registry's own: a function or table name, `(table, name)` of an index,
+/// `(table, field)` of a search or vector index, `(method, path)` of a route, and the name of a
+/// cron or migration.
+#[derive(Debug, Default, Clone)]
+pub struct Owners {
+    unit: Option<String>,
+    pub funcs: BTreeMap<String, String>,
+    pub tables: BTreeMap<String, String>,
+    pub indexes: BTreeMap<(String, String), String>,
+    pub searches: BTreeMap<(String, String), String>,
+    pub vectors: BTreeMap<(String, String), String>,
+    pub routes: BTreeMap<(String, String), String>,
+    pub crons: BTreeMap<String, String>,
+    pub migrations: BTreeMap<String, String>,
+    /// The same name declared by two units. Within one unit a repeated declaration keeps the
+    /// existing rules; across units the later one is dropped here and
+    /// `components::check_registry` fails the load with these messages.
+    pub clashes: Vec<String>,
+}
+
+impl Owners {
+    /// The unit whose block is being evaluated.
+    pub fn unit(&self) -> &str {
+        self.unit.as_deref().unwrap_or(crate::deploy::APP_UNIT)
+    }
+}
+
+/// Records `unit` as the owner of `key`. `false` (and a clash) if another unit already owns it.
+fn claim<K: Ord + Clone>(
+    map: &mut BTreeMap<K, String>,
+    clashes: &mut Vec<String>,
+    key: &K,
+    unit: &str,
+    what: impl FnOnce() -> String,
+) -> bool {
+    match map.get(key) {
+        Some(owner) if owner != unit => {
+            clashes.push(format!(
+                "{} is declared by unit \"{owner}\" and by unit \"{unit}\" (two units cannot declare the same name)",
+                what()
+            ));
+            false
+        }
+        Some(_) => true,
+        None => {
+            map.insert(key.clone(), unit.to_string());
+            true
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Registry {
+    /// Which unit declared what (see `Owners`).
+    owners: Owners,
     funcs: BTreeMap<String, Func>,
     searches: BTreeMap<(String, String), SearchLanguage>,
     vectors: BTreeMap<(String, String), i32>,
@@ -287,6 +343,30 @@ impl Registry {
         self.funcs.insert(name, func);
     }
 
+    /// Declarations from here on belong to `unit` (the prelude's marker between unit blocks).
+    pub fn set_unit(&mut self, unit: String) {
+        self.owners.unit = Some(unit);
+    }
+
+    pub fn owners(&self) -> &Owners {
+        &self.owners
+    }
+
+    /// The unit that registered `name` (`app` if it is not registered).
+    pub fn func_unit(&self, name: &str) -> &str {
+        self.owners.funcs.get(name).map_or(crate::deploy::APP_UNIT, String::as_str)
+    }
+
+    /// Claims the function `name` for the current unit (see `Owners`). `false` if another unit
+    /// already registered it: the caller drops this declaration and the load fails later.
+    pub fn claim_func(&mut self, name: &str) -> bool {
+        let unit = self.owners.unit().to_string();
+        let key = name.to_string();
+        claim(&mut self.owners.funcs, &mut self.owners.clashes, &key, &unit, || {
+            format!("function \"{name}\"")
+        })
+    }
+
     pub fn get(&self, name: &str) -> Option<&Func> {
         self.funcs.get(name)
     }
@@ -313,6 +393,12 @@ impl Registry {
                 return Err(format!("defineTable {name}: {field} is set by the engine"));
             }
         }
+        let unit = self.owners.unit().to_string();
+        if !claim(&mut self.owners.tables, &mut self.owners.clashes, &name, &unit, || {
+            format!("table \"{name}\"")
+        }) {
+            return Ok(());
+        }
         // The scene is evaluated on every call: the same table is declared again.
         // `protected` is not lost: another declaration with the same name without the option does
         // not reopen the table.
@@ -327,6 +413,12 @@ impl Registry {
     pub fn declare_cron(&mut self, decl: crate::crons::CronDecl) -> Result<(), String> {
         if decl.name.is_empty() || decl.name.contains(':') {
             return Err("cron: name is empty or contains ':'".into());
+        }
+        let unit = self.owners.unit().to_string();
+        if !claim(&mut self.owners.crons, &mut self.owners.clashes, &decl.name, &unit, || {
+            format!("cron \"{}\"", decl.name)
+        }) {
+            return Ok(());
         }
         if let Some(old) = self.crons.get(&decl.name)
             && (old.schedule_json != decl.schedule_json || old.func != decl.func || old.args != decl.args)
@@ -345,6 +437,12 @@ impl Registry {
         reserved_table(&table)?;
         if !(1..=1000).contains(&batch) {
             return Err("migration: batch must be between 1 and 1000".into());
+        }
+        let unit = self.owners.unit().to_string();
+        if !claim(&mut self.owners.migrations, &mut self.owners.clashes, &name, &unit, || {
+            format!("migration \"{name}\"")
+        }) {
+            return Ok(());
         }
         // Same name with a different table or batch: the saved cursor would point at something else.
         if let Some(prev) = self.migrations.get(&name)
@@ -375,6 +473,13 @@ impl Registry {
         fields: Vec<String>,
     ) -> Result<(), String> {
         reserved_table(&table)?;
+        let unit = self.owners.unit().to_string();
+        let key = (table.clone(), name.clone());
+        if !claim(&mut self.owners.indexes, &mut self.owners.clashes, &key, &unit, || {
+            format!("index \"{name}\" on table \"{table}\"")
+        }) {
+            return Ok(());
+        }
         if let Some(existing) = self.indexes.get(&(table.clone(), name.clone())) {
             if *existing != fields {
                 return Err(format!("index {table}.{name} was declared twice with different fields"));
@@ -398,6 +503,13 @@ impl Registry {
         }
         if prefix && !path.ends_with('/') {
             return Err("httpAction: pathPrefix must end with /".into());
+        }
+        let unit = self.owners.unit().to_string();
+        let key = (method.clone(), path.clone());
+        if !claim(&mut self.owners.routes, &mut self.owners.clashes, &key, &unit, || {
+            format!("route {method} /http{path}")
+        }) {
+            return Ok(());
         }
         match self.routes.get(&(method.clone(), path.clone())) {
             Some(existing) if *existing != prefix => {
@@ -470,6 +582,12 @@ impl Registry {
         }
         let filters = normalize_filter_fields("searchIndex", &table, &field, filter_fields)?;
         let key = (table, field);
+        let unit = self.owners.unit().to_string();
+        if !claim(&mut self.owners.searches, &mut self.owners.clashes, &key, &unit, || {
+            format!("searchIndex on {}.{}", key.0, key.1)
+        }) {
+            return Ok(());
+        }
         if let Some(existing) = self.searches.get(&key) {
             if *existing != language {
                 return Err(format!(
@@ -508,6 +626,13 @@ impl Registry {
             return Err("vector dimension out of range".into());
         }
         let filters = normalize_filter_fields("vectorIndex", &table, &field, filter_fields)?;
+        let unit = self.owners.unit().to_string();
+        let key = (table.clone(), field.clone());
+        if !claim(&mut self.owners.vectors, &mut self.owners.clashes, &key, &unit, || {
+            format!("vectorIndex on {table}.{field}")
+        }) {
+            return Ok(());
+        }
         if let Some(existing) = self.vector_dimension(&table, &field) {
             if existing != dimension {
                 return Err("the vector dimension does not match".into());

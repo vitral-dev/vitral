@@ -64,8 +64,9 @@ usage error (unknown option, missing token).
 2. Runs the access lint over every source file in the bundle and prints its findings as warnings.
 3. `POST /admin/deploy` with the bundle as the `app` unit:
    `{"units": [{"name": "app", "js": "<bundle>"}]}`. A deploy is a list of units and the engine
-   stores that list; for now it accepts only the `app` unit (components are not supported yet),
-   and the CLI only ever sends the project's scenes as that unit. A body with top-level `js`
+   stores that list; the engine also accepts component units with their manifests (see
+   [admin.md](../docs/operations/admin.md#components)), but the CLI does not install
+   components yet and only ever sends the project's scenes as the `app` unit. A body with top-level `js`
    (`{"js": "<bundle>"}`) is refused by the engine.
 4. Writes `<generated>/dataModel.d.ts` and `<generated>/api.d.ts` from the answer (creating the
    directory; other files there are left alone).

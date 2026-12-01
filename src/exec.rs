@@ -238,6 +238,7 @@ fn needs_savepoint(cmd: &crate::cmd::Cmd) -> bool {
             | Cmd::HttpRoute { .. }
             | Cmd::SearchIndex { .. }
             | Cmd::VectorIndex { .. }
+            | Cmd::Unit { .. }
             | Cmd::Fetch { .. }
             | Cmd::RunMutation { .. }
     )
