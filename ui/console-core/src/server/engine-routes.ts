@@ -80,8 +80,28 @@ export const KEYS_ROUTES: readonly EngineRoute[] = [
   { method: "DELETE", path: ["admin", "admin-keys", ":nameOrId"] },
 ];
 
+/**
+ * `/admin/sql-readers` (read-only Postgres logins for reporting tools), as
+ * documented in `docs/operations/sql-read.md`. Ordinary JSON calls (no
+ * stream). A 201 body carries the reader's password, shown that one time
+ * only: nothing here or in the relay logs a request or response body.
+ */
+export const SQL_READER_ROUTES: readonly EngineRoute[] = [
+  { method: "GET", path: ["admin", "sql-readers"] },
+  // The engine reads a body of up to 1 MiB on both write routes.
+  { method: "POST", path: ["admin", "sql-readers"], maxBodyBytes: 1024 * 1024 },
+  { method: "PUT", path: ["admin", "sql-readers", ":name", "allowed-ips"], maxBodyBytes: 1024 * 1024 },
+  { method: "DELETE", path: ["admin", "sql-readers", ":name"] },
+];
+
 /** Every engine route the open modules use. The default allowlist of the console server. */
-export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES, ...KEYS_ROUTES];
+export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [
+  ...DATA_BROWSER_ROUTES,
+  ...LOGS_ROUTES,
+  ...ENV_ROUTES,
+  ...KEYS_ROUTES,
+  ...SQL_READER_ROUTES,
+];
 
 /** True when `query` (already filtered to the route's allowlist) turns `route` into a stream. */
 export function isStreamCall(route: EngineRoute, query: URLSearchParams): boolean {

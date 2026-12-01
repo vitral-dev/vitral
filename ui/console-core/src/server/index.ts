@@ -4,7 +4,16 @@ export { readConsoleConfig, ConsoleConfigError, DEV_SESSION_SECRET } from "./con
 export type { ConsoleConfig } from "./config";
 export { clientAddress, isLoopbackHost, NO_TRUSTED_PROXIES, parseIp, parseNetwork } from "./client-address";
 export type { IpAddress, IpNetwork, TrustedProxies } from "./client-address";
-export { DATA_BROWSER_ROUTES, ENV_ROUTES, isStreamCall, KEYS_ROUTES, LOGS_ROUTES, matchEngineRoute, OSS_ENGINE_ROUTES } from "./engine-routes";
+export {
+  DATA_BROWSER_ROUTES,
+  ENV_ROUTES,
+  isStreamCall,
+  KEYS_ROUTES,
+  LOGS_ROUTES,
+  matchEngineRoute,
+  OSS_ENGINE_ROUTES,
+  SQL_READER_ROUTES,
+} from "./engine-routes";
 export type { EngineMethod, EngineRoute, RouteMatch } from "./engine-routes";
 export { checkAdminToken, createEngineClient, DEFAULT_ENGINE_TIMEOUT_MS, normalizeBaseUrl } from "./engine";
 export type { EngineCall, EngineClient, EngineClientOptions, EngineFetch, TokenCheck } from "./engine";

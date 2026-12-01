@@ -67,13 +67,13 @@ afterEach(() => {
 });
 
 describe("logs page", () => {
-  test("the OSS console lists Logs after the data browser (then Env vars and Keys) and keeps /data home", async () => {
+  test("the OSS console lists Logs after the data browser (then Env vars, Keys, and SQL readers) and keeps /data home", async () => {
     go("/logs");
     const { client } = fakeClient();
     render(<ConsoleApp console={createOssConsole({ logs: { client } })} session={session} />);
     const nav = screen.getByRole("navigation", { name: "Console" });
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys"]);
+    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers"]);
     expect(links[1]?.getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["Logs"]);
     expect(document.title).toBe("Logs · Vitral console");

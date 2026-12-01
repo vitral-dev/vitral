@@ -245,8 +245,7 @@ describe("key routes through the proxy", () => {
     const cookie = await signIn(app);
     const before = engine.requests.length;
     const paths = [
-      "/api/engine/admin/sql-readers",
-      "/api/engine/admin/sql-readers/reader",
+      "/api/engine/admin/sql-readers/reader/extra",
       "/api/engine/admin/export",
       "/api/engine/metrics",
       "/api/engine/admin/keys/",

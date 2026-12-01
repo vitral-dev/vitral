@@ -7,15 +7,16 @@ function module(overrides: Partial<ConsoleModule> & Pick<ConsoleModule, "id" | "
 }
 
 describe("open console", () => {
-  test("registers the data browser, then logs, env vars, and keys; the data browser stays home", () => {
+  test("registers the data browser, then logs, env vars, keys, and SQL readers; the data browser stays home", () => {
     const modules = ossModules();
-    expect(modules.map((item) => item.id)).toEqual(["data-browser", "logs", "env", "keys"]);
+    expect(modules.map((item) => item.id)).toEqual(["data-browser", "logs", "env", "keys", "sql-readers"]);
     const definition = createOssConsole();
     expect(definition.nav.map((item) => [item.id, item.title, item.path])).toEqual([
       ["data-browser", "Data browser", "/data"],
       ["logs", "Logs", "/logs"],
       ["env", "Env vars", "/env"],
       ["keys", "Keys", "/keys"],
+      ["sql-readers", "SQL readers", "/sql-readers"],
     ]);
     expect(definition.home).toBe("/data");
     expect(definition.resolve("/data")?.id).toBe("data-browser");
@@ -27,7 +28,10 @@ describe("open console", () => {
     expect(definition.resolve("/keys")?.id).toBe("keys");
     expect(definition.resolve("/keys/anything")?.id).toBe("keys");
     expect(definition.resolve("/keysets")).toBeNull();
-    expect(definition.resolve("/sql-readers")).toBeNull();
+    expect(definition.resolve("/sql-readers")?.id).toBe("sql-readers");
+    expect(definition.resolve("/sql-readers/metabase")?.id).toBe("sql-readers");
+    expect(definition.resolve("/sql")).toBeNull();
+    expect(definition.resolve("/sql-readersx")).toBeNull();
   });
 
   test("open capability ids are typed for later screens", () => {
@@ -50,7 +54,7 @@ describe("createConsole", () => {
   test("accepts a host's extra module next to the open ones, without registry changes", () => {
     const extra = module({ id: "cloud:example", title: "Example", path: "/example", order: 10 });
     const definition = createConsole({ modules: [...ossModules(), extra] });
-    expect(definition.nav.map((item) => item.id)).toEqual(["data-browser", "logs", "env", "keys", "cloud:example"]);
+    expect(definition.nav.map((item) => item.id)).toEqual(["data-browser", "logs", "env", "keys", "sql-readers", "cloud:example"]);
     expect(definition.resolve("/example/settings")?.id).toBe("cloud:example");
     expect(definition.has("cloud:example")).toBe(true);
     expect(definition.has("data-browser")).toBe(true);
