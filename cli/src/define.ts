@@ -54,8 +54,10 @@ export interface ComponentDescriptor<Options extends object = Record<string, unk
   /** `file:` URL of the server entry. */
   entry: string;
   /**
-   * The installation options as the project passed them. Carried in the descriptor; the CLI does
-   * not send them to the engine yet (hooks are validated in a later change).
+   * The installation options as the project passed them: plain JSON data (integers only, no NUL,
+   * at most 64 KiB of JSON). The CLI sends them as the unit's `options` (the engine reads
+   * `options.hooks`) and inlines them in the component's bundle as `__VITRAL_OPTIONS__`. They are
+   * stored with the deployment in clear: never put a secret in them (use an environment variable).
    */
   options: Options;
 }

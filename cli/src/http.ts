@@ -69,12 +69,15 @@ export const APP_UNIT = "app";
 
 /**
  * One unit of a deploy: a name and its scene script. A component unit also carries its manifest
- * (`vitral.component.json`); the app unit never does.
+ * (`vitral.component.json`) and, when the project passed any, its install options (for example
+ * `{ hooks: { sendInvitation: "mail:sendInvitation" } }`); the app unit carries neither.
+ * Options are stored with the deployment in clear: never put a secret in them.
  */
 export interface DeployUnit {
   name: string;
   js: string;
   manifest?: Record<string, unknown>;
+  options?: Record<string, unknown>;
 }
 
 /**

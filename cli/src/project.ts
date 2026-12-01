@@ -22,6 +22,7 @@ import type { Plugin } from "esbuild";
 import { type Bundle, bundleEntry, isLocal } from "./bundle.ts";
 import { type ComponentDescriptor, defineProject } from "./define.ts";
 import type { DeployUnit } from "./http.ts";
+import { checkOptions } from "./options.ts";
 
 /** The config file names, in the order they are looked for. At most one may exist. */
 export const CONFIG_FILES = ["vitral.config.ts", "vitral.config.js", "vitral.config.mjs"] as const;
@@ -181,8 +182,13 @@ export interface ResolvedComponent {
   root: string;
   /** Absolute path of the server entry. */
   entry: string;
-  /** Installation options (not sent to the engine yet). */
-  options: object;
+  /**
+   * The installation options, checked (options.ts): a plain copy sent as the unit's `options`, or
+   * `undefined` when there are none (the unit then has no `options` key, as before).
+   */
+  options: Record<string, unknown> | undefined;
+  /** Their compact JSON (`"{}"` without options): `__VITRAL_OPTIONS__` in the bundle, part of its cache key. */
+  optionsJson: string;
 }
 
 const COMPONENT_NAME = /^[a-z][a-z0-9]{0,31}$/;
@@ -229,6 +235,12 @@ export function resolveComponent(descriptor: ComponentDescriptor<object>): Resol
   }
   if (record.mode !== "library" && record.mode !== "isolated") problems.push('"mode" must be "library" or "isolated"');
   if (problems.length > 0) throw new ConfigError(`${manifestPath}: ${problems.join("; ")}`);
+  let options: ReturnType<typeof checkOptions>;
+  try {
+    options = checkOptions(name as string, descriptor.options);
+  } catch (err) {
+    throw new ConfigError(err instanceof Error ? err.message : String(err));
+  }
   return {
     name: name as string,
     package: record.package as string,
@@ -239,7 +251,8 @@ export function resolveComponent(descriptor: ComponentDescriptor<object>): Resol
     manifestPath,
     root: dirname(manifestPath),
     entry,
-    options: descriptor.options,
+    options: options.value,
+    optionsJson: options.json,
   };
 }
 
@@ -266,13 +279,18 @@ export interface ComponentUnit {
   bundle: Bundle;
 }
 
+/** The unit as sent: `options` only when the component has some. */
 export function deployUnit(unit: ComponentUnit): DeployUnit {
-  return { name: unit.component.name, js: unit.bundle.js, manifest: unit.component.manifest };
+  const { name, manifest, options } = unit.component;
+  const out: DeployUnit = { name, js: unit.bundle.js, manifest };
+  if (options !== undefined) out.options = options;
+  return out;
 }
 
 export interface ProjectOptions {
   load?: (root: string) => Promise<LoadedConfig | null>;
-  bundle?: (entry: string, cwd: string, label: string) => Promise<Bundle>;
+  /** Bundles a component entry; `optionsJson` replaces `__VITRAL_OPTIONS__` (see `bundleEntry`). */
+  bundle?: (entry: string, cwd: string, label: string, optionsJson: string) => Promise<Bundle>;
 }
 
 /** `[path, mtimeMs, size]` of each file, or `null` for one that is gone. */
@@ -291,8 +309,9 @@ function fileStamps(paths: readonly string[]): [string, number, number][] | null
 
 /**
  * The project's components across deploys. `vitral dev` keeps one: a save of an app file reuses
- * every component bundle whose package name, version and manifest text did not change and whose
- * source files (every file the bundle read, by path, mtime and size) did not change.
+ * every component bundle whose package name, version, manifest text and options (inlined as
+ * `__VITRAL_OPTIONS__`) did not change and whose source files (every file the bundle read, by path,
+ * mtime and size) did not change.
  * `invalidate()` (the config file changed) reloads the config and rebundles every component on
  * the next build, including when it is called while a load is in flight.
  */
@@ -342,17 +361,17 @@ export class ProjectSession {
       if (!existsSync(component.entry)) {
         throw new ConfigError(`component "${component.name}": entry file not found: ${component.entry}`);
       }
-      const id = JSON.stringify([component.package, component.version, component.manifestText, component.entry]);
+      const id = JSON.stringify([component.package, component.version, component.manifestText, component.entry, component.optionsJson]);
       const cached = this.cache.get(component.name);
       if (cached !== undefined && cached.id === id) {
         const stamps = fileStamps(cached.unit.bundle.inputs);
         if (stamps !== null && JSON.stringify(stamps) === JSON.stringify(cached.stamps)) {
-          // Same files: keep the bundle, take the freshly read descriptor (options may differ).
+          // Same files and options: keep the bundle, take the freshly read descriptor.
           units.push({ component, bundle: cached.unit.bundle });
           continue;
         }
       }
-      const bundle = await this.bundle(component.entry, this.root, `component "${component.name}": `);
+      const bundle = await this.bundle(component.entry, this.root, `component "${component.name}": `, component.optionsJson);
       // A file gone already: an impossible stamp, so the next build rebundles.
       const stamps = bundle.inputs.map((path) => fileStamps([path])?.[0] ?? ([path, -1, -1] as [string, number, number]));
       const unit = { component, bundle };

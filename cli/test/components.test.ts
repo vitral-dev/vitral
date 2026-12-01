@@ -32,6 +32,7 @@ interface SentUnit {
   name: string;
   js: string;
   manifest?: Record<string, unknown>;
+  options?: Record<string, unknown>;
 }
 
 const HELLO_FUNCTIONS = [
@@ -111,8 +112,9 @@ describe("deploy body", () => {
     expect(units[1]!.js).toContain('"listNotes"');
     expect(units[1]!.js).not.toContain("hello:ping");
     expect("manifest" in units[1]!).toBe(false);
-    // Installation options are not sent.
+    // `hello()` without options: the unit has no `options` key.
     expect(engine.bodies[0]).not.toContain("options");
+    expect(Object.keys(units[0]!)).toEqual(["name", "js", "manifest"]);
     expect(out.text()).toContain("deployed abababababab (3 functions)");
     expect(out.text()).toContain("  component hello@0.1.0 (library, @acme/hello): 1 public function: hello:ping\n");
   });
@@ -194,9 +196,9 @@ describe("vitral dev with components", () => {
     const componentBundles: string[] = [];
     let appBundles = 0;
     const project = new ProjectSession(p.root, {
-      bundle: async (entry: string, cwd: string, label: string) => {
+      bundle: async (entry: string, cwd: string, label: string, optionsJson: string) => {
         componentBundles.push(entry);
-        return bundleEntry(entry, cwd, label);
+        return bundleEntry(entry, cwd, label, optionsJson);
       },
     });
     let saveApp: (file: string | null) => void = () => {};
@@ -246,6 +248,8 @@ describe("vitral dev with components", () => {
     await until(() => engine.bodies.length === 4);
     expect(componentBundles).toHaveLength(2);
     expect(engine.units(3).map((u) => u.name)).toEqual(["hello", "app"]);
+    expect(engine.units(3)[0]!.options).toEqual({ greeting: "hi" });
+    expect(engine.units(3)[0]!.js).toContain('greeting: "hi"');
 
     // The config drops the component: app-only again, without a restart.
     writeFileSync(join(p.root, "vitral.config.ts"), `export default {};\n`);
