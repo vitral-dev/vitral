@@ -62,16 +62,18 @@ usage error (unknown option, missing token).
 
 1. Bundles the scenes (see [Bundling](#bundling)).
 2. Runs the access lint over every source file in the bundle and prints its findings as warnings.
-3. `POST /admin/deploy` with the bundle as the `app` unit:
-   `{"units": [{"name": "app", "js": "<bundle>"}]}`. A deploy is a list of units and the engine
-   stores that list; the engine also accepts component units with their manifests (see
-   [admin.md](../docs/operations/admin.md#components)), but the CLI does not install
-   components yet and only ever sends the project's scenes as the `app` unit. A body with top-level `js`
-   (`{"js": "<bundle>"}`) is refused by the engine.
+3. `POST /admin/deploy` with a list of units: the components of `vitral.config.ts` first, in
+   config order, each with its manifest, then the bundled scenes as the `app` unit (see
+   [Components](#components)). Without a config the body is the app unit alone:
+   `{"units": [{"name": "app", "js": "<bundle>"}]}`. The engine stores that list. A body with
+   top-level `js` (`{"js": "<bundle>"}`) is refused by the engine.
 4. Writes `<generated>/dataModel.d.ts` and `<generated>/api.d.ts` from the answer (creating the
    directory; other files there are left alone).
 5. Prints `deployed <sha256 prefix> (N functions)` (the engine's hash of the units list), or the error: file and line for a bundling
    error, HTTP status, `code` and message for an engine error. Exits non-zero on failure.
+6. With components, prints one line per component with what it adds to the public surface, from
+   the `unit` of each function in the engine's answer:
+   `component orgs@1.0.0 (library, @vitral-dev/orgs): 9 public functions: orgs:create, …`.
 
 ### `vitral dev`
 
@@ -86,6 +88,16 @@ dot folders and editor junk (`~`, `.swp`, `#…#`). Saves are debounced (150 ms)
 - Each attempt replaces the errors and warnings of the previous one: on a terminal the screen is
   cleared, otherwise a `--- hh:mm:ss … ---` separator is printed. A success is one line.
 - A failed first deploy (the engine is not up yet, a typo) does not stop the watcher.
+- A save in the scenes rebundles the app only. Component bundles are kept in memory and reused
+  while the package name, version, manifest text and every source file the bundle read (path,
+  mtime and size: the server entry and what it imports) stay the same, so a new manifest or
+  server code from a reinstall is picked up on the next save. A change to the package's
+  descriptor (`./component`) needs a restart (see [Loading the config](#components)). The engine
+  still evaluates every unit again on each deploy.
+- The project root is watched (not recursively) for `vitral.config.ts` / `.js` / `.mjs`. Creating,
+  editing or removing it reloads the config and rebundles every component. Local files the config
+  imports are not watched: after editing one, save the config again or restart `vitral dev`.
+- `vitral dev` prints one line per deploy; the component list is `vitral deploy`'s.
 - Stays in the foreground until Ctrl-C (SIGINT) or SIGTERM, then exits 0.
 
 ### `vitral codegen`
@@ -122,6 +134,91 @@ loads; do not point it at a database another deployment uses.
 - `auth.config.json` and `limits.json` are not pushed: the engine reads them from its own
   `SCENES_DIR` at start-up.
 
+## Components
+
+A component is an npm package that ships its own unit of the deploy: server code (tables,
+functions, routes, crons in its namespace) and a manifest, `vitral.component.json`. Install it
+with your package manager and one line in `vitral.config.ts` at the project root:
+
+```ts
+// vitral.config.ts (or vitral.config.js / vitral.config.mjs; at most one)
+import { defineProject } from "@vitral-dev/cli/config";
+import orgs from "@vitral-dev/orgs/component";
+
+export default defineProject({ components: [orgs()] });
+```
+
+The config is optional: without it, `deploy`, `dev` and `codegen` send the app unit alone, byte
+for byte as before.
+
+**Loading the config.** The CLI bundles the config with esbuild into one ESM file under the OS temp
+directory and imports it with Node. Local files it imports are bundled in. Package imports stay
+external but are resolved from the project first (its `node_modules`, `exports` with the `import`
+condition) and imported by absolute `file:` URL, so each package runs from where your package
+manager installed it. `@vitral-dev/cli/config` resolves to the running CLI's own copy.
+`defineProject` rejects unknown keys, a factory that was not called (`[orgs]`), anything that is not
+a component descriptor, and the same package listed twice. The default export may also be a plain
+`{ components: [...] }` object; it is validated the same way.
+
+- Import components by package name (`@acme/hello/component`), never by relative path
+  (`./packages/hello/component.js`). A relative import is bundled into the temp file, so the
+  descriptor's `import.meta.url` points at the temp directory; the CLI rejects it with "import the
+  component by package name". A workspace package works once it is linked into `node_modules`.
+- Node caches the package modules the config imports for the life of the process. In
+  `vitral dev`, a change to a package's descriptor (`./component`: `optionKeys`, a moved `entry`
+  or `manifest`) is not seen until you restart `vitral dev`; the manifest's text and the server
+  code are read again on each build.
+
+**Descriptors.** A component package's `./component` entry is not the server code: it
+default-exports `defineComponent({...})`, a descriptor factory whose `entry` points at the server
+code (the unit that is bundled and sent) and whose `manifest` points at `vitral.component.json`:
+
+```js
+// component.js of the package (its "./component" export)
+import { defineComponent } from "@vitral-dev/cli/config";
+
+export default defineComponent({
+  manifest: new URL("./vitral.component.json", import.meta.url),
+  entry: new URL("./server.ts", import.meta.url),
+  optionKeys: ["hooks"], // optional: any other option key is an error
+});
+```
+
+Calling the factory (`orgs({ hooks: … })`) returns a plain object, a `ComponentDescriptor`:
+`{ kind: "vitral.component", manifest, entry, options }`, with `manifest` and `entry` as absolute
+`file:` URLs. `import.meta.url` is what makes this robust: the descriptor points at the package's
+real files whether it is hoisted, nested or symlinked by a workspace, and the manifest's directory
+is the package root. The package lists `@vitral-dev/cli` as a peer dependency. Installation
+`options` are carried in the descriptor but **not sent to the engine yet** (hooks are validated in
+a later change).
+
+**What is sent.** For each component, in config order, the CLI:
+
+1. reads `vitral.component.json` and checks `name` (a lowercase letter, then lowercase letters or
+   digits, up to 32, not `app`), `package`, `version` (non-empty, no spaces) and `mode` (`library`
+   or `isolated`); the engine validates the rest and answers `invalid_manifest` with the reason.
+   Two components with the same `name` are an error before anything is sent;
+2. bundles its server entry into its own script with the same rules as the app (see
+   [Bundling](#bundling): relative imports only, an IIFE, no source maps), errors prefixed with
+   `component "<name>":`;
+3. sends it as `{"name": "<name>", "js": "<bundle>", "manifest": {…the manifest as read…}}`.
+
+The app unit is last and never has a manifest:
+
+```json
+{ "units": [
+  { "name": "orgs", "js": "<bundle>", "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" } },
+  { "name": "app", "js": "<bundle>" }
+] }
+```
+
+The 2 MiB limit applies to the JS of all units together and is checked before sending. The access
+lint covers the project's own scenes, not component packages. When the engine refuses the
+components (`component_load_error`: a declaration outside a namespace, a name two units declare, a
+missing required variable, …; `invalid_manifest`), the error is printed like any other engine
+error, with each finding naming the unit. See
+[admin.md](../docs/operations/admin.md#components) for the engine's rules.
+
 ## Access lint
 
 In push mode the engine never sees your source files, so the CLI runs the access lint on them
@@ -157,7 +254,7 @@ cd cli
 bun install --frozen-lockfile
 bun test                          # no engine or Postgres needed
 ./node_modules/.bin/tsc -p tsconfig.json
-bun run build                     # dist/vitral.js (Node 22+)
+bun run build                     # dist/vitral.js (Node 22+), dist/config.js + config.d.ts
 ```
 
 `scripts/sdk/pack.sh` packs the tarball and runs it from a fresh project (see

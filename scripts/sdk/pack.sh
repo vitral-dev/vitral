@@ -6,7 +6,9 @@
 # Then the developer CLI (cli/, `@vitral-dev/cli`, the `vitral dev|deploy|codegen` command): its
 # own build, `npm pack`, and a second, separate consumer that installs only that tarball (with its
 # esbuild dependency), runs `vitral --help` / `--version`, and bundles a tiny scene up to the HTTP
-# call (no engine runs: it must fail with "cannot reach the engine").
+# call (no engine runs: it must fail with "cannot reach the engine"); then checks the
+# `@vitral-dev/cli/config` entry (Node ESM import, tsc) and a component installed through
+# `vitral.config.ts`, again up to the HTTP call.
 # Publishes nothing: the packages stay `private: true` and `0.0.0` (npm refuses to publish them).
 # The consumers install react, typescript, @types and esbuild from the npm registry at pinned
 # versions.
@@ -80,6 +82,9 @@ bad=$(grep -v '\.d\.ts$' <<<"$listing" | grep -E '\.test\.|/test/|/src/|\.tsx?$'
 [ -z "$bad" ] || { echo "$cli_file ships sources or tests:" >&2; echo "$bad" >&2; exit 1; }
 grep -qx 'package/LICENSE' <<<"$listing" || { echo "$cli_file: no LICENSE" >&2; exit 1; }
 grep -qx 'package/dist/vitral.js' <<<"$listing" || { echo "$cli_file: no dist/vitral.js" >&2; exit 1; }
+for f in dist/config.js dist/config.d.ts; do
+  grep -qx "package/$f" <<<"$listing" || { echo "$cli_file: no $f (@vitral-dev/cli/config)" >&2; exit 1; }
+done
 echo "packed $cli -> $cli_tgz ($(wc -l <<<"$listing") files)"
 
 cli_consumer="$work/cli-consumer"
@@ -89,7 +94,7 @@ printf 'export const TABLE = "notes";\n' >"$cli_consumer/scenes/lib/tables.ts"
 printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.string() });\n' >"$cli_consumer/scenes/notes.ts"
 (
   cd "$cli_consumer"
-  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error "$cli_tgz"
+  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error "$cli_tgz" typescript@5.9.3
   help=$(./node_modules/.bin/vitral --help)
   grep -q 'vitral <command>' <<<"$help" || { echo "vitral --help failed" >&2; exit 1; }
   [ "$(./node_modules/.bin/vitral --version)" = "0.0.0" ] || { echo "vitral --version is not 0.0.0" >&2; exit 1; }
@@ -106,5 +111,45 @@ printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.s
     exit 1
   }
   echo "cli: vitral --help, --version and a bundle run from the tarball"
+
+  # `@vitral-dev/cli/config`: plain Node ESM imports it, and its types resolve with neither the DOM
+  # nor Node types (lib ES2022, types []).
+  node --input-type=module -e '
+    const m = await import("@vitral-dev/cli/config");
+    for (const name of ["defineProject", "defineComponent", "isComponentDescriptor"]) {
+      if (typeof m[name] !== "function") { console.error(`@vitral-dev/cli/config: no ${name}`); process.exit(1); }
+    }'
+  cat >config-check.ts <<'TS'
+import { type ComponentDescriptor, defineComponent, defineProject } from "@vitral-dev/cli/config";
+const hello = defineComponent<{ greeting?: string }>({ manifest: "/x/vitral.component.json", entry: "/x/server.ts" });
+const d: ComponentDescriptor<{ greeting?: string }> = hello({ greeting: "hi" });
+export default defineProject({ components: [d] });
+TS
+  printf '{ "compilerOptions": { "strict": true, "noEmit": true, "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext", "lib": ["ES2022"], "types": [] }, "files": ["config-check.ts"] }\n' >tsconfig.json
+  ./node_modules/.bin/tsc -p tsconfig.json
+
+  # A component installed through vitral.config.ts: the config loads under Node, the package's
+  # factory imports `@vitral-dev/cli/config` from the project, and its server entry bundles, up to
+  # the HTTP call.
+  mkdir -p node_modules/@acme/hello
+  printf '{ "name": "@acme/hello", "version": "0.1.0", "type": "module", "exports": { "./component": "./component.js" } }\n' \
+    >node_modules/@acme/hello/package.json
+  printf '{ "name": "hello", "package": "@acme/hello", "version": "0.1.0", "mode": "library" }\n' \
+    >node_modules/@acme/hello/vitral.component.json
+  printf 'import { defineComponent } from "@vitral-dev/cli/config";\nexport default defineComponent({ manifest: new URL("./vitral.component.json", import.meta.url), entry: new URL("./server.ts", import.meta.url) });\n' \
+    >node_modules/@acme/hello/component.js
+  printf 'defineTable("hello_items", { text: v.string() });\n' >node_modules/@acme/hello/server.ts
+  printf 'import { defineProject } from "@vitral-dev/cli/config";\nimport hello from "@acme/hello/component";\nexport default defineProject({ components: [hello()] });\n' \
+    >vitral.config.ts
+  set +e
+  got=$(VITRAL_ADMIN_TOKEN=pack-check-token-0123456789 ./node_modules/.bin/vitral codegen --url http://127.0.0.1:9 2>&1)
+  code=$?
+  set -e
+  [ "$code" = 1 ] && grep -q 'cannot reach the engine at http://127.0.0.1:9' <<<"$got" || {
+    echo "vitral codegen with vitral.config.ts failed (exit $code):" >&2
+    echo "$got" >&2
+    exit 1
+  }
+  echo "cli: @vitral-dev/cli/config imports and type-checks; vitral.config.ts installs a component"
 )
 echo "tarballs in $out (not published)"

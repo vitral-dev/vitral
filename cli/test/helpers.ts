@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { Stream } from "../src/report.ts";
 
@@ -13,6 +14,35 @@ export function project(files: Record<string, string>): { root: string; cleanup:
     writeFileSync(full, text);
   }
   return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const FIXTURE_MODULES = fileURLToPath(new URL("./fixtures/node_modules", import.meta.url));
+const DEFINE = fileURLToPath(new URL("../src/define.ts", import.meta.url));
+
+/**
+ * A temporary project with the fixture packages installed (`node_modules/@acme/hello`, a component
+ * package) and `@vitral-dev/cli/config` resolvable from them, as an installed CLI provides it.
+ */
+export function componentProject(files: Record<string, string>): { root: string; cleanup: () => void } {
+  const p = project(files);
+  cpSync(FIXTURE_MODULES, join(p.root, "node_modules"), { recursive: true });
+  const cli = join(p.root, "node_modules/@vitral-dev/cli");
+  mkdirSync(cli, { recursive: true });
+  writeFileSync(
+    join(cli, "package.json"),
+    JSON.stringify({ name: "@vitral-dev/cli", type: "module", exports: { "./config": "./config.ts" } }),
+  );
+  writeFileSync(join(cli, "config.ts"), `export * from ${JSON.stringify(DEFINE)};\n`);
+  return p;
+}
+
+/** The usual config: the fixture component, installed with `hello(options)`. */
+export function helloConfig(options = ""): string {
+  return `import { defineProject } from "@vitral-dev/cli/config";
+import hello from "@acme/hello/component";
+
+export default defineProject({ components: [hello(${options})] });
+`;
 }
 
 /** A stream that keeps what was written. */

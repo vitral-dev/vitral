@@ -1,4 +1,5 @@
-// Bundles the scene files into the one JavaScript *script* the engine evaluates.
+// Bundles the scene files into the one JavaScript *script* the engine evaluates as the `app` unit,
+// and a component's server entry into the script of its own unit (`bundleEntry`), with the same rules.
 //
 // Entries are the top-level `*.ts` files of the scenes directory except `*.d.ts`, sorted by name,
 // like the engine's `script::load_dir`. A synthetic entry imports them in that order, and esbuild
@@ -9,7 +10,7 @@
 // npm packages (bare specifiers, including `node:*`) are not bundled yet: they fail here, before
 // anything is sent, naming the specifier and the file. No source maps either.
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { Message, Plugin } from "esbuild";
 
@@ -61,7 +62,7 @@ export function sceneEntries(dir: string): string[] {
   return names.map((name) => join(dir, name));
 }
 
-function isLocal(specifier: string): boolean {
+export function isLocal(specifier: string): boolean {
   return (
     specifier === "." ||
     specifier === ".." ||
@@ -112,10 +113,12 @@ export function formatBundleMessage(message: BundleMessage): string {
   return out;
 }
 
-/** Bundles the scenes of `scenesDir` (absolute) into one script. Throws `BundleError`. */
-export async function bundleScenes(scenesDir: string, cwd: string = process.cwd()): Promise<Bundle> {
-  const dir = resolve(cwd, scenesDir);
-  const entries = sceneEntries(dir);
+/**
+ * Bundles `entries` (absolute files, imported in that order) into one script. `dir` is where the
+ * synthetic entry resolves them from. `label` prefixes the error messages (empty for the app).
+ * Throws `BundleError`.
+ */
+async function bundleFiles(entries: string[], dir: string, cwd: string, label: string): Promise<Bundle> {
   const contents = entries
     .map((file) => `import ${JSON.stringify(`./${relative(dir, file).split("\\").join("/")}`)};`)
     .join("\n");
@@ -142,21 +145,38 @@ export async function bundleScenes(scenesDir: string, cwd: string = process.cwd(
     const failure = err as { errors?: Message[] };
     if (Array.isArray(failure.errors) && failure.errors.length > 0) {
       const messages = failure.errors.map(toMessage);
-      throw new BundleError(`bundling failed with ${messages.length} error(s)`, messages);
+      throw new BundleError(`${label}bundling failed with ${messages.length} error(s)`, messages);
     }
-    throw new BundleError(`bundling failed: ${err instanceof Error ? err.message : String(err)}`);
+    throw new BundleError(`${label}bundling failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   const output = result.outputFiles[0];
-  if (output === undefined) throw new BundleError("bundling produced no output");
+  if (output === undefined) throw new BundleError(`${label}bundling produced no output`);
   const js = output.text;
   const bytes = Buffer.byteLength(js, "utf8");
   if (bytes > MAX_BUNDLE_BYTES) {
     throw new BundleError(
-      `bundle too large: ${bytes} bytes (the engine accepts up to ${MAX_BUNDLE_BYTES} bytes of JS)`,
+      `${label}bundle too large: ${bytes} bytes (the engine accepts up to ${MAX_BUNDLE_BYTES} bytes of JS)`,
     );
   }
   const inputs = Object.keys(result.metafile.inputs)
     .filter((path) => !path.includes(ENTRY_NAME))
     .map((path) => resolve(cwd, path));
   return { js, bytes, entries, inputs };
+}
+
+/** Bundles the scenes of `scenesDir` into one script (the `app` unit). Throws `BundleError`. */
+export async function bundleScenes(scenesDir: string, cwd: string = process.cwd()): Promise<Bundle> {
+  const dir = resolve(cwd, scenesDir);
+  return bundleFiles(sceneEntries(dir), dir, cwd, "");
+}
+
+/**
+ * Bundles one entry file (a component's server entry) into one script, with the same rules as the
+ * scenes: relative imports only, an IIFE, no source maps. `label` (`component "hello": `) prefixes
+ * its error messages. Throws `BundleError`.
+ */
+export async function bundleEntry(entry: string, cwd: string = process.cwd(), label = ""): Promise<Bundle> {
+  const file = resolve(cwd, entry);
+  if (!existsSync(file) || !statSync(file).isFile()) throw new BundleError(`${label}entry file not found: ${file}`);
+  return bundleFiles([file], dirname(file), cwd, label);
 }

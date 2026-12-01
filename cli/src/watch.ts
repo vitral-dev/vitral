@@ -3,6 +3,8 @@
 import { type FSWatcher, watch } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
+import { CONFIG_FILES } from "./project.ts";
+
 const SOURCE = /\.(ts|js|mts|mjs|cts|cjs)$/;
 const IGNORED_DIRS = new Set(["node_modules", "generated", ".git"]);
 
@@ -41,6 +43,19 @@ export function watchTree(
   const watcher: FSWatcher = watch(root, { recursive: true }, (_event, filename) => {
     const file = filename === null ? null : String(filename).split(sep).join("/");
     if (isRelevant(file, root, generatedDir)) onChange(file);
+  });
+  watcher.on("error", onError);
+  return { close: () => watcher.close() };
+}
+
+/**
+ * Calls `onChange` when a `vitral.config.*` file of `root` is created, edited or removed. Only
+ * `root` itself is watched (not recursively): local files the config imports are not, so after
+ * editing one of those, touch the config or restart `vitral dev`.
+ */
+export function watchConfig(root: string, onChange: () => void, onError: (err: Error) => void): Watcher {
+  const watcher: FSWatcher = watch(root, (_event, filename) => {
+    if (filename === null || (CONFIG_FILES as readonly string[]).includes(String(filename))) onChange();
   });
   watcher.on("error", onError);
   return { close: () => watcher.close() };
