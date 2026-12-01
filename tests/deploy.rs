@@ -989,14 +989,19 @@ fn orgs_manifest() -> Value {
             { "pattern": "ORGS_*_URL" }
         ],
         "exports": ["orgs:sweep"],
-        "hooks": { "sendInvitation": { "args": {} } },
+        "hooks": [{
+            "name": "sendInvitation",
+            "kind": "internalAction",
+            "args": { "tenantId": "string", "email": "string", "resend": "boolean?" }
+        }],
         "conflicts": ["members"],
         "tables": { "members": "shared" },
         "legacyNames": ["memberCount"]
     })
 }
 
-/// The app next to the component: the notes app plus its own `LABEL`.
+/// The app next to the component: the notes app plus its own `LABEL` and the function the
+/// component's `sendInvitation` hook is bound to (`orgs_options`).
 fn app_with_label() -> String {
     let label = r#"
 const LABEL = "app";
@@ -1004,6 +1009,11 @@ query("appLabel", {
   access: { public: "deploy test fixture, open on purpose" },
   args: {},
   handler: async () => LABEL,
+});
+
+internalAction("mail:sendInvitation", {
+  args: { tenantId: v.string(), email: v.string(), resend: v.optional(v.boolean()) },
+  handler: async () => null,
 });
 "#;
     format!("{NOTES_V1}\n{label}")
@@ -1013,9 +1023,22 @@ fn unit(name: &str, js: &str, manifest: Value) -> Value {
     json!({ "name": name, "js": js, "manifest": manifest })
 }
 
-/// `{"units": [orgs, app]}` with the given component script, manifest and app script.
+/// The install options of the orgs unit: its hook bound to the app's function.
+fn orgs_options() -> Value {
+    json!({ "hooks": { "sendInvitation": "mail:sendInvitation" } })
+}
+
+/// `{"units": [orgs, app]}` with the given component script, manifest, options and app script.
+fn with_orgs_options(orgs_js: &str, manifest: Value, options: Value, app_js: &str) -> Value {
+    let mut orgs = unit("orgs", orgs_js, manifest);
+    orgs["options"] = options;
+    json!({ "units": [orgs, { "name": "app", "js": app_js }] })
+}
+
+/// `{"units": [orgs, app]}` with the given component script, manifest and app script, and the
+/// hook bound (`orgs_options`).
 fn with_orgs(orgs_js: &str, manifest: Value, app_js: &str) -> Value {
-    json!({ "units": [unit("orgs", orgs_js, manifest), { "name": "app", "js": app_js }] })
+    with_orgs_options(orgs_js, manifest, orgs_options(), app_js)
 }
 
 fn component_body() -> Value {
@@ -1108,6 +1131,17 @@ async fn a_component_deploys_next_to_the_app_and_every_declaration_has_its_unit(
     assert_eq!(orgs["conflicts"], json!(["members"]));
     assert_eq!(orgs["tables"], json!({ "members": "shared" }));
     assert_eq!(orgs["legacyNames"], json!(["memberCount"]));
+    // Each declared hook with the app function the unit's options bind it to, and the options.
+    assert_eq!(
+        orgs["hooks"],
+        json!([{
+            "name": "sendInvitation", "kind": "internalAction", "optional": false,
+            "args": { "tenantId": "string", "email": "string", "resend": "boolean?" },
+            "target": "mail:sendInvitation"
+        }])
+    );
+    assert_eq!(orgs["options"], orgs_options());
+    assert_eq!(unit_of(&functions(&server).await, "mail:sendInvitation"), "app");
     let installed = orgs["installedAt"].as_str().unwrap().to_string();
     assert_eq!(orgs["updatedAt"], orgs["installedAt"]);
 
@@ -1134,6 +1168,50 @@ async fn a_component_deploys_next_to_the_app_and_every_declaration_has_its_unit(
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM components").fetch_one(server.pool()).await.unwrap();
     assert_eq!(rows, 0);
     assert!(names(&functions(&server).await).iter().all(|n| !n.starts_with("orgs:")));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_optional_hook_left_unbound_deploys_and_lists_a_null_target() {
+    init();
+    let dir = TempDir::new("optional-hook");
+    let server = TestServer::start_push(&dir.0, false).await.unwrap();
+
+    // The required hook is bound (`orgs_options`); the optional one is not mentioned.
+    let mut manifest = orgs_manifest();
+    manifest["hooks"].as_array_mut().unwrap().push(json!({
+        "name": "onMemberJoined", "kind": "internalMutation", "optional": true,
+        "args": { "tenantId": "string" }
+    }));
+    let body = with_orgs(ORGS_JS, manifest.clone(), &app_with_label());
+    let (status, applied) = post_admin(&server, "deploy", &body).await;
+    assert_eq!(status, 200, "{applied}");
+    let (listed, _) = components(&server).await;
+    let orgs = &listed["components"][0];
+    assert_eq!(
+        orgs["hooks"],
+        json!([
+            { "name": "sendInvitation", "kind": "internalAction", "optional": false,
+              "args": { "tenantId": "string", "email": "string", "resend": "boolean?" },
+              "target": "mail:sendInvitation" },
+            { "name": "onMemberJoined", "kind": "internalMutation", "optional": true,
+              "args": { "tenantId": "string" }, "target": null }
+        ]),
+        "{listed}"
+    );
+    assert_eq!(orgs["options"], orgs_options());
+
+    // `options.hooks: null` binds nothing, like an absent `hooks`: with only the optional hook
+    // declared, the deploy passes and the hook is listed unbound, the options as sent.
+    manifest["hooks"] = json!([{ "name": "onMemberJoined", "kind": "internalMutation", "optional": true }]);
+    let options = json!({ "hooks": null });
+    let body = with_orgs_options(ORGS_JS, manifest, options.clone(), &app_with_label());
+    let (status, applied) = post_admin(&server, "deploy", &body).await;
+    assert_eq!(status, 200, "{applied}");
+    let (listed, _) = components(&server).await;
+    let orgs = &listed["components"][0];
+    assert_eq!(orgs["hooks"][0]["target"], Value::Null, "{listed}");
+    assert_eq!(orgs["options"], options);
     server.shutdown().await;
 }
 
@@ -1253,6 +1331,69 @@ fn rule_cases() -> Vec<Case> {
             needles: vec!["unit \"orgs\": required environment variable DEPLOY_TEST_MISSING is not set"],
         },
         Case {
+            label: "a hook that is not bound",
+            body: with_orgs_options(ORGS_JS, orgs_manifest(), json!({}), &app),
+            code: "component_load_error",
+            needles: vec![
+                "unit \"orgs\": hook \"sendInvitation\" is not bound: set options.hooks.sendInvitation to a function of the app, an internalAction",
+            ],
+        },
+        Case {
+            label: "options.hooks null leaves a required hook unbound",
+            body: with_orgs_options(ORGS_JS, orgs_manifest(), json!({ "hooks": null }), &app),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": hook \"sendInvitation\" is not bound"],
+        },
+        Case {
+            label: "a hook bound to a function the app does not declare",
+            body: with_orgs_options(ORGS_JS, orgs_manifest(), json!({ "hooks": { "sendInvitation": "mail:missing" } }), &app),
+            code: "component_load_error",
+            needles: vec!["hook \"sendInvitation\" is bound to \"mail:missing\", which the app does not declare"],
+        },
+        Case {
+            label: "a hook bound to a function of the wrong kind",
+            body: with_orgs_options(
+                ORGS_JS,
+                orgs_manifest(),
+                json!({ "hooks": { "sendInvitation": "mail:queue" } }),
+                &format!("{app}\ninternalMutation(\"mail:queue\", {{ args: {{ tenantId: v.string(), email: v.string() }}, handler: async () => null }});"),
+            ),
+            code: "component_load_error",
+            needles: vec!["is bound to \"mail:queue\", which is declared as internalMutation; the hook needs an internalAction"],
+        },
+        Case {
+            label: "a hook bound inside the component's own namespace",
+            body: with_orgs_options(ORGS_JS, orgs_manifest(), json!({ "hooks": { "sendInvitation": "orgs:sweep" } }), &app),
+            code: "component_load_error",
+            needles: vec!["is bound to \"orgs:sweep\", which is inside its own namespace"],
+        },
+        Case {
+            label: "a hook whose target does not accept what it sends",
+            body: with_orgs_options(
+                ORGS_JS,
+                orgs_manifest(),
+                json!({ "hooks": { "sendInvitation": "mail:narrow" } }),
+                &format!("{app}\ninternalAction(\"mail:narrow\", {{ args: {{ email: v.string(), resend: v.boolean() }}, handler: async () => null }});"),
+            ),
+            code: "component_load_error",
+            needles: vec![
+                "is bound to \"mail:narrow\", whose args do not accept what the hook sends",
+                "it has no argument \"tenantId\"",
+                "\"resend\" may be absent or null (boolean?) but it requires it",
+            ],
+        },
+        Case {
+            label: "options bind a hook the manifest does not declare",
+            body: with_orgs_options(
+                ORGS_JS,
+                orgs_manifest(),
+                json!({ "hooks": { "sendInvitation": "mail:sendInvitation", "sendInvite": "mail:sendInvitation" } }),
+                &app,
+            ),
+            code: "component_load_error",
+            needles: vec!["unit \"orgs\": options.hooks.sendInvite binds a hook its manifest does not declare (declared: sendInvitation)"],
+        },
+        Case {
             label: "an engine capability this engine does not announce",
             body: with_orgs(
                 ORGS_JS,
@@ -1277,6 +1418,39 @@ fn rule_cases() -> Vec<Case> {
             ] }),
             code: "bad_request",
             needles: vec!["second unit named \"app\""],
+        },
+        Case {
+            label: "the list-of-names hooks form",
+            body: with_orgs(ORGS_JS, manifest_with("hooks", json!(["sendInvitation"])), &app),
+            code: "invalid_manifest",
+            needles: vec!["unit \"orgs\": manifest: hooks[0] is a bare name: the list-of-names form is not accepted"],
+        },
+        Case {
+            label: "an internalQuery hook",
+            body: with_orgs(
+                ORGS_JS,
+                manifest_with("hooks", json!([{ "name": "sendInvitation", "kind": "internalQuery" }])),
+                &app,
+            ),
+            code: "invalid_manifest",
+            needles: vec![
+                "unit \"orgs\": manifest: hooks[0].kind \"internalQuery\" is not accepted: nothing can call an internal query yet",
+            ],
+        },
+        Case {
+            label: "options on the app unit",
+            body: json!({ "units": [
+                { "name": "orgs", "js": ORGS_JS, "manifest": orgs_manifest(), "options": orgs_options() },
+                { "name": "app", "js": app, "options": orgs_options() },
+            ] }),
+            code: "bad_request",
+            needles: vec!["the \"app\" unit has no options"],
+        },
+        Case {
+            label: "options that are not an object",
+            body: with_orgs_options(ORGS_JS, orgs_manifest(), json!(["mail:sendInvitation"]), &app),
+            code: "bad_request",
+            needles: vec!["units[0] (\"orgs\"): options must be a JSON object"],
         },
         Case {
             label: "a manifest on the app unit",
@@ -1364,7 +1538,8 @@ async fn a_restarted_push_engine_boots_the_stored_component_list() {
     assert!(status["lastError"].is_null(), "{status}");
     let live = engine.live_components();
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].name, "orgs");
+    assert_eq!(live[0].manifest.name, "orgs");
+    assert_eq!(live[0].options, Some(orgs_options()));
     engine.request_shutdown();
     engine.pool().close().await;
     server.shutdown().await;

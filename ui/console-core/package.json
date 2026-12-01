@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "license": "AGPL-3.0-only",
-  "description": "Self-host console for a Vitral deployment: themed shell, operator session, data browser, logs, env vars, and keys.",
+  "description": "Self-host console for a Vitral deployment: themed shell, operator session, data browser, logs, env vars, keys, SQL readers, and metrics.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/vitral-dev/vitral.git",
@@ -17,6 +17,8 @@
     "./pages/logs": "./src/ui/pages/logs/index.ts",
     "./pages/env": "./src/ui/pages/env/index.ts",
     "./pages/keys": "./src/ui/pages/keys/index.ts",
+    "./pages/sql-readers": "./src/ui/pages/sql-readers/index.ts",
+    "./pages/metrics": "./src/ui/pages/metrics/index.ts",
     "./client": "./src/client/index.ts",
     "./server": "./src/server/index.ts",
     "./oss": "./src/oss.ts",

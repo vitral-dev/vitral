@@ -26,7 +26,16 @@ export interface EngineRoute {
    * browser's disconnect, and its body is relayed as it arrives.
    */
   stream?: { param: string; values: readonly string[] };
+  /**
+   * Which engine credential the proxy sends. `"admin"` (the default) is the
+   * admin token sealed in the operator's session. `"metrics"` is the console
+   * process's own `VITRAL_METRICS_TOKEN`: the session is still required, but
+   * its admin token is not sent. No other route ever gets the metrics token.
+   */
+  credential?: EngineCredential;
 }
+
+export type EngineCredential = "admin" | "metrics";
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 
@@ -80,8 +89,38 @@ export const KEYS_ROUTES: readonly EngineRoute[] = [
   { method: "DELETE", path: ["admin", "admin-keys", ":nameOrId"] },
 ];
 
+/**
+ * `/admin/sql-readers` (read-only Postgres logins for reporting tools), as
+ * documented in `docs/operations/sql-read.md`. Ordinary JSON calls (no
+ * stream). A 201 body carries the reader's password, shown that one time
+ * only: nothing here or in the relay logs a request or response body.
+ */
+export const SQL_READER_ROUTES: readonly EngineRoute[] = [
+  { method: "GET", path: ["admin", "sql-readers"] },
+  // The engine reads a body of up to 1 MiB on both write routes.
+  { method: "POST", path: ["admin", "sql-readers"], maxBodyBytes: 1024 * 1024 },
+  { method: "PUT", path: ["admin", "sql-readers", ":name", "allowed-ips"], maxBodyBytes: 1024 * 1024 },
+  { method: "DELETE", path: ["admin", "sql-readers", ":name"] },
+];
+
+/**
+ * `GET /metrics`, as documented in `docs/operations/alerts.md` ("Status").
+ * The engine does not accept the admin token here: it wants
+ * `VITRAL_METRICS_TOKEN`, so the proxy sends the console's own copy of it.
+ * Only `GET`: `POST /metrics` resets every process metric and is not
+ * allowed through the console.
+ */
+export const METRICS_ROUTES: readonly EngineRoute[] = [{ method: "GET", path: ["metrics"], credential: "metrics" }];
+
 /** Every engine route the open modules use. The default allowlist of the console server. */
-export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES, ...KEYS_ROUTES];
+export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [
+  ...DATA_BROWSER_ROUTES,
+  ...LOGS_ROUTES,
+  ...ENV_ROUTES,
+  ...KEYS_ROUTES,
+  ...SQL_READER_ROUTES,
+  ...METRICS_ROUTES,
+];
 
 /** True when `query` (already filtered to the route's allowlist) turns `route` into a stream. */
 export function isStreamCall(route: EngineRoute, query: URLSearchParams): boolean {

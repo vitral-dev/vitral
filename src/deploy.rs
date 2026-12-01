@@ -18,8 +18,11 @@
 //! A deploy is a list of units (`{"units": [{"name": "app", "js": "<bundle>"}]}`), and the stored
 //! artifact is that list (`scene_bundles.units`). Exactly one unit is the project's own scenes
 //! (`app`); the others are components, each with its manifest (`{"name": "<ns>", "js": …,
-//! "manifest": {…}}`). Components are evaluated before the app, each in its own block, and the
-//! load-time rules of `components.rs` apply (nothing is enforced at run time).
+//! "manifest": {…}, "options"?: {…}}`). Components are evaluated before the app, each in its own
+//! block, and the load-time rules of `components.rs` apply (nothing is enforced at run time).
+//! `options` is the install configuration of a component (today: `hooks`, the app functions its
+//! declared hooks are bound to). It is stored in clear and listed by `GET /admin/components`: it
+//! is not for secrets.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,12 +99,14 @@ pub fn sha256_hex(text: &str) -> String {
 pub const APP_UNIT: &str = "app";
 
 /// One unit of a deploy: a name, its scene script (an IIFE that registers at runtime) and, for a
-/// component, its manifest. The app unit has no manifest.
+/// component, its manifest and optional install `options` (`components::parse_options`). The app
+/// unit has neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
     pub js: String,
     pub manifest: Option<crate::components::Manifest>,
+    pub options: Option<Value>,
 }
 
 /// The units of a deploy, as `POST /admin/deploy` and `POST /admin/codegen` receive them and as
@@ -134,7 +139,7 @@ const UNITS_SHAPE: &str = r#"{"units": [{"name": "app", "js": "<bundle>"}]}"#;
 impl Units {
     /// The single `app` unit with `js`.
     pub fn app(js: impl Into<String>) -> Self {
-        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into(), manifest: None }])
+        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into(), manifest: None, options: None }])
     }
 
     pub fn list(&self) -> &[Unit] {
@@ -150,6 +155,17 @@ impl Units {
     /// The manifests of the component units, in list order.
     pub fn components(&self) -> Vec<&crate::components::Manifest> {
         self.0.iter().filter_map(|unit| unit.manifest.as_ref()).collect()
+    }
+
+    /// The component units as installed (manifest and options), in list order.
+    pub fn installed(&self) -> Vec<crate::components::Installed> {
+        self.0
+            .iter()
+            .filter_map(|unit| {
+                let manifest = unit.manifest.clone()?;
+                Some(crate::components::Installed { manifest, options: unit.options.clone() })
+            })
+            .collect()
     }
 
     /// Bytes of JS across every unit (the `MAX_BUNDLE_BYTES` limit applies to the sum).
@@ -185,9 +201,10 @@ impl Units {
 
     /// Validates a units list (the `units` of a request body or of a stored row): a non-empty
     /// JSON array of objects with string `name` and `js`; exactly one unit named `app`, without a
-    /// `manifest`; every other unit a component with a valid name and a `manifest` object that
-    /// passes `Manifest::parse` (code `invalid_manifest` otherwise); no name twice. Other
-    /// properties of a unit are ignored and not kept.
+    /// `manifest` or `options`; every other unit a component with a valid name, a `manifest`
+    /// object that passes `Manifest::parse` (code `invalid_manifest` otherwise) and, optionally,
+    /// `options` that pass `components::parse_options` (code `bad_request` otherwise); no name
+    /// twice. Other properties of a unit are ignored and not kept.
     pub fn parse(value: &Value) -> Result<Self, UnitsError> {
         let Value::Array(items) = value else {
             return Err(UnitsError::bad(format!("\"units\" must be an array: expected {UNITS_SHAPE}")));
@@ -219,13 +236,18 @@ impl Units {
                     format!("units[{at}]: unit {name:?} appears twice")
                 }));
             }
-            let manifest = if name == APP_UNIT {
+            let (manifest, options) = if name == APP_UNIT {
                 if map.contains_key("manifest") {
                     return Err(UnitsError::bad(format!(
                         "units[{at}]: the \"{APP_UNIT}\" unit has no manifest (only components carry one)"
                     )));
                 }
-                None
+                if map.contains_key("options") {
+                    return Err(UnitsError::bad(format!(
+                        "units[{at}]: the \"{APP_UNIT}\" unit has no options (only components carry them)"
+                    )));
+                }
+                (None, None)
             } else {
                 crate::components::validate_name(name)
                     .map_err(|err| UnitsError::bad(format!("units[{at}]: {err}")))?;
@@ -236,9 +258,16 @@ impl Units {
                 };
                 let manifest = crate::components::Manifest::parse(name, raw)
                     .map_err(|err| UnitsError::manifest(format!("unit {name:?}: manifest: {err}")))?;
-                Some(manifest)
+                let options = match map.get("options") {
+                    None => None,
+                    Some(raw) => Some(
+                        crate::components::parse_options(raw)
+                            .map_err(|err| UnitsError::bad(format!("units[{at}] ({name:?}): {err}")))?,
+                    ),
+                };
+                (Some(manifest), options)
             };
-            units.push(Unit { name: name.clone(), js: js.clone(), manifest });
+            units.push(Unit { name: name.clone(), js: js.clone(), manifest, options });
         }
         if !units.iter().any(|unit| unit.name == APP_UNIT) {
             return Err(UnitsError::bad(format!(
@@ -248,15 +277,21 @@ impl Units {
         Ok(Self(units))
     }
 
-    /// The JSON stored in `scene_bundles.units`: `[{"name": …, "js": …, "manifest"?: …}, …]`. The
-    /// manifest is stored as it was sent.
+    /// The JSON stored in `scene_bundles.units`: `[{"name": …, "js": …, "manifest"?: …,
+    /// "options"?: …}, …]`. The manifest and the options are stored as they were sent.
     pub fn to_json(&self) -> Value {
         Value::Array(
             self.0
                 .iter()
-                .map(|unit| match &unit.manifest {
-                    Some(manifest) => json!({ "name": unit.name, "js": unit.js, "manifest": manifest.raw }),
-                    None => json!({ "name": unit.name, "js": unit.js }),
+                .map(|unit| {
+                    let mut out = json!({ "name": unit.name, "js": unit.js });
+                    if let Some(manifest) = &unit.manifest {
+                        out["manifest"] = manifest.raw.clone();
+                    }
+                    if let Some(options) = &unit.options {
+                        out["options"] = options.clone();
+                    }
+                    out
                 })
                 .collect(),
         )
@@ -264,8 +299,9 @@ impl Units {
 
     /// The canonical encoding the bundle hash is taken over. Compact JSON (no whitespace) of the
     /// array of units in list order; each unit is an object with its keys in lexicographic order:
-    /// `js` and `name` for the app, `js`, `manifest` and `name` for a component; the manifest
-    /// has its object keys sorted at every level (`components::canonical_json`); strings are
+    /// `js` and `name` for the app, `js`, `manifest`, `name` and (only when the unit has them)
+    /// `options` for a component; the manifest and the options have their object keys sorted at
+    /// every level (`components::canonical_json`); strings are
     /// escaped as `serde_json` writes them, which for any valid UTF-8 text is what
     /// `JSON.stringify` writes too (and so are integers). For the app unit alone:
     /// `[{"js":"<bundle>","name":"app"}]`. Built by hand so it does not depend on how a
@@ -275,14 +311,14 @@ impl Units {
         let items: Vec<String> = self
             .0
             .iter()
-            .map(|unit| match &unit.manifest {
-                Some(manifest) => format!(
-                    "{{\"js\":{},\"manifest\":{},\"name\":{}}}",
-                    text(&unit.js),
-                    crate::components::canonical_json(&manifest.raw),
-                    text(&unit.name)
-                ),
-                None => format!("{{\"js\":{},\"name\":{}}}", text(&unit.js), text(&unit.name)),
+            .map(|unit| {
+                let manifest = unit.manifest.as_ref().map_or(String::new(), |manifest| {
+                    format!("\"manifest\":{},", crate::components::canonical_json(&manifest.raw))
+                });
+                let options = unit.options.as_ref().map_or(String::new(), |options| {
+                    format!(",\"options\":{}", crate::components::canonical_json(options))
+                });
+                format!("{{\"js\":{},{manifest}\"name\":{}{options}}}", text(&unit.js), text(&unit.name))
             })
             .collect();
         format!("[{}]", items.join(","))
@@ -447,8 +483,8 @@ pub struct Applied {
     pub registry: Registry,
     /// Steps after the swap that failed without undoing it (read-only SQL views, cron table).
     pub warnings: Vec<String>,
-    /// The manifests of the components now live.
-    pub components: Arc<Vec<crate::components::Manifest>>,
+    /// The components now live (manifest and options).
+    pub components: Arc<Vec<crate::components::Installed>>,
 }
 
 #[derive(Clone)]
@@ -465,8 +501,8 @@ struct Status {
     /// When the live bundle was applied (push mode). `None` in dir mode and for an empty registry.
     applied_at: Option<DateTime<Utc>>,
     last_error: Option<LastError>,
-    /// The manifests of the live bundle's components, in list order (`GET /admin/components`).
-    components: Arc<Vec<crate::components::Manifest>>,
+    /// The live bundle's components (manifest and options), in list order (`GET /admin/components`).
+    components: Arc<Vec<crate::components::Installed>>,
 }
 
 /// Deploy state of one engine: source, the live bundle, the last failure, and whether a deploy runs.
@@ -502,7 +538,7 @@ impl Tracker {
             sha256: live.sha256(),
             applied_at,
             last_error,
-            components: Arc::new(live.components().into_iter().cloned().collect()),
+            components: Arc::new(live.installed()),
         };
         Self {
             source,
@@ -511,8 +547,8 @@ impl Tracker {
         }
     }
 
-    /// The manifests of the live components, in list order.
-    pub fn components(&self) -> Arc<Vec<crate::components::Manifest>> {
+    /// The live components (manifest and options), in list order.
+    pub fn components(&self) -> Arc<Vec<crate::components::Installed>> {
         self.snapshot().components
     }
 
@@ -879,6 +915,41 @@ mod tests {
     }
 
     #[test]
+    fn a_component_unit_may_carry_options_and_the_app_unit_may_not() {
+        let options = json!({ "hooks": { "sendInvitation": "mail:send" } });
+        let units = json!([
+            { "name": "orgs", "js": "o();", "manifest": manifest("orgs"), "options": options },
+            { "name": "app", "js": "a();" }
+        ]);
+        let parsed = Units::parse(&units).unwrap();
+        assert_eq!(parsed.list()[0].options, Some(options.clone()));
+        assert_eq!(parsed.to_json(), units);
+        assert_eq!(Units::parse(&parsed.to_json()).unwrap(), parsed);
+        let installed = parsed.installed();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].manifest.name, "orgs");
+        assert_eq!(installed[0].options, Some(options));
+
+        let cases = [
+            (json!([{ "name": "app", "js": "", "options": {} }]), "has no options"),
+            (json!([{ "name": "app", "js": "", "options": null }]), "has no options"),
+            (
+                json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "", "manifest": manifest("cf"), "options": null }]),
+                "units[1] (\"cf\"): options must be a JSON object",
+            ),
+            (
+                json!([{ "name": "app", "js": "" }, { "name": "cf", "js": "", "manifest": manifest("cf"), "options": { "x": 0.5 } }]),
+                "options.x must be an integer",
+            ),
+        ];
+        for (units, needle) in cases {
+            let err = Units::parse(&units).unwrap_err();
+            assert_eq!(err.code, "bad_request", "{units}: {}", err.message);
+            assert!(err.message.contains(needle), "{units}: {} (expected {needle:?})", err.message);
+        }
+    }
+
+    #[test]
     fn components_are_evaluated_first_each_in_its_own_marked_block() {
         // The app alone runs unchanged (dir mode and app-only bundles).
         assert_eq!(Units::app("a();").scene_js(), "a();");
@@ -919,6 +990,20 @@ mod tests {
         ]))
         .unwrap();
         assert_ne!(bumped.sha256(), two.sha256());
+        // Options are hashed after `name`, keys sorted; a unit without them hashes as before.
+        let with_options = Units::parse(&json!([
+            { "name": "app", "js": units.app_js() },
+            { "name": "cf", "js": "", "options": { "z": 1, "hooks": { "b": "x", "a": "y" } },
+              "manifest": { "version": "1", "name": "cf", "package": "p", "mode": "isolated" } }
+        ]))
+        .unwrap();
+        assert_eq!(
+            with_options.canonical(),
+            "[{\"js\":\"q(\\\"a\\\");\\n\\u0001ñ/\",\"name\":\"app\"},\
+             {\"js\":\"\",\"manifest\":{\"mode\":\"isolated\",\"name\":\"cf\",\"package\":\"p\",\"version\":\"1\"},\"name\":\"cf\",\
+             \"options\":{\"hooks\":{\"a\":\"y\",\"b\":\"x\"},\"z\":1}}]"
+        );
+        assert_ne!(with_options.sha256(), two.sha256());
     }
 
     #[test]

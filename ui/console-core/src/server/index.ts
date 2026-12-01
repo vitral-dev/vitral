@@ -4,9 +4,26 @@ export { readConsoleConfig, ConsoleConfigError, DEV_SESSION_SECRET } from "./con
 export type { ConsoleConfig } from "./config";
 export { clientAddress, isLoopbackHost, NO_TRUSTED_PROXIES, parseIp, parseNetwork } from "./client-address";
 export type { IpAddress, IpNetwork, TrustedProxies } from "./client-address";
-export { DATA_BROWSER_ROUTES, ENV_ROUTES, isStreamCall, KEYS_ROUTES, LOGS_ROUTES, matchEngineRoute, OSS_ENGINE_ROUTES } from "./engine-routes";
-export type { EngineMethod, EngineRoute, RouteMatch } from "./engine-routes";
-export { checkAdminToken, createEngineClient, DEFAULT_ENGINE_TIMEOUT_MS, normalizeBaseUrl } from "./engine";
+export {
+  DATA_BROWSER_ROUTES,
+  ENV_ROUTES,
+  isStreamCall,
+  KEYS_ROUTES,
+  LOGS_ROUTES,
+  matchEngineRoute,
+  METRICS_ROUTES,
+  OSS_ENGINE_ROUTES,
+  SQL_READER_ROUTES,
+} from "./engine-routes";
+export type { EngineCredential, EngineMethod, EngineRoute, RouteMatch } from "./engine-routes";
+export {
+  checkAdminToken,
+  createEngineClient,
+  DEFAULT_ENGINE_TIMEOUT_MS,
+  MIN_METRICS_TOKEN_LENGTH,
+  normalizeBaseUrl,
+  usableMetricsToken,
+} from "./engine";
 export type { EngineCall, EngineClient, EngineClientOptions, EngineFetch, TokenCheck } from "./engine";
 export { CONSOLE_REQUEST_HEADER, CONTENT_SECURITY_POLICY } from "./http";
 export { emptyAssets, renderPage, THEME_COOKIE } from "./page";
