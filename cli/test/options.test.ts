@@ -9,7 +9,7 @@ import { type Bundle, bundleEntry, bundleScenes } from "../src/bundle.ts";
 import { main } from "../src/cli.ts";
 import type { ComponentDescriptor } from "../src/define.ts";
 import { deployBody, EngineClient, type HttpRequest } from "../src/http.ts";
-import { checkOptions, MAX_OPTIONS_BYTES } from "../src/options.ts";
+import { checkOptions, MAX_OPTIONS_BYTES, MAX_OPTIONS_DEPTH } from "../src/options.ts";
 import { ConfigError, deployUnit, type LoadedConfig, loadConfig, ProjectSession } from "../src/project.ts";
 import { writeTypes } from "../src/types.ts";
 import { capture, componentProject, engineBody, helloConfig, NOTES, project } from "./helpers.ts";
@@ -85,6 +85,32 @@ describe("checkOptions", () => {
       const message = refused(options);
       expect(message.startsWith('component "orgs": ')).toBe(true);
       expect(message).toContain(needle);
+    }
+  });
+
+  test(`more than ${MAX_OPTIONS_DEPTH} levels of nesting are refused, objects and arrays alike`, () => {
+    // `levels` nested objects, the options object itself being level 1.
+    const nested = (levels: number, leaf: unknown = 1): Record<string, unknown> => {
+      let value: unknown = leaf;
+      for (let i = 0; i < levels; i++) value = { a: value };
+      return value as Record<string, unknown>;
+    };
+    expect(MAX_OPTIONS_DEPTH).toBe(64);
+    expect(checkOptions("orgs", nested(64)).value).toEqual(nested(64));
+    const deep = `options${".a".repeat(64)}`;
+    expect(refused(nested(65))).toBe(`component "orgs": ${deep} nests deeper than 64 levels`);
+    expect(refused(nested(64, []))).toBe(`component "orgs": ${deep} nests deeper than 64 levels`);
+    // Far deeper input fails at level 65, not with a stack overflow.
+    expect(refused(nested(100_000))).toContain("nests deeper than 64 levels");
+  });
+
+  test("the key __proto__ is refused at any depth", () => {
+    for (const [options, path] of [
+      [JSON.parse('{"__proto__":{"x":1}}'), "options.__proto__"],
+      [{ hooks: { ["__proto__"]: "a:b" } }, "options.hooks.__proto__"],
+      [{ list: [JSON.parse('{"__proto__":null}')] }, "options.list[0].__proto__"],
+    ] as const) {
+      expect(refused(options)).toBe(`component "orgs": key ${path} is not allowed (\`__proto__\` is reserved in JavaScript objects)`);
     }
   });
 
@@ -211,6 +237,10 @@ __VITRAL_OPTIONS__.greeting = "x";
     const tsc = Bun.spawnSync([join(cli, "node_modules/.bin/tsc"), "-p", join(root, "tsconfig.json")]);
     expect(`${tsc.stdout.toString()}${tsc.stderr.toString()}`).toBe("");
     expect(tsc.exitCode).toBe(0);
+  });
+
+  test("a value with U+2028 and U+2029 round-trips through the bundle", async () => {
+    expect(await ping((await new ProjectSession(tmp({ "vitral.config.ts": helloConfig('{ greeting: "a\\u2028b\\u2029c" }') })).components())[0]!.bundle.js)).toBe("a b c");
   });
 
   test("the app bundle does not define it", async () => {

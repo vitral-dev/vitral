@@ -208,7 +208,10 @@ export default defineProject({
   when there are none; the app's own bundle does not define it). Type it with
   `/// <reference types="@vitral-dev/cli/component-globals" />` at the top of the server entry
   (or `"types": ["@vitral-dev/cli/component-globals"]` in its tsconfig), which declares
-  `declare const __VITRAL_OPTIONS__: Readonly<Record<string, unknown>>`:
+  `declare const __VITRAL_OPTIONS__: Readonly<Record<string, unknown>>`. The CLI exposes these
+  types through its `exports` map only, so the component package's tsconfig needs
+  `"moduleResolution"` set to `node16`, `nodenext` or `bundler` (the legacy `node`/`node10` does
+  not find them):
 
   ```ts
   // server.ts of the component package
@@ -222,8 +225,10 @@ refuses, before anything is sent and naming the component and the option path
 (`component "orgs": options.hooks.sendInvitation is a function …`): functions, `undefined`,
 `NaN`/`Infinity`, numbers with a fraction (the engine accepts integers only) or beyond the safe
 integer range, `bigint`, symbols, class instances (`Date`, `Map`, …), getters, sparse arrays,
-cycles, strings or keys with a NUL character or a lone surrogate, and more than 64 KiB of compact
-JSON. `defineComponent({ optionKeys })` also rejects unknown top-level keys.
+cycles, strings or keys with a NUL character or a lone surrogate, the key `__proto__` at any depth
+(`key options.hooks.__proto__ is not allowed …`), objects and arrays nested deeper than 64 levels
+(the options object is level 1: `options.a.b… nests deeper than 64 levels`), and more than 64 KiB
+of compact JSON. `defineComponent({ optionKeys })` also rejects unknown top-level keys.
 
 **Options are not secrets.** They are stored with the deployment in clear, listed by the engine's
 admin routes, and inlined in the component's bundle. Pass an API key or a password through an

@@ -9,6 +9,13 @@
 /** Largest `options` the engine accepts, in bytes of compact JSON (`MAX_OPTIONS_BYTES`). */
 export const MAX_OPTIONS_BYTES = 64 * 1024;
 
+/**
+ * Deepest nesting of objects and arrays in `options`, the options object itself counting as level
+ * 1. The engine parses the whole deploy body with a JSON recursion limit, and the body already
+ * wraps the options in three levels: deeper options would fail there with an unclear error.
+ */
+export const MAX_OPTIONS_DEPTH = 64;
+
 /** The identifier a component's server code reads its options from. */
 export const OPTIONS_GLOBAL = "__VITRAL_OPTIONS__";
 
@@ -68,6 +75,7 @@ function check(value: unknown, path: string, ancestors: object[]): void {
       throw new Error(`${path} is ${describe(value)} (options must be plain JSON data: no functions, undefined, bigint or symbols)`);
   }
   if (value === null) return;
+  if (ancestors.length >= MAX_OPTIONS_DEPTH) throw new Error(`${path} nests deeper than ${MAX_OPTIONS_DEPTH} levels`);
   if (ancestors.includes(value)) throw new Error(`${path} refers back to itself (a cycle); options must be a tree of plain data`);
   ancestors.push(value);
   try {
@@ -85,6 +93,8 @@ function check(value: unknown, path: string, ancestors: object[]): void {
     for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
       if (!descriptor.enumerable) continue; // not serialized
       const inner = child(path, key);
+      // In an object literal (the bundle's inlined options) `__proto__` sets the prototype, not a key.
+      if (key === "__proto__") throw new Error(`key ${inner} is not allowed (\`__proto__\` is reserved in JavaScript objects)`);
       if (key.includes("\0")) throw new Error(`key ${inner} contains the NUL character (\\u0000)`);
       if (LONE_SURROGATE.test(key)) throw new Error(`key ${inner} is not valid Unicode (a lone surrogate)`);
       if (descriptor.get !== undefined || descriptor.set !== undefined) {
