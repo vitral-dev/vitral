@@ -4,7 +4,7 @@
  * The proxy is an allowlist, not a pass-through: anything not listed here is
  * 404 at the console and never reaches the engine. `OSS_ENGINE_ROUTES` is
  * every route the open modules use and the default of `createConsoleServer`;
- * a later module adds its own routes (keys, …) to that list.
+ * a later module adds its own routes to that list.
  *
  * Segments are matched on the raw, still percent-encoded path. A `:param`
  * matches one non-empty segment that is not `.` or `..` once decoded and has no NUL.
@@ -64,8 +64,24 @@ export const ENV_ROUTES: readonly EngineRoute[] = [
   { method: "DELETE", path: ["admin", "env", ":name"] },
 ];
 
+/**
+ * `/admin/keys` (API keys, `vtk_`) and `/admin/admin-keys` (data-browser
+ * keys, `vak_`), as documented in `docs/operations/admin.md`. Ordinary JSON
+ * calls (no stream). A 201 body carries the plaintext key, shown that one
+ * time only: nothing here or in the relay logs a request or response body.
+ */
+export const KEYS_ROUTES: readonly EngineRoute[] = [
+  { method: "GET", path: ["admin", "keys"] },
+  // The engine reads a body of up to 1 MiB on both create routes.
+  { method: "POST", path: ["admin", "keys"], maxBodyBytes: 1024 * 1024 },
+  { method: "DELETE", path: ["admin", "keys", ":nameOrId"] },
+  { method: "GET", path: ["admin", "admin-keys"] },
+  { method: "POST", path: ["admin", "admin-keys"], maxBodyBytes: 1024 * 1024 },
+  { method: "DELETE", path: ["admin", "admin-keys", ":nameOrId"] },
+];
+
 /** Every engine route the open modules use. The default allowlist of the console server. */
-export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES];
+export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES, ...KEYS_ROUTES];
 
 /** True when `query` (already filtered to the route's allowlist) turns `route` into a stream. */
 export function isStreamCall(route: EngineRoute, query: URLSearchParams): boolean {

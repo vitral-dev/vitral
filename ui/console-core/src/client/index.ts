@@ -28,3 +28,31 @@ export {
   parseEnvValue,
 } from "./env";
 export type { EnvClient, EnvClientOptions, EnvErrorKind, EnvSource, EnvVarEntry, EnvVarValue } from "./env";
+export {
+  apiKeysPath,
+  createKeysClient,
+  DATA_BROWSER_KEY_SCOPES,
+  dataBrowserKeysPath,
+  isKeyReference,
+  KEY_NAME_MAX_LENGTH,
+  keyPath,
+  KeysRequestError,
+  parseApiKey,
+  parseApiKeyList,
+  parseCreatedApiKey,
+  parseCreatedDataBrowserKey,
+  parseDataBrowserKey,
+  parseDataBrowserKeyList,
+} from "./keys";
+export type {
+  ApiKeyEntry,
+  CreateApiKeyInput,
+  CreateDataBrowserKeyInput,
+  CreatedApiKey,
+  CreatedDataBrowserKey,
+  DataBrowserKeyEntry,
+  DataBrowserKeyScope,
+  KeysClient,
+  KeysClientOptions,
+  KeysErrorKind,
+} from "./keys";
