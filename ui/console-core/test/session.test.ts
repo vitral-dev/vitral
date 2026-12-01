@@ -211,7 +211,11 @@ describe("session lifecycle", () => {
     const { app } = testServer();
     const cookie = await signIn(app);
     const [name, value = ""] = cookie.split("=");
-    const flipped = value.slice(0, -2) + (value.endsWith("A") ? "B" : "A") + value.slice(-1);
+    // Change one character in the middle of the sealed value to a different one. (The earlier version
+    // chose the new character by looking at the last character but replaced the one before it, so now
+    // and then it wrote back the same character and the cookie stayed valid.)
+    const at = Math.floor(value.length / 2);
+    const flipped = value.slice(0, at) + (value[at] === "A" ? "B" : "A") + value.slice(at + 1);
     expect((await app.fetch(apiRequest("/api/session", { cookie: `${name}=${flipped}` }))).status).toBe(401);
     expect((await app.fetch(apiRequest("/api/session", { cookie: `${name}=v1.e30.e30` }))).status).toBe(401);
 
