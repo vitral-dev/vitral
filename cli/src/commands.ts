@@ -1,12 +1,14 @@
-// One deploy or codegen pass: bundle, lint the sources, call the engine, write the types.
+// One deploy or codegen pass: load the components of vitral.config.ts, bundle, lint the app's
+// sources, call the engine, write the types.
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 
-import { type Bundle, BundleError, bundleScenes, formatBundleMessage } from "./bundle.ts";
+import { type Bundle, BundleError, bundleScenes, formatBundleMessage, MAX_BUNDLE_BYTES } from "./bundle.ts";
 import { formatSharedGlobal, sharedGlobals } from "./globals.ts";
 import type { Config } from "./config.ts";
-import { EngineClient, EngineError, type EngineResult } from "./http.ts";
+import { APP_UNIT, EngineClient, EngineError, type EngineResult } from "./http.ts";
 import { type Finding, formatFinding, lintSource } from "./lint.ts";
+import { type ComponentUnit, ConfigError, deployUnit, ProjectSession, type ResolvedComponent } from "./project.ts";
 import { clip, type Reporter } from "./report.ts";
 import { writeTypes } from "./types.ts";
 
@@ -24,6 +26,11 @@ export interface Deps {
   bundle: (scenesDir: string, cwd: string) => Promise<Bundle>;
   writeTypes: (dir: string, types: { dataModel: string; api: string }) => string[];
   cwd: string;
+  /**
+   * The components of `vitral.config.ts` and their cached bundles. Without one, each run reads
+   * the config of `cwd` afresh; `vitral dev` keeps one for the whole session.
+   */
+  project?: ProjectSession;
 }
 
 export function defaultDeps(config: Config, cwd: string): Deps {
@@ -32,6 +39,7 @@ export function defaultDeps(config: Config, cwd: string): Deps {
     bundle: bundleScenes,
     writeTypes,
     cwd,
+    project: new ProjectSession(cwd),
   };
 }
 
@@ -75,11 +83,20 @@ export function sharedGlobalWarnings(entries: readonly string[], cwd: string): s
 }
 
 export type Outcome =
-  | { ok: true; result: EngineResult; bundle: Bundle; findings: Finding[]; written: string[] }
+  | {
+      ok: true;
+      result: EngineResult;
+      bundle: Bundle;
+      /** The components sent before the app, in config order (empty without a config). */
+      components: ResolvedComponent[];
+      findings: Finding[];
+      written: string[];
+    }
   | { ok: false; error: string; findings: Finding[] };
 
 /** Formats any failure as the block printed in the terminal. */
 export function describeError(err: unknown, mode: Mode): string {
+  if (err instanceof ConfigError) return `${mode} failed: ${err.message}`;
   if (err instanceof BundleError) {
     if (err.messages.length === 0) return err.message;
     return [err.message, ...err.messages.map(formatBundleMessage)].join("\n");
@@ -91,19 +108,40 @@ export function describeError(err: unknown, mode: Mode): string {
   return `${mode} failed: ${err instanceof Error ? err.message : String(err)}`;
 }
 
-/** Bundle, lint, call the engine, write the types. Never throws. */
+/** The engine's 2 MiB applies to the JS of all units together; checked before anything is sent. */
+export function checkTotalSize(app: Bundle, components: readonly ComponentUnit[]): void {
+  if (components.length === 0) return; // the bundler already checked the app alone
+  const total = components.reduce((sum, unit) => sum + unit.bundle.bytes, app.bytes);
+  if (total <= MAX_BUNDLE_BYTES) return;
+  const parts = [...components.map((u) => `${u.component.name} ${u.bundle.bytes}`), `${APP_UNIT} ${app.bytes}`];
+  throw new BundleError(
+    `bundle too large: ${total} bytes of JS across ${parts.length} units (${parts.join(", ")}); ` +
+      `the engine accepts up to ${MAX_BUNDLE_BYTES} bytes in total`,
+  );
+}
+
+/** Load the components, bundle, lint, call the engine, write the types. Never throws. */
 export async function runOnce(mode: Mode, config: Config, deps: Deps, report: Reporter): Promise<Outcome> {
   let findings: Finding[] = [];
   try {
+    const project = deps.project ?? new ProjectSession(deps.cwd);
+    // Components first: a broken config is reported before the app is bundled.
+    const units = await project.components();
     const bundle = await deps.bundle(config.scenesDir, deps.cwd);
-    // The lint warns and never blocks, like the engine's start-up lint.
+    checkTotalSize(bundle, units);
+    // The lint covers the project's own sources (component packages are not linted), and it warns
+    // and never blocks, like the engine's start-up lint.
     findings = lintFiles(bundle.inputs, deps.cwd);
     for (const finding of findings) report.warning(formatFinding(finding));
     for (const warning of sharedGlobalWarnings(bundle.entries, deps.cwd)) report.warning(warning);
-    const result = mode === "deploy" ? await deps.client.deploy(bundle.js) : await deps.client.codegen(bundle.js);
+    const componentUnits = units.map(deployUnit);
+    const result =
+      mode === "deploy"
+        ? await deps.client.deploy(bundle.js, componentUnits)
+        : await deps.client.codegen(bundle.js, componentUnits);
     for (const warning of result.warnings) report.warning(`engine: ${warning}`);
     const written = deps.writeTypes(config.generatedDir, result);
-    return { ok: true, result, bundle, findings, written };
+    return { ok: true, result, bundle, components: units.map((u) => u.component), findings, written };
   } catch (err) {
     return { ok: false, error: describeError(err, mode), findings };
   }
@@ -123,4 +161,27 @@ export function successLine(mode: Mode, outcome: Extract<Outcome, { ok: true }>,
   const took = ms === undefined ? "" : ` in ${ms}ms`;
   if (mode === "deploy") return `deployed ${shortHash(outcome.result.sha256)} (${count})${took}, types in ${types}/`;
   return `types written to ${types}/ (${count}, not deployed)${took}`;
+}
+
+/** Longest list of public function names printed per component. */
+const MAX_LISTED = 8;
+
+/**
+ * What `vitral deploy` prints about the installed components: one line each with its version,
+ * mode and package, and the public surface it adds (functions a client can call, `httpAction`
+ * routes), read from the `unit` of each function in the engine's answer.
+ */
+export function componentLines(outcome: Extract<Outcome, { ok: true }>): string[] {
+  return outcome.components.map((component) => {
+    const own = outcome.result.functions.filter((f) => f.unit === component.name);
+    const publicNames = own.filter((f) => f.visibility === "public").map((f) => f.name);
+    const routes = own.filter((f) => f.visibility === "http").length;
+    let surface =
+      publicNames.length === 0
+        ? "no public functions"
+        : `${plural(publicNames.length, "public function")}: ${publicNames.slice(0, MAX_LISTED).join(", ")}` +
+          (publicNames.length > MAX_LISTED ? `, and ${publicNames.length - MAX_LISTED} more` : "");
+    if (routes > 0) surface += `; ${plural(routes, "HTTP route")}`;
+    return `  component ${component.name}@${component.version} (${component.mode}, ${component.package}): ${surface}`;
+  });
 }

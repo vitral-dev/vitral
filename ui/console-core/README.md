@@ -1,8 +1,8 @@
 # @vitral-dev/console
 
-The self-host console for one Vitral deployment. It is a small server plus a React UI: you sign in with the engine's admin token and get a data browser over your documents, a view of your function logs, and the scenes' environment variables. The same package is meant to be imported by other hosts (such as the managed Vitral console), which add their own modules through the registry.
+The self-host console for one Vitral deployment. It is a small server plus a React UI: you sign in with the engine's admin token and get a data browser over your documents, a view of your function logs, the scenes' environment variables, and the deployment's keys. The same package is meant to be imported by other hosts (such as the managed Vitral console), which add their own modules through the registry.
 
-Today it ships three screens: the data browser (read and write, the home page), logs (read-only), and env vars. Schema, functions, keys, SQL readers, auth admin, local backups, and metrics are reserved capability ids and land in later releases.
+Today it ships four screens: the data browser (read and write, the home page), logs (read-only), env vars, and keys. Schema, functions, SQL readers, auth admin, local backups, and metrics are reserved capability ids and land in later releases.
 
 License: AGPL-3.0-only (see the repository's `LICENSE`). The package is private and not published.
 
@@ -13,7 +13,7 @@ The admin token never reaches the browser after you paste it.
 1. You paste `VITRAL_ADMIN_TOKEN` on `/login`. The browser sends it once to the console server (`POST /api/session`).
 2. The console server checks it against the engine from the server side (`GET /admin/data/tables`, no browser headers).
 3. On success it sets an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie (`Secure` and `__Host-` in production). The cookie is the token sealed with AES-256-GCM under a key derived from `CONSOLE_SESSION_SECRET`. Page JavaScript cannot read it, and the token is not in any response body or HTML.
-4. The data browser, the logs page, and the env vars page call same-origin paths (`/api/engine/admin/data/...`, `/api/engine/admin/logs`, `/api/engine/admin/env`). The console server forwards an allowlist of engine routes (`OSS_ENGINE_ROUTES`) with `Authorization: Bearer <token>`. Everything else under `/api/engine` is 404 and never reaches the engine.
+4. The data browser, the logs page, the env vars page, and the keys page call same-origin paths (`/api/engine/admin/data/...`, `/api/engine/admin/logs`, `/api/engine/admin/env`, `/api/engine/admin/keys`, `/api/engine/admin/admin-keys`). The console server forwards an allowlist of engine routes (`OSS_ENGINE_ROUTES`) with `Authorization: Bearer <token>`. Everything else under `/api/engine` is 404 and never reaches the engine.
 
 The engine keeps refusing browser requests to `/admin/*`; the browser never calls it. Every `/api/*` request must carry the `X-Vitral-Console: 1` header and must not be a cross-site fetch. Sign-out clears the cookie and ends that session in the running process. Sessions last 8 hours by default. A rotated admin token ends every session on the next engine call, and a new `CONSOLE_SESSION_SECRET` ends them all at once. Failed sign-ins are limited per client address (10 per 5 minutes). The address is the TCP peer, unless the peer is a proxy listed in `CONSOLE_TRUSTED_PROXIES` (see "Behind a TLS proxy").
 
@@ -38,6 +38,21 @@ The console server relays the follow as a stream: it is not buffered, the 30-sec
 - **Sources**: `container` (from `VITRAL_ENV_*`), `table` (set here or with `vitral env set`), and `table (overrides container)` (the table value wins).
 
 A change applies without restarting the engine, and every live subscription runs again. Engine errors are shown as the engine returned them (for example `does not exist`, `it is not in the table`, or `saved; could not be applied on this replica`, which means the value was saved but this replica could not apply it yet). The console server relays these calls with `Cache-Control: no-store` and does not log request or response bodies.
+
+## Keys
+
+`/keys` lists, creates, and revokes the deployment's keys (see `docs/operations/admin.md` at the repository root). It uses the engine's `/admin/keys` and `/admin/admin-keys` routes through the console proxy, with the admin token from the session; only that token may call them. The page has two sections, because the two kinds of key are not interchangeable:
+
+- **API keys** (`vtk_`) call `POST /api/query` and `POST /api/mutation` from your server. They never pass `/admin/data/*`. A key can be scoped to one tenant (it then passes `ctx.auth.requireMember` only there); without a tenant it is project-wide.
+- **Data-browser keys** (`vak_`) call `/admin/data/*` and, with the `auth:admin` scope, `/admin/auth/*`. They never pass `/api/query` or `/api/mutation`, nor `/admin/env`, `/admin/logs`, or `/admin/keys`. Each has exactly one scope: `data:read`, `data:write`, or `auth:admin`.
+
+Both sections work the same way:
+
+- **Lists**: name, prefix, tenant or scope, creation time, last use (API keys), and status. Revoked keys stay in the list, marked, without a Revoke button. The lists never carry the key text.
+- **Create**: the engine returns the key text once. The page shows it in its own panel with a Copy button and a warning that it will not be shown again. Dismiss, Refresh, another create, revoking that key, or leaving the page drops it. It is never put in a table row, the URL, `localStorage`, or `sessionStorage`, and the page logs nothing. If you lose a key, revoke it and create another.
+- **Revoke**: asks for a confirmation, then revokes by id. Calls with that key fail from then on; it cannot be undone.
+
+Engine errors are shown as the engine returned them (for example `invalid name`, `an active key with that name already exists`, or `does not exist`). The console server relays these calls with `Cache-Control: no-store` and does not log request or response bodies.
 
 ## Run it with Docker Compose
 
@@ -119,12 +134,13 @@ The theme (dark by default, or light) is stored in a plain `vitral_console_theme
 | Entry | What it is |
 |---|---|
 | `./registry` | `createConsole`, `ConsoleModule`, `OSS_CAPABILITY_IDS`. Navigation and routes come from the registered modules. No React at runtime. |
-| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser`, `logs`, then `env`). |
+| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser`, `logs`, `env`, then `keys`). |
 | `./shell` | `ConsoleApp`, `Shell`, `LoginPage`, theme helpers, and `ConsoleRuntimeContext` for a host's own session handling. |
 | `./pages/data-browser` | `DataBrowserPage`, `dataBrowserModule`, and the proxy adapters for `@vitral-dev/data-browser`. |
 | `./pages/logs` | `LogsPage`, `logsModule`, and the logs client (`createLogsClient`). |
 | `./pages/env` | `EnvPage`, `envModule`, and the env client (`createEnvClient`). |
-| `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, and the env client. |
+| `./pages/keys` | `KeysPage`, `keysModule`, and the keys client (`createKeysClient`). |
+| `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, the env client, and the keys client. |
 | `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
 | `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
 
@@ -154,7 +170,7 @@ The shell's self-host labels are props with defaults: `editionLabel` (sidebar fo
 
 ```sh
 bun install --frozen-lockfile
-bun test              # server, config, client, registry, logs and env proxy, frontier, brand, React, panel, and host-process tests
+bun test              # server, config, client, registry, logs, env and keys proxy, frontier, brand, React, panel, and host-process tests
 bun run typecheck     # strict TypeScript over this package
 bun run build         # typecheck, then bundle the UI into dist/
 ```

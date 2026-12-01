@@ -6,3 +6,4 @@ await import("./ui-cases");
 await import("./panel-cases");
 await import("./logs-cases");
 await import("./env-cases");
+await import("./keys-cases");

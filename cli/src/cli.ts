@@ -4,12 +4,13 @@
 // they talk to an engine that is already running, over its admin routes.
 import { existsSync, statSync } from "node:fs";
 
-import { type Deps, defaultDeps, displayPath, type Mode, runOnce, successLine } from "./commands.ts";
+import { componentLines, type Deps, defaultDeps, displayPath, type Mode, runOnce, successLine } from "./commands.ts";
 import { type Config, type Env, parseArgs, USAGE, UsageError } from "./config.ts";
+import { ProjectSession } from "./project.ts";
 import { Debouncer, DeployQueue } from "./queue.ts";
 import { Reporter, type Stream } from "./report.ts";
 import { VERSION } from "./version.ts";
-import { type Watcher, watchTree } from "./watch.ts";
+import { type Watcher, watchConfig, watchTree } from "./watch.ts";
 
 export interface Io {
   stdout: Stream;
@@ -25,11 +26,15 @@ export type WatchFn = (
   generatedDir?: string,
 ) => Watcher;
 
+export type WatchConfigFn = (root: string, onChange: () => void, onError: (err: Error) => void) => Watcher;
+
 export interface DevOptions {
   /** Resolves when the user stops `vitral dev` (SIGINT or SIGTERM). */
   stop: Promise<unknown>;
   debounceMs?: number;
   watch?: WatchFn;
+  /** Watches the project root for `vitral.config.*` changes. */
+  watchConfig?: WatchConfigFn;
 }
 
 export const DEBOUNCE_MS = 150;
@@ -42,18 +47,28 @@ async function once(mode: Mode, config: Config, deps: Deps, report: Reporter): P
     return 1;
   }
   report.success(successLine(mode, outcome, config, deps.cwd, Date.now() - started));
+  // `vitral deploy` lists what the components add; `vitral dev` keeps its one success line.
+  if (config.command === "deploy") {
+    for (const line of componentLines(outcome)) report.info(line);
+  }
   return 0;
 }
 
 /**
  * Deploys once, then on every quiet save. One deploy at a time: a save during a deploy queues a
  * single trailing deploy of the latest tree, and an in-flight deploy is never aborted.
+ *
+ * A save in the scenes rebundles the app only; component bundles are reused while their package
+ * files do not change (`ProjectSession`). A change to `vitral.config.*` reloads the config and
+ * rebundles every component.
  */
 export async function dev(config: Config, deps: Deps, report: Reporter, options: DevOptions): Promise<number> {
   if (!existsSync(config.scenesDir) || !statSync(config.scenesDir).isDirectory()) {
     report.failure(`scenes directory not found: ${config.scenesDir}`);
     return 1;
   }
+  const project = deps.project ?? new ProjectSession(deps.cwd);
+  deps = { ...deps, project };
   const queue = new DeployQueue(async () => {
     report.attempt("change detected, deploying");
     await once("deploy", config, deps, report);
@@ -72,6 +87,14 @@ export async function dev(config: Config, deps: Deps, report: Reporter, options:
     (err) => died(err),
     config.generatedDir,
   );
+  const configWatcher = (options.watchConfig ?? watchConfig)(
+    deps.cwd,
+    () => {
+      project.invalidate();
+      debounce.poke();
+    },
+    (err) => died(new Error(`${err.message} (watching the project root for vitral.config.*)`)),
+  );
   try {
     const stopped = await Promise.race([
       options.stop.then(() => null),
@@ -86,6 +109,7 @@ export async function dev(config: Config, deps: Deps, report: Reporter, options:
   } finally {
     debounce.cancel();
     watcher.close();
+    configWatcher.close();
   }
 }
 

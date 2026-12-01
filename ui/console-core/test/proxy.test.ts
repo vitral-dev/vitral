@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createConsoleServer, DATA_BROWSER_ROUTES, ENV_ROUTES, LOGS_ROUTES, matchEngineRoute, OSS_ENGINE_ROUTES } from "../src/server";
+import { createConsoleServer, DATA_BROWSER_ROUTES, ENV_ROUTES, KEYS_ROUTES, LOGS_ROUTES, matchEngineRoute, OSS_ENGINE_ROUTES } from "../src/server";
 import {
   ADMIN_TOKEN,
   apiRequest,
@@ -120,10 +120,11 @@ describe("authenticated proxy", () => {
     for (const path of [
       "/api/engine/admin/env/A/B",
       "/api/engine/admin/logs/1",
-      "/api/engine/admin/keys",
+      "/api/engine/admin/keys/k1/extra",
+      "/api/engine/admin/sql-readers",
       "/api/engine/admin/export",
       "/api/engine/admin/functions",
-      "/api/engine/admin/admin-keys",
+      "/api/engine/admin/admin-keys/k1/extra",
       "/api/engine/admin/auth/users",
       "/api/engine/metrics",
       "/api/engine/admin/data/tables/%2e%2e/rows",
@@ -224,12 +225,14 @@ describe("route matching", () => {
     expect(matchEngineRoute(DATA_BROWSER_ROUTES, "GET", "/admin/logs").kind).toBe("not_found");
   });
 
-  test("the default allowlist is the data browser, logs, and env vars, and nothing else", () => {
-    expect(OSS_ENGINE_ROUTES).toEqual([...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES]);
+  test("the default allowlist is the data browser, logs, env vars, and keys, and nothing else", () => {
+    expect(OSS_ENGINE_ROUTES).toEqual([...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES, ...KEYS_ROUTES]);
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/logs").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/data/tables").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/env").kind).toBe("match");
-    for (const path of ["/admin/env/A/B", "/admin/keys", "/admin/functions", "/admin/deploy", "/admin/export", "/metrics", "/health"]) {
+    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/keys").kind).toBe("match");
+    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/admin-keys").kind).toBe("match");
+    for (const path of ["/admin/env/A/B", "/admin/keys/k1/x", "/admin/admin-keys/k1/x", "/admin/sql-readers", "/admin/functions", "/admin/deploy", "/admin/export", "/metrics", "/health"]) {
       expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", path).kind).toBe("not_found");
     }
   });

@@ -213,6 +213,11 @@ summary: 5 public functions · user=1 · without access=3 · public actions=1
 
 Before `enforce` becomes the default, run the command with `--strict` on every known scenes repo.
 
+In push mode the npm developer CLI (`cli/src/lint.ts`, a port of `check_source`) lints the files it
+bundles before `vitral dev`, `deploy` and `codegen`, and only warns. It lints the app's own scenes
+only: the server code of component packages listed in `vitral.config.ts` is not access-linted by the
+CLI, so a component author checks `access` in the package's own tests.
+
 ## What is missing
 
 Nothing in the tool: `enforce` by default is a separate release.

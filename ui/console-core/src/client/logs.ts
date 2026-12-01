@@ -53,7 +53,7 @@ export type LogsErrorKind = "network" | "unauthorized" | "bad_request" | "unreac
 
 /**
  * A failed logs call. `detail` is the text the engine or the console server
- * returned, as returned (engine texts may be in Spanish).
+ * returned, as returned.
  */
 export class LogsRequestError extends Error {
   constructor(
