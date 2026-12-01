@@ -105,7 +105,7 @@ jobs:
       # parallel without filling the disk. Default test threads (one per core), as before.
       - name: Test
         run: |
-          cargo test --locked
+          cargo test --locked --no-fail-fast
           df -h .
           du -sh target 2>/dev/null || true
       # The bun tests start `target/debug/vitral` (see client/test/spawn-engine.ts). The Build

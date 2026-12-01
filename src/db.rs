@@ -283,7 +283,7 @@ async fn schema_stmt(conn: &mut sqlx::PgConnection, stmt: &str) -> Result<(), St
     }
 }
 
-/// Splits the schema into statements on `;`, except inside a `$$ … $$` block (a `do`).
+/// Splits the schema into statements on `;`, except inside a `$$ … $$` block (a `do`) or a `--` line comment.
 fn split_sql(sql: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut start, mut quoted, mut i) = (0, false, 0);
@@ -292,6 +292,12 @@ fn split_sql(sql: &str) -> Vec<&str> {
         if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
             quoted = !quoted;
             i += 2;
+            continue;
+        }
+        if !quoted && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == b';' && !quoted {
@@ -1586,6 +1592,15 @@ pub fn changes_from(value: &Value) -> Result<Vec<Change>, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_sql_ignores_semicolons_in_line_comments() {
+        let sql = "-- a; b\ncreate table t (a int); -- c; d\ncreate table u (b int);";
+        let parts: Vec<&str> = super::split_sql(sql).into_iter().map(str::trim).filter(|p| !p.is_empty()).collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("create table t (a int)"));
+        assert!(parts[1].contains("create table u"));
+    }
+
     use super::*;
     use serde_json::json;
 

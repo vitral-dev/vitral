@@ -819,7 +819,7 @@ mod tests {
         assert!(!tenant_id_ok(" "));
         assert!(!tenant_id_ok("a'b"));
         assert!(!tenant_id_ok("a;b"));
-        assert!(!tenant_id_ok("title"));
+        assert!(!tenant_id_ok("títle"));
         assert!(!tenant_id_ok("$1"));
         assert!(!tenant_id_ok(&"a".repeat(65)));
     }
