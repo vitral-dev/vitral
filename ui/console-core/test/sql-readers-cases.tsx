@@ -157,7 +157,7 @@ afterEach(() => {
 });
 
 describe("SQL readers page", () => {
-  test("the OSS console lists SQL readers last and keeps /data home", async () => {
+  test("the OSS console lists SQL readers before Metrics and keeps /data home", async () => {
     go("/sql-readers");
     const { client } = fakeClient();
     const definition = createOssConsole({ sqlReaders: { client } });
@@ -165,7 +165,7 @@ describe("SQL readers page", () => {
     render(<ConsoleApp console={definition} session={session} />);
     const nav = screen.getByRole("navigation", { name: "Console" });
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers"]);
+    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers", "Metrics"]);
     expect(links[4]?.getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["SQL readers"]);
     expect(document.title).toBe("SQL readers · Vitral console");

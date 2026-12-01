@@ -23,7 +23,9 @@
 # Scenes come from .vitral-dev/scenes (or VITRAL_DEV_SCENES_DIR). After editing one, restart:
 #   docker compose -f docker-compose.dev.yml restart vitral
 # Optional, from the environment or a .env next to this file: VITRAL_ADMIN_TOKEN (16+ chars, turns
-# on /admin/*) and VITRAL_MASTER_KEY (`openssl rand -hex 32`; env vars and native auth need it).
+# on /admin/*), VITRAL_MASTER_KEY (`openssl rand -hex 32`; env vars and native auth need it), and
+# VITRAL_METRICS_TOKEN (16+ chars; turns on /metrics and the console's Metrics screen, which gets the
+# same value).
 #
 # The repo's docker-compose.yml (Postgres on 54329 for the tests) is a different project and can run
 # alongside this one.
@@ -60,6 +62,7 @@ services:
       VITRAL_BIND: "0.0.0.0"
       VITRAL_ADMIN_TOKEN: ${VITRAL_ADMIN_TOKEN:-}
       VITRAL_MASTER_KEY: ${VITRAL_MASTER_KEY:-}
+      VITRAL_METRICS_TOKEN: ${VITRAL_METRICS_TOKEN:-}
       # Edit mode in the console's data browser. The engine reads 1, true, on, or yes.
       VITRAL_DATA_BROWSER_WRITES: ${VITRAL_DATA_BROWSER_WRITES:-1}
     ports:
@@ -87,6 +90,8 @@ services:
       CONSOLE_PORT: "8790"
       # Plain HTTP on 127.0.0.1: the session cookie cannot be Secure here.
       CONSOLE_COOKIE_SECURE: "false"
+      # Same value as the engine's, for the Metrics screen. Empty: that screen says it is not configured.
+      VITRAL_METRICS_TOKEN: ${VITRAL_METRICS_TOKEN:-}
     ports:
       - "127.0.0.1:${VITRAL_DEV_CONSOLE_PORT:-8790}:8790"
     stop_grace_period: 5s

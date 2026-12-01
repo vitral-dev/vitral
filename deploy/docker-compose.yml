@@ -81,6 +81,9 @@ services:
       # Empty: the TCP peer is the sign-in limiter key. See deploy/.env.example.
       CONSOLE_TRUSTED_PROXIES: ${CONSOLE_TRUSTED_PROXIES:-}
       CONSOLE_TRUSTED_PROXY_HEADER: ${CONSOLE_TRUSTED_PROXY_HEADER:-}
+      # The same value as the engine's: the console's Metrics screen reads GET /metrics with it (the
+      # browser never gets it). Empty: the screen says metrics are not configured; the stack still starts.
+      VITRAL_METRICS_TOKEN: ${VITRAL_METRICS_TOKEN:-}
     ports:
       - "127.0.0.1:8790:8790"  # local only: put a TLS proxy in front (the admin token is pasted here)
     stop_grace_period: 5s

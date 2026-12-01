@@ -260,7 +260,7 @@ describe("SQL reader routes through the proxy", () => {
     const before = engine.requests.length;
     const paths = [
       "/api/engine/admin/export",
-      "/api/engine/metrics",
+      "/api/engine/metrics/reset",
       "/api/engine/admin/sql-readers/",
       "/api/engine/admin/sql-readers/%2e%2e",
       "/api/engine/admin/sql-readers/.",
@@ -314,6 +314,6 @@ describe("SQL reader route matching", () => {
     for (const route of SQL_READER_ROUTES) expect(OSS_ENGINE_ROUTES).toContain(route);
     expect(matchEngineRoute(SQL_READER_ROUTES, "GET", "/admin/keys").kind).toBe("not_found");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/export").kind).toBe("not_found");
-    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/metrics").kind).toBe("not_found");
+    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/metrics/reset").kind).toBe("not_found");
   });
 });
