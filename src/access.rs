@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn role_tokens() {
+    fn role_tokens_splits_on_commas() {
         assert_eq!(role_tokens(&json!("admin,member")), vec!["admin", "member"]);
         assert_eq!(role_tokens(&json!("admin, owner")), vec!["admin", " owner"]);
         assert!(role_tokens(&json!("")).is_empty());

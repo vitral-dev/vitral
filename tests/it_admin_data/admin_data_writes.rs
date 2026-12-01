@@ -600,7 +600,7 @@ async fn injection(http: &reqwest::Client, base: &str, pool: &sqlx::PgPool) {
         "$$",
         "$1",
         "/*",
-        "title",
+        "títle",
         "--",
     ];
     for payload in payloads {
