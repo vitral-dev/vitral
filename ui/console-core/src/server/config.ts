@@ -12,6 +12,7 @@
  * | `CONSOLE_DEV` | unset | `1` allows the insecure development secret and plain-HTTP cookies, on a loopback `CONSOLE_HOST` only |
  * | `CONSOLE_TRUSTED_PROXIES` | unset | Comma-separated IPs or CIDRs allowed to name the client |
  * | `CONSOLE_TRUSTED_PROXY_HEADER` | unset | One header name (e.g. `X-Forwarded-For`), read only from a trusted peer |
+ * | `VITRAL_METRICS_TOKEN` | unset | The engine's metrics token (16+ characters). Optional: without it the Metrics screen says it is not configured |
  */
 
 import {
@@ -22,6 +23,7 @@ import {
   type IpNetwork,
   type TrustedProxies,
 } from "./client-address";
+import { MIN_METRICS_TOKEN_LENGTH, usableMetricsToken } from "./engine";
 import { MIN_SESSION_SECRET_LENGTH } from "./session";
 
 /**
@@ -41,6 +43,12 @@ export interface ConsoleConfig {
   dev: boolean;
   /** Who may name the client for the sign-in limiter. */
   trustedProxies: TrustedProxies;
+  /**
+   * `VITRAL_METRICS_TOKEN`, the same value the engine has, or `null` when it
+   * is unset or unusable (the Metrics screen then says it is not configured).
+   * Sent only to the engine's `GET /metrics`.
+   */
+  metricsToken: string | null;
   /** Printed at startup. Never contains a secret. */
   warnings: string[];
 }
@@ -90,6 +98,7 @@ export function readConsoleConfig(env: Record<string, string | undefined>): Cons
   }
 
   const trustedProxies = readTrustedProxies(env, warnings);
+  const metricsToken = readMetricsToken(env, warnings);
 
   return {
     engineUrl,
@@ -100,8 +109,25 @@ export function readConsoleConfig(env: Record<string, string | undefined>): Cons
     secureCookies,
     dev,
     trustedProxies,
+    metricsToken,
     warnings,
   };
+}
+
+/**
+ * Metrics are optional: a missing or unusable token never stops startup.
+ * A token that is set but unusable gets a warning (without its value).
+ */
+function readMetricsToken(env: Record<string, string | undefined>, warnings: string[]): string | null {
+  const value = env.VITRAL_METRICS_TOKEN ?? "";
+  if (value === "") return null;
+  const token = usableMetricsToken(value);
+  if (token === null) {
+    warnings.push(
+      `VITRAL_METRICS_TOKEN is set but unusable (it needs ${MIN_METRICS_TOKEN_LENGTH}+ visible characters, no spaces): the Metrics screen is off.`,
+    );
+  }
+  return token;
 }
 
 /**

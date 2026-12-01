@@ -56,7 +56,7 @@ describe("console host process", () => {
         const path = new URL(request.url).pathname;
         if (path === "/health") return new Response("ok");
         if (request.headers.get("authorization") !== `Bearer ${ADMIN_TOKEN}`) {
-          return Response.json({ error: { code: "unauthorized", message: "no autorizado" } }, { status: 401 });
+          return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } });
         }
         return Response.json({ tables: [], skipped: [], serverTime: "2026-12-01T00:00:00Z" });
       },
@@ -106,6 +106,75 @@ describe("console host process", () => {
     expect(ok.headers.get("set-cookie")).toContain("HttpOnly");
     for (let i = 0; i < 10; i += 1) expect((await signIn("wrong-token-0123456789", `198.51.100.${i}`)).status).toBe(401);
     expect((await signIn(ADMIN_TOKEN, "198.51.100.77")).status).toBe(429);
+  });
+});
+
+describe("console host with VITRAL_METRICS_TOKEN", () => {
+  const METRICS_TOKEN = "metrics-test-token-not-real-0123456789";
+  let engine: ReturnType<typeof Bun.serve>;
+  let host: Subprocess<"ignore", "pipe", "pipe">;
+  let base: string;
+  const seen: { path: string; method: string; authorization: string | null }[] = [];
+
+  beforeAll(async () => {
+    engine = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        const authorization = request.headers.get("authorization");
+        seen.push({ path, method: request.method, authorization });
+        if (path === "/metrics") {
+          if (authorization !== `Bearer ${METRICS_TOKEN}`) return new Response(null, { status: 401 });
+          return Response.json({ extra: { jobs_pending: 1, jobs_due: 0, jobs_running: 0, oldest_due_job_ms: 0 } });
+        }
+        if (authorization !== `Bearer ${ADMIN_TOKEN}`) return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } });
+        return Response.json({ tables: [], skipped: [], serverTime: "2026-12-01T00:00:00Z" });
+      },
+    });
+    const port = freePort();
+    base = `http://127.0.0.1:${port}`;
+    host = startHost({
+      CONSOLE_SESSION_SECRET: SESSION_SECRET,
+      VITRAL_URL: `http://127.0.0.1:${engine.port}`,
+      CONSOLE_HOST: "127.0.0.1",
+      CONSOLE_PORT: String(port),
+      CONSOLE_COOKIE_SECURE: "false",
+      VITRAL_METRICS_TOKEN: METRICS_TOKEN,
+    });
+    await waitFor(`${base}/healthz`, 15_000);
+  });
+
+  afterAll(async () => {
+    host?.kill();
+    await host?.exited;
+    engine?.stop(true);
+  });
+
+  test("the host sends its metrics token to GET /metrics only, and never prints it", async () => {
+    const signIn = await fetch(`${base}/api/session`, {
+      method: "POST",
+      headers: { ...UI_HEADERS, "content-type": "application/json" },
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    expect(signIn.status).toBe(200);
+    const cookie = (signIn.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const response = await fetch(`${base}/api/engine/metrics`, { headers: { ...UI_HEADERS, cookie } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ extra: { jobs_pending: 1, jobs_due: 0, jobs_running: 0, oldest_due_job_ms: 0 } });
+    const reset = await fetch(`${base}/api/engine/metrics`, { method: "POST", headers: { ...UI_HEADERS, cookie } });
+    expect(reset.status).toBe(405);
+
+    expect(seen.filter((item) => item.path === "/metrics")).toEqual([{ path: "/metrics", method: "GET", authorization: `Bearer ${METRICS_TOKEN}` }]);
+    for (const item of seen.filter((entry) => entry.path !== "/metrics")) expect(item.authorization).toBe(`Bearer ${ADMIN_TOKEN}`);
+
+    host.kill();
+    await host.exited;
+    const output = `${await new Response(host.stdout).text()}\n${await new Response(host.stderr).text()}`;
+    expect(output).toContain("listening on");
+    expect(output).not.toContain(METRICS_TOKEN);
+    expect(output).not.toContain(ADMIN_TOKEN);
+    expect(output).not.toContain("Metrics screen is off");
   });
 });
 

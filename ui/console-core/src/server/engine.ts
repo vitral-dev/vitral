@@ -113,6 +113,22 @@ export function normalizeBaseUrl(value: string): string {
   return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
 }
 
+/** The engine serves `/metrics` only with a `VITRAL_METRICS_TOKEN` this long or longer. */
+export const MIN_METRICS_TOKEN_LENGTH = 16;
+const MAX_METRICS_TOKEN_LENGTH = 1024;
+
+/**
+ * The metrics token as the console can send it, or `null` when it is
+ * unset, too short for the engine, or not one visible-ASCII word (it travels
+ * in an HTTP header). Never logged and never echoed in an error.
+ */
+export function usableMetricsToken(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length < MIN_METRICS_TOKEN_LENGTH || value.length > MAX_METRICS_TOKEN_LENGTH) return null;
+  if (!/^[\x21-\x7e]+$/.test(value)) return null;
+  return value;
+}
+
 export type TokenCheck =
   | { ok: true }
   | { ok: false; reason: "invalid_token" | "admin_disabled" | "engine_unreachable" | "engine_error" };

@@ -86,3 +86,27 @@ export type {
   SqlReadersClientOptions,
   SqlReadersErrorKind,
 } from "./sql-readers";
+export {
+  createMetricsClient,
+  METRICS_HISTOGRAM_KEYS,
+  metricsPath,
+  MetricsRequestError,
+  parseHistogram,
+  parseMetricsSnapshot,
+} from "./metrics";
+export type {
+  MetricsAlert,
+  MetricsAlerts,
+  MetricsClient,
+  MetricsClientOptions,
+  MetricsCpu,
+  MetricsErrorKind,
+  MetricsHistogram,
+  MetricsHistogramRow,
+  MetricsJobs,
+  MetricsLimits,
+  MetricsPressure,
+  MetricsSnapshot,
+  MetricsTenant,
+  MetricsTenants,
+} from "./metrics";

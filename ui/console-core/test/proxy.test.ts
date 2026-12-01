@@ -6,6 +6,7 @@ import {
   KEYS_ROUTES,
   LOGS_ROUTES,
   matchEngineRoute,
+  METRICS_ROUTES,
   OSS_ENGINE_ROUTES,
   SQL_READER_ROUTES,
 } from "../src/server";
@@ -135,7 +136,8 @@ describe("authenticated proxy", () => {
       "/api/engine/admin/functions",
       "/api/engine/admin/admin-keys/k1/extra",
       "/api/engine/admin/auth/users",
-      "/api/engine/metrics",
+      "/api/engine/metrics/reset",
+      "/api/engine/metrics/x",
       "/api/engine/admin/data/tables/%2e%2e/rows",
       "/api/engine/admin/data/tables/x/rows/%2E",
       "/api/engine/admin/data/tables//rows",
@@ -234,15 +236,24 @@ describe("route matching", () => {
     expect(matchEngineRoute(DATA_BROWSER_ROUTES, "GET", "/admin/logs").kind).toBe("not_found");
   });
 
-  test("the default allowlist is the data browser, logs, env vars, keys, and SQL readers, and nothing else", () => {
-    expect(OSS_ENGINE_ROUTES).toEqual([...DATA_BROWSER_ROUTES, ...LOGS_ROUTES, ...ENV_ROUTES, ...KEYS_ROUTES, ...SQL_READER_ROUTES]);
+  test("the default allowlist is the data browser, logs, env vars, keys, SQL readers, and metrics, and nothing else", () => {
+    expect(OSS_ENGINE_ROUTES).toEqual([
+      ...DATA_BROWSER_ROUTES,
+      ...LOGS_ROUTES,
+      ...ENV_ROUTES,
+      ...KEYS_ROUTES,
+      ...SQL_READER_ROUTES,
+      ...METRICS_ROUTES,
+    ]);
+    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/metrics").kind).toBe("match");
+    expect(matchEngineRoute(OSS_ENGINE_ROUTES, "POST", "/metrics").kind).toBe("method_not_allowed");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/logs").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/data/tables").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/env").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/keys").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/admin-keys").kind).toBe("match");
     expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", "/admin/sql-readers").kind).toBe("match");
-    for (const path of ["/admin/env/A/B", "/admin/keys/k1/x", "/admin/admin-keys/k1/x", "/admin/sql-readers/r1/x", "/admin/functions", "/admin/deploy", "/admin/export", "/metrics", "/health"]) {
+    for (const path of ["/admin/env/A/B", "/admin/keys/k1/x", "/admin/admin-keys/k1/x", "/admin/sql-readers/r1/x", "/admin/functions", "/admin/deploy", "/admin/export", "/metrics/reset", "/health"]) {
       expect(matchEngineRoute(OSS_ENGINE_ROUTES, "GET", path).kind).toBe("not_found");
     }
   });

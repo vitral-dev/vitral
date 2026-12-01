@@ -186,7 +186,7 @@ afterEach(() => {
 });
 
 describe("keys page", () => {
-  test("the OSS console lists Keys after Env vars (then SQL readers) and keeps /data home", async () => {
+  test("the OSS console lists Keys after Env vars (then SQL readers and Metrics) and keeps /data home", async () => {
     go("/keys");
     const { client } = fakeClient();
     const definition = createOssConsole({ keys: { client } });
@@ -194,7 +194,7 @@ describe("keys page", () => {
     render(<ConsoleApp console={definition} session={session} />);
     const nav = screen.getByRole("navigation", { name: "Console" });
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers"]);
+    expect(links.map((link) => link.textContent)).toEqual(["Data browser", "Logs", "Env vars", "Keys", "SQL readers", "Metrics"]);
     expect(links[3]?.getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual(["Keys"]);
     expect(screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual(["API keys", "Data-browser keys"]);

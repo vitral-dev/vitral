@@ -26,7 +26,16 @@ export interface EngineRoute {
    * browser's disconnect, and its body is relayed as it arrives.
    */
   stream?: { param: string; values: readonly string[] };
+  /**
+   * Which engine credential the proxy sends. `"admin"` (the default) is the
+   * admin token sealed in the operator's session. `"metrics"` is the console
+   * process's own `VITRAL_METRICS_TOKEN`: the session is still required, but
+   * its admin token is not sent. No other route ever gets the metrics token.
+   */
+  credential?: EngineCredential;
 }
+
+export type EngineCredential = "admin" | "metrics";
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 
@@ -94,6 +103,15 @@ export const SQL_READER_ROUTES: readonly EngineRoute[] = [
   { method: "DELETE", path: ["admin", "sql-readers", ":name"] },
 ];
 
+/**
+ * `GET /metrics`, as documented in `docs/operations/alerts.md` ("Status").
+ * The engine does not accept the admin token here: it wants
+ * `VITRAL_METRICS_TOKEN`, so the proxy sends the console's own copy of it.
+ * Only `GET`: `POST /metrics` resets every process metric and is not
+ * allowed through the console.
+ */
+export const METRICS_ROUTES: readonly EngineRoute[] = [{ method: "GET", path: ["metrics"], credential: "metrics" }];
+
 /** Every engine route the open modules use. The default allowlist of the console server. */
 export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [
   ...DATA_BROWSER_ROUTES,
@@ -101,6 +119,7 @@ export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [
   ...ENV_ROUTES,
   ...KEYS_ROUTES,
   ...SQL_READER_ROUTES,
+  ...METRICS_ROUTES,
 ];
 
 /** True when `query` (already filtered to the route's allowlist) turns `route` into a stream. */

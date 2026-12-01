@@ -190,7 +190,7 @@ describe("env routes through the proxy", () => {
       "/api/engine/admin/admin-keys/k1/extra",
       "/api/engine/admin/sql-readers/r1/extra",
       "/api/engine/admin/export",
-      "/api/engine/metrics",
+      "/api/engine/metrics/reset",
       "/api/engine/admin/env/",
       "/api/engine/admin/env/%2e%2e",
       "/api/engine/admin/env/.",

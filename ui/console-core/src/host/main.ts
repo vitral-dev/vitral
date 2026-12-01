@@ -48,6 +48,8 @@ function main(): void {
     secureCookies: config.secureCookies,
     sessionTtlSeconds: config.sessionTtlSeconds,
     trustedProxies: config.trustedProxies,
+    // Sent only to the engine's GET /metrics; never logged or sent to the browser.
+    metricsToken: config.metricsToken,
     assets: fileAssets(DIST),
   });
 
@@ -65,6 +67,7 @@ function main(): void {
     },
   });
   console.log(`console: listening on http://${server.hostname}:${server.port} (engine ${app.engine.baseUrl})`);
+  if (config.metricsToken === null) console.log("console: the Metrics screen is off (no usable VITRAL_METRICS_TOKEN on the console)");
 
   // As PID 1 in a container nothing stops the process on SIGTERM unless it does so itself.
   for (const signal of ["SIGTERM", "SIGINT"] as const) {

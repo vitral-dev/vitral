@@ -2,7 +2,7 @@
  * The open (self-host) edition: the modules this package registers.
  *
  * Today that is the data browser (home, first in the navigation), logs,
- * env vars, keys, and SQL readers. Other open capabilities
+ * env vars, keys, SQL readers, and metrics. Other open capabilities
  * (`OSS_CAPABILITY_IDS`) are added here as their screens land. Another host
  * builds its console from `ossModules()` plus its own modules:
  *
@@ -14,6 +14,7 @@ import { dataBrowserModule, type DataBrowserPageOptions } from "./ui/pages/data-
 import { envModule, type EnvPageOptions } from "./ui/pages/env";
 import { keysModule, type KeysPageOptions } from "./ui/pages/keys";
 import { logsModule, type LogsPageOptions } from "./ui/pages/logs";
+import { metricsModule, type MetricsPageOptions } from "./ui/pages/metrics";
 import { sqlReadersModule, type SqlReadersPageOptions } from "./ui/pages/sql-readers";
 
 export interface OssModuleOptions {
@@ -22,6 +23,7 @@ export interface OssModuleOptions {
   env?: EnvPageOptions;
   keys?: KeysPageOptions;
   sqlReaders?: SqlReadersPageOptions;
+  metrics?: MetricsPageOptions;
 }
 
 export function ossModules(options: OssModuleOptions = {}): ConsoleModule[] {
@@ -31,6 +33,7 @@ export function ossModules(options: OssModuleOptions = {}): ConsoleModule[] {
     envModule(options.env),
     keysModule(options.keys),
     sqlReadersModule(options.sqlReaders),
+    metricsModule(options.metrics),
   ];
 }
 

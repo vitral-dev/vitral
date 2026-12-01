@@ -7,7 +7,9 @@
  * - `GET /api/session` says whether the cookie is a live session.
  * - `DELETE /api/session` signs out.
  * - `/api/engine/<engine path>` forwards an allowlisted engine route with
- *   `Authorization: Bearer <token from the session>`.
+ *   `Authorization: Bearer <token from the session>`. The one exception is
+ *   `GET /metrics`: it still needs a session, but the engine gets the
+ *   console's own `VITRAL_METRICS_TOKEN` instead (see `metricsToken`).
  * - Every other `GET` is the page: `/login` is public, the rest redirect to
  *   `/login` without a session.
  *
@@ -17,7 +19,7 @@
 
 import { DEFAULT_MAX_BODY_BYTES, isStreamCall, matchEngineRoute, OSS_ENGINE_ROUTES, type EngineRoute } from "./engine-routes";
 import { clientAddress, NO_TRUSTED_PROXIES, type TrustedProxies } from "./client-address";
-import { checkAdminToken, createEngineClient, type EngineClient, type EngineFetch } from "./engine";
+import { checkAdminToken, createEngineClient, usableMetricsToken, type EngineClient, type EngineFetch } from "./engine";
 import {
   AttemptLimiter,
   CONTENT_SECURITY_POLICY,
@@ -45,7 +47,7 @@ export interface ConsoleServerOptions {
   /** Mark cookies `Secure` (and use the `__Host-` name). Turn off only for plain-HTTP development. */
   secureCookies: boolean;
   sessionTtlSeconds?: number;
-  /** Engine routes the proxy allows. Default: `OSS_ENGINE_ROUTES` (data browser, logs, env vars, keys, and SQL readers). */
+  /** Engine routes the proxy allows. Default: `OSS_ENGINE_ROUTES` (data browser, logs, env vars, keys, SQL readers, and metrics). */
   engineRoutes?: readonly EngineRoute[];
   assets?: AssetSource;
   /** Replaces `fetch` for engine calls (tests). */
@@ -60,6 +62,13 @@ export interface ConsoleServerOptions {
    * so the TCP peer is the limiter key and a forwarded header is ignored.
    */
   trustedProxies?: TrustedProxies;
+  /**
+   * `VITRAL_METRICS_TOKEN` (16+ characters, the engine's value), sent only on
+   * routes marked `credential: "metrics"`. Unset or unusable: those routes
+   * answer 503 `metrics_not_configured` and never reach the engine. It is
+   * never logged, put in a cookie, or sent to the browser.
+   */
+  metricsToken?: string | null;
 }
 
 export interface RequestInfo {
@@ -97,6 +106,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
   const limits = options.loginAttempts ?? { max: 10, windowMs: 5 * 60 * 1000 };
   const limiter = new AttemptLimiter(limits.max, limits.windowMs, now);
   const trustedProxies = options.trustedProxies ?? NO_TRUSTED_PROXIES;
+  const metricsToken = usableMetricsToken(options.metricsToken);
 
   async function handle(request: Request, info: RequestInfo): Promise<Response> {
     const url = new URL(request.url);
@@ -193,6 +203,12 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
       return engineError(405, "method_not_allowed", "Method not allowed.", { allow: match.allow.join(", ") });
     }
     const { route, enginePath } = match;
+    const usesMetricsToken = route.credential === "metrics";
+    let token = session.token;
+    if (usesMetricsToken) {
+      if (metricsToken === null) return engineError(503, "metrics_not_configured", METRICS_NOT_CONFIGURED);
+      token = metricsToken;
+    }
 
     let body: ArrayBuffer | undefined;
     if (route.method === "POST" || route.method === "PUT") {
@@ -213,7 +229,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
       upstream = await engine.call({
         method: route.method,
         path: enginePath,
-        token: session.token,
+        token,
         query,
         body,
         stream,
@@ -221,6 +237,12 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
       });
     } catch {
       return engineError(502, "internal", "The console cannot reach the engine.");
+    }
+    if (usesMetricsToken && (upstream.status === 401 || upstream.status === 404)) {
+      // About the metrics token, not the session: the operator stays signed in.
+      await upstream.body?.cancel().catch(() => undefined);
+      if (upstream.status === 404) return engineError(404, "metrics_disabled", METRICS_DISABLED_ON_ENGINE);
+      return engineError(502, "metrics_token_rejected", METRICS_TOKEN_REJECTED);
     }
     if (upstream.status === 401) {
       // The admin token changed on the engine: this session is over.
@@ -266,6 +288,13 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
     },
   };
 }
+
+const METRICS_NOT_CONFIGURED =
+  "Metrics are not configured on this console. Set VITRAL_METRICS_TOKEN (16+ characters) on the console, with the same value as the engine.";
+const METRICS_DISABLED_ON_ENGINE =
+  "The engine has no metrics endpoint (it answered 404). Set VITRAL_METRICS_TOKEN (16+ characters) on the engine, with the same value as the console.";
+const METRICS_TOKEN_REJECTED =
+  "The engine rejected the console's metrics token (it answered 401). Set the same VITRAL_METRICS_TOKEN on the engine and the console.";
 
 /**
  * Only the headers the pages read come back from the engine. The body is
