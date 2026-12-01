@@ -196,7 +196,7 @@ query("b", { args: {}, handler: async () => 2 });
 mutation("c", { args: {}, handler: async () => 3 });
 httpAction({ path: "/x", method: "GET", handler: async () => ({ status: 200, body: "x" }) });
 internalQuery("hidden", { args: {}, handler: async () => 4 });
-query("ready", { args: {}, access: "user", handler: async () => 5 });
+query("granted", { args: {}, access: "user", handler: async () => 5 });
 "#;
 
 #[tokio::test]
@@ -207,7 +207,7 @@ async fn without_access_enforce_does_not_start_and_names_them_all() {
     }
     assert!(err.contains("access: \"member\""), "{err}");
     assert!(err.contains("access: \"user\""), "{err}");
-    assert!(!err.contains("hidden") && !err.contains("ready"), "{err}");
+    assert!(!err.contains("hidden") && !err.contains("granted"), "{err}");
 }
 
 /// Guards the harness default: `TestServer::start` runs in `enforce`, so a test scene without

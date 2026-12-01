@@ -275,7 +275,7 @@ create table if not exists backup_runs (
   finished_at timestamptz
 );
 
--- Function console.* (`src/logs.rs`). One row per line; `exec_id` groups those of one
+-- Function console.* (`src/logs.rs`). One row per line, and `exec_id` groups those of one
 -- call. Pruning (retention and row cap) runs in the engine.
 create table if not exists function_logs (
     id bigserial primary key,
