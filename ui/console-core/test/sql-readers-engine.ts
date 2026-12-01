@@ -39,10 +39,10 @@ export function missingError(name: string): string {
   return `there is no reader ${name}`;
 }
 
-export function initialReaders(): FakeSqlReader[] {
+export function initialReaders(database: string = DATABASE): FakeSqlReader[] {
   return [
     {
-      role: `${DATABASE}_metabase`,
+      role: `${database}_metabase`,
       tenants: null,
       allowedIps: [],
       createdAt: "2026-11-01T09:00:00.123456+00:00",
@@ -50,7 +50,7 @@ export function initialReaders(): FakeSqlReader[] {
       login: true,
     },
     {
-      role: `${DATABASE}_agency`,
+      role: `${database}_agency`,
       tenants: ["acme", "beta"],
       allowedIps: ["203.0.113.0/24", "198.51.100.7/32"],
       createdAt: "2026-11-10T10:00:00+00:00",
@@ -58,7 +58,7 @@ export function initialReaders(): FakeSqlReader[] {
       login: true,
     },
     {
-      role: `${DATABASE}_restored`,
+      role: `${database}_restored`,
       tenants: ["acme"],
       allowedIps: [],
       createdAt: "2026-10-01T08:00:00+00:00",
@@ -75,6 +75,10 @@ export interface SqlReadersEngineOptions {
   leakInList?: boolean;
   /** `hardening.status` is `pending` and create answers 409. */
   unhardened?: boolean;
+  /** The engine's `current_database()`. Default `DATABASE`. */
+  database?: string;
+  /** The readers at start. Default `initialReaders(database)`. */
+  readers?: FakeSqlReader[];
 }
 
 const NAME = /^[a-z][a-z0-9_]{0,31}$/;
@@ -82,7 +86,8 @@ const IP = /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/;
 
 /** An in-memory engine with the SQL reader routes of `src/admin.rs`. */
 export function sqlReadersEngine(options: SqlReadersEngineOptions = {}) {
-  const readers = initialReaders();
+  const database = options.database ?? DATABASE;
+  const readers = options.readers ?? initialReaders(database);
   /** Every password issued while the test ran. */
   const issued: string[] = [];
   let counter = 0;
@@ -92,11 +97,12 @@ export function sqlReadersEngine(options: SqlReadersEngineOptions = {}) {
 
   /** Short name first, then the role, as `find_reader` does. */
   function find(name: string): FakeSqlReader | undefined {
-    return readers.find((row) => row.role === `${DATABASE}_${name}`) ?? readers.find((row) => row.role === name);
+    return readers.find((row) => row.role === `${database}_${name}`) ?? readers.find((row) => row.role === name);
   }
 
+  /** `is_browser_name`: the reserved short name, or this database's exact browser role. */
   function isBrowserName(name: string): boolean {
-    return name === "vitral_browser" || name === `${DATABASE}_vitral_browser`;
+    return name === "vitral_browser" || name === `${database}_vitral_browser`;
   }
 
   function ips(list: string[]): string[] | string {
@@ -164,7 +170,7 @@ export function sqlReadersEngine(options: SqlReadersEngineOptions = {}) {
       if (value.name === "vitral_browser") return engineJson(400, { error: RESERVED_ERROR });
       if (!NAME.test(value.name)) return engineJson(400, { error: NAME_ERROR });
       if (options.unhardened) return engineJson(409, { error: UNHARDENED_ERROR });
-      const role = `${DATABASE}_${value.name}`;
+      const role = `${database}_${value.name}`;
       if (readers.some((row) => row.role === role)) return engineJson(409, { error: existsError(role) });
       counter += 1;
       const password = fakePassword(counter);
@@ -172,7 +178,7 @@ export function sqlReadersEngine(options: SqlReadersEngineOptions = {}) {
       readers.push({ role, tenants, allowedIps: networks, createdAt: now(), roleExists: true, login: true });
       return engineJson(
         201,
-        { role, password, database: DATABASE, schema: "vitral_read", tenants, allowedIps: networks, connections, skipped: ["_auth_x: reserved name of the _auth area"] },
+        { role, password, database, schema: "vitral_read", tenants, allowedIps: networks, connections, skipped: ["_auth_x: reserved name of the _auth area"] },
         noStore,
       );
     }

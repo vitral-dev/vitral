@@ -202,6 +202,10 @@ describe("SQL readers page", () => {
     const note = screen.getByText(/Read-only Postgres logins for reporting tools/);
     expect(note.textContent).toContain("cannot write");
     expect(note.textContent).toContain("shown only once");
+    // What the allowed IPs do: the SQL door admits a reader only from its networks.
+    const ipsNote = screen.getByText(/The engine stores the allowed IPs of each reader/);
+    expect(ipsNote.textContent).toContain("If you use vitral sql-door, it only admits a reader from the networks in its list, and an empty list admits none.");
+    expect(ipsNote.textContent).toContain("pg_hba.conf");
   });
 
   test("a disabled login is marked", async () => {
@@ -217,6 +221,7 @@ describe("SQL readers page", () => {
     const warning = await screen.findByRole("note", { name: "Database hardening" });
     expect(warning.textContent).toContain("not hardened yet (status: pending)");
     expect(warning.textContent).toContain("vitral sql harden --print");
+    expect(warning.textContent).toContain("When the engine's role is not a superuser, the superuser must also run it on template1.");
     expect(warning.textContent).toContain("docs/operations/sql-read.md");
     const missing = within(warning).getByRole("list", { name: "Missing hardening steps" });
     expect([...missing.querySelectorAll("li")].map((item) => item.textContent)).toEqual(["lo_import", "pg_advisory_lock"]);
@@ -560,5 +565,32 @@ describe("SQL readers page through the console server", () => {
     expect(document.body.innerHTML).not.toContain(ADMIN_TOKEN);
     expect(document.body.innerHTML).not.toContain("test-password-not-real");
     for (const password of engine.issued) expectPasswordNowhereButThePanel(password);
+  });
+
+  test("on the database `vitral`, the reader `browser` (role `vitral_browser`) can have its IPs edited and be revoked", async () => {
+    // Sent as `vitral_browser`, the engine would read the data browser's reserved short name and answer 400.
+    const engine = sqlReadersEngine({ database: "vitral" });
+    engine.readers.push({ role: "vitral_browser", tenants: null, allowedIps: [], createdAt: "2026-11-20T00:00:00+00:00", roleExists: true, login: true });
+    const { app } = testServer(engine);
+    const transport = browserFetch(app);
+    const signedIn = createSessionClient({ fetch: transport });
+    expect((await signedIn.signIn(ADMIN_TOKEN)).ok).toBe(true);
+
+    go("/sql-readers");
+    render(<ConsoleApp console={createOssConsole({ sqlReaders: { fetch: transport, clipboard: fakeClipboard().clipboard } })} session={signedIn} />);
+    await loaded(4);
+
+    editIps("vitral_browser", "192.0.2.1");
+    await waitFor(() => expect(engine.readers.find((item) => item.role === "vitral_browser")?.allowedIps).toEqual(["192.0.2.1/32"]));
+    const put = engine.requests.find((request) => request.method === "PUT");
+    expect(put?.url).toBe("http://engine.test:8787/admin/sql-readers/browser/allowed-ips");
+    expect(screen.getByRole("status", { name: "Status of SQL readers" }).textContent).toBe("Saved the allowed IPs of vitral_browser.");
+
+    confirmRevoke("vitral_browser");
+    await loaded(3);
+    const remove = engine.requests.find((request) => request.method === "DELETE");
+    expect(remove?.url).toBe("http://engine.test:8787/admin/sql-readers/browser");
+    expect(engine.readers.some((item) => item.role === "vitral_browser")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

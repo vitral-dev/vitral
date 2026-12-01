@@ -284,7 +284,8 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
       <section className="vc-keys-section" aria-labelledby="vc-sql-list-title">
         <h2 id="vc-sql-list-title">Readers</h2>
         <p className="vc-hint">
-          The engine stores the allowed IPs of each reader. On a self-hosted install, a direct connection to Postgres is decided by{" "}
+          The engine stores the allowed IPs of each reader. If you use <code>vitral sql-door</code>, it only admits a reader from the
+          networks in its list, and an empty list admits none. On a self-hosted install, a direct connection to Postgres is decided by{" "}
           <code>pg_hba.conf</code>, not by this list. Changing the list does not change the password.
         </p>
 
@@ -335,8 +336,9 @@ function HardeningWarning({ hardening }: { hardening: SqlHardening }) {
       <p className="vc-sql-hardening-title">This database is not hardened yet (status: {hardening.status}).</p>
       <p>
         Creating a reader can fail with a conflict (409) until a Postgres superuser runs{" "}
-        <code>vitral sql harden --print | psql -v ON_ERROR_STOP=1 -d "$DATABASE"</code> on this database. <code>vitral sql harden --check</code>{" "}
-        tells you when it is done. Existing readers stay up. See <code>docs/operations/sql-read.md</code>.
+        <code>vitral sql harden --print | psql -v ON_ERROR_STOP=1 -d "$DATABASE"</code> on this database. When the engine's role is not
+        a superuser, the superuser must also run it on <code>template1</code>. <code>vitral sql harden --check</code> tells you when it
+        is done. Existing readers stay up. See <code>docs/operations/sql-read.md</code>.
       </p>
       {hardening.missing.length > 0 && (
         <>
@@ -531,7 +533,7 @@ function ReaderRow({
                 onChange={(event) => onEditText(event.target.value)}
               />
             </label>
-            <span className="vc-hint">One per line, or separated by commas. An empty list saves no networks.</span>
+            <span className="vc-hint">One per line, or separated by commas. An empty list saves no networks, and <code>vitral sql-door</code> then admits this reader from none.</span>
             {editing.error && (
               <span className="vc-error" role="alert">
                 {editing.error}

@@ -82,6 +82,9 @@ export const SQL_READER_DEFAULT_CONNECTIONS = 5;
 export const SQL_READER_MAX_CONNECTIONS = 100;
 export const SQL_READER_MAX_ALLOWED_IPS = 32;
 
+/** The short name of the role `vitral_browser`: the reader `browser` on the database `vitral`. */
+const RESERVED_ROLE_SHORT_NAME = "browser";
+
 /** A Postgres identifier is at most 63 bytes. A reader password (64 hex) never fits. */
 const READER_REFERENCE = /^[A-Za-z0-9_$.-]{1,63}$/;
 
@@ -102,8 +105,16 @@ export function isSqlReaderReference(value: string): boolean {
  * `app_app_metabase` when that reader also exists. The list has no short
  * names, but in that case the other role gives the database away, and the
  * short name (`metabase`) is unambiguous. Otherwise the role is sent.
+ *
+ * One role is never sent as is: `vitral_browser`. The engine reads that
+ * text as the data browser's reserved short name and answers 400. That role
+ * can only be the reader `browser` on the database `vitral` (a name starts
+ * with a letter, so the split is at its only `_`), and the browser's own
+ * role is `<database>_vitral_browser`, which is never listed. So the short
+ * name `browser` is sent.
  */
 export function sqlReaderReference(role: string, roles: readonly string[]): string {
+  if (role === SQL_READER_RESERVED_NAME) return RESERVED_ROLE_SHORT_NAME;
   for (const other of roles) {
     if (other === role || !other.endsWith(`_${role}`)) continue;
     const database = other.slice(0, other.length - role.length - 1);

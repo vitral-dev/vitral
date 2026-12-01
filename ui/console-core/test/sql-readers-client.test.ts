@@ -187,6 +187,15 @@ describe("SQL readers client", () => {
     expect(sqlReaderReference("x_y", ["z_x_y"])).toBe("x_y");
   });
 
+  test("the reader `browser` on the database `vitral` is sent by its short name, not the reserved `vitral_browser`", () => {
+    // The engine reads `vitral_browser` as the data browser's reserved short name and answers 400.
+    expect(sqlReaderReference("vitral_browser", ["vitral_metabase", "vitral_browser"])).toBe("browser");
+    expect(sqlReaderReference("vitral_browser", [])).toBe("browser");
+    // Only that exact role: a reader whose role merely ends the same way is sent as is.
+    expect(sqlReaderReference("app_vitral_browser_x", [])).toBe("app_vitral_browser_x");
+    expect(sqlReaderReference("vitral_browsers", [])).toBe("vitral_browsers");
+  });
+
   test("splitList splits lines, commas, and spaces, and drops empties", () => {
     expect(splitList(" 203.0.113.0/24,198.51.100.7\n\n 192.0.2.1  ")).toEqual(["203.0.113.0/24", "198.51.100.7", "192.0.2.1"]);
     expect(splitList("")).toEqual([]);
