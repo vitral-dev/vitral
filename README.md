@@ -6,7 +6,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
     <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vitral-dev/vitral/ci.yml?branch=main&label=CI" alt="CI" /></a>
-    <a href="https://discord.gg/76UPKZZ9n"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
+    <a href="https://vitral.dev/discord?src=readme"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
     <a href="https://x.com/vitraldev"><img src="https://img.shields.io/badge/X-@vitraldev-000000?logo=x&logoColor=white" alt="X @vitraldev" /></a>
   </p>
 </div>
@@ -105,7 +105,7 @@ In this repo:
 
 ## Community
 
-Join the [Vitral Discord](https://discord.gg/76UPKZZ9n) to ask questions, share what you build, and follow releases. For news, follow [@vitraldev on X](https://x.com/vitraldev).
+Join the [Vitral Discord](https://vitral.dev/discord?src=readme) to ask questions, share what you build, and follow releases. For news, follow [@vitraldev on X](https://x.com/vitraldev).
 
 ## Contributing
 
