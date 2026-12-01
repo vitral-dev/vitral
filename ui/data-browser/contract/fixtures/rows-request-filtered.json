@@ -1,0 +1,15 @@
+{
+  "filters": [
+    { "column": "status", "op": "eq", "value": "open" },
+    { "column": "amount", "op": "gt", "value": "10" },
+    { "column": "amount", "op": "lte", "value": 99 },
+    { "column": "title", "op": "contains", "value": "100%_ok" },
+    { "column": "tag", "op": "in", "value": ["a", "b"] },
+    { "column": "deletedAt", "op": "is_null" }
+  ],
+  "sort": { "column": "amount", "dir": "desc" },
+  "tenantId": "acme",
+  "limit": 50,
+  "cursor": "eyJ2IjoxLCJ0IjoiZGVhbHMiLCJzIjpbImFtb3VudCIsImRlc2MiXSwiZiI6IjNhMGVmYzFiZDZhZjQzZDciLCJrIjoiMTAuNSIsImlkIjoiczAxQVJaM05ERUtUU1Y0UlJGRlE2OUc1RkFWIn0",
+  "columns": ["id", "title", "amount"]
+}

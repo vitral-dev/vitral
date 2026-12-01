@@ -1,0 +1,182 @@
+{
+  "tables": [
+    {
+      "name": "deals",
+      "declared": true,
+      "strict": true,
+      "columns": [
+        {
+          "name": "id",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "tenantId",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "title",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": false,
+          "system": false,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "amount",
+          "sqlType": "numeric",
+          "kind": "number",
+          "optional": false,
+          "system": false,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "open",
+          "sqlType": "boolean",
+          "kind": "boolean",
+          "optional": false,
+          "system": false,
+          "sortable": true,
+          "filterOps": ["is_true", "is_false", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "ownerId",
+          "sqlType": "text",
+          "kind": "id",
+          "refTable": "users",
+          "optional": false,
+          "system": false,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "meta",
+          "sqlType": "jsonb",
+          "kind": "object",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": ["is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "_doc",
+          "sqlType": "jsonb",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": false,
+          "filterOps": ["is_null", "not_null"],
+          "hiddenByDefault": true
+        }
+      ],
+      "indexes": [{ "name": "by_owner", "fields": ["ownerId"] }],
+      "estimatedRows": 340,
+      "access": "normal"
+    },
+    {
+      "name": "legacy_logs",
+      "declared": false,
+      "strict": null,
+      "columns": [
+        {
+          "name": "id",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "tenantId",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "_doc",
+          "sqlType": "jsonb",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": false,
+          "filterOps": ["is_null", "not_null"],
+          "hiddenByDefault": false
+        }
+      ],
+      "indexes": [],
+      "estimatedRows": null,
+      "access": "normal"
+    },
+    {
+      "name": "members",
+      "declared": false,
+      "strict": null,
+      "columns": [
+        {
+          "name": "id",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "tenantId",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": ["eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "starts_with", "is_null", "not_null"],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "_doc",
+          "sqlType": "jsonb",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": false,
+          "filterOps": ["is_null", "not_null"],
+          "hiddenByDefault": false
+        }
+      ],
+      "indexes": [],
+      "estimatedRows": null,
+      "access": "read_only"
+    }
+  ],
+  "skipped": ["legacy_logs_with_a_very_long_table_name_that_exceeds_the_postgres_limit: the name exceeds 63 bytes"],
+  "serverTime": "2026-11-12T00:00:00Z",
+  "capabilities": {
+    "writes": false,
+    "writeOps": [],
+    "version": true
+  }
+}

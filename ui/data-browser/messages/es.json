@@ -1,0 +1,322 @@
+{
+  "nav": {
+    "data": "Datos"
+  },
+  "title": "Explorador de datos",
+  "readOnlyBadge": "Solo lectura",
+  "loading": {
+    "label": "Cargando",
+    "rows": "Cargando filas"
+  },
+  "tables": {
+    "search": "Busca una tabla",
+    "undeclared": "Sin esquema",
+    "allDocuments": "Todos los documentos",
+    "withSchema": "Con esquema",
+    "system": "Sistema",
+    "rail": "Tablas"
+  },
+  "rows": {
+    "estimate": "≈ {count} filas",
+    "countExact": "Contar exacto",
+    "countCapped": "Más de {count} filas"
+  },
+  "filter": {
+    "add": "Agregar filtro",
+    "clear": "Quitar filtros",
+    "tenant": "Tenant",
+    "column": "Columna",
+    "operator": "Operador",
+    "value": "Valor",
+    "apply": "Aplicar filtro",
+    "remove": "Quitar {label}",
+    "removeTenant": "Quitar tenant",
+    "ops": {
+      "eq": "es igual a",
+      "neq": "no es igual a",
+      "gt": "es mayor que",
+      "gte": "es mayor o igual que",
+      "lt": "es menor que",
+      "lte": "es menor o igual que",
+      "in": "es uno de",
+      "contains": "contiene",
+      "startsWith": "empieza con",
+      "isNull": "está vacío",
+      "notNull": "no está vacío",
+      "isTrue": "es verdadero",
+      "isFalse": "es falso"
+    }
+  },
+  "sort": {
+    "label": "Ordenar por {column}",
+    "asc": "ascendente",
+    "desc": "descendente",
+    "scanWarning": "Este orden lee toda la tabla y puede tardar."
+  },
+  "empty": {
+    "table": "Esta tabla todavía no tiene filas.",
+    "filtered": "Ninguna fila coincide con estos filtros.",
+    "noDeployment": "Todavía no tienes un deployment en marcha.",
+    "noTables": "Define una tabla con defineTable para verla aquí.",
+    "newDocument": "Nuevo documento"
+  },
+  "cell": {
+    "truncated": "Recortado · {size}",
+    "loadFull": "Cargar valor completo",
+    "masked": "Valor oculto",
+    "maskedEmail": "Correo enmascarado",
+    "reveal": "Mostrar",
+    "revealColumn": "Mostrar {column}",
+    "jsonKeys": "{count} claves",
+    "jsonItems": "{count} elementos",
+    "base64": "Base64 · {size}",
+    "empty": "Vacío",
+    "openRef": "Abrir en {table}",
+    "vector": "Vector · {count}"
+  },
+  "drawer": {
+    "copyJson": "Copiar como JSON",
+    "copyId": "Copiar ID"
+  },
+  "limit": {
+    "reached": "Se muestran las primeras {count} filas. Agrega un filtro para acotar."
+  },
+  "error": {
+    "timeout": "La consulta tardó demasiado. Ordena por ID o filtra por tenant para que sea más rápida.",
+    "busy": "El deployment está ocupado. Reintentando…",
+    "busyAuto": "El deployment está ocupado. Reintentando automáticamente en {seconds} segundos.",
+    "engineOutdated": "Este deployment necesita una actualización para usar el explorador de datos.",
+    "forbidden": "No tienes acceso a los datos de este deployment.",
+    "generic": "Algo salió mal. Inténtalo de nuevo.",
+    "invalid_request": "Esa solicitud no es válida.",
+    "unknown_table": "Esa tabla no existe.",
+    "unknown_column": "Esa columna no existe.",
+    "operator_not_allowed": "Ese operador no aplica a esta columna.",
+    "too_many_filters": "Puedes agregar como máximo 10 filtros.",
+    "value_too_long": "Un valor del filtro es demasiado largo.",
+    "sort_value_too_long": "Ese valor de orden es demasiado largo para cargar la página siguiente.",
+    "cursor_invalid": "Este enlace de página ya no es válido. Actualiza e inténtalo de nuevo.",
+    "cursor_mismatch": "Los filtros cambiaron, así que este enlace de página no aplica. Actualiza e inténtalo de nuevo.",
+    "query_timeout": "La consulta tardó demasiado. Ordena por ID o filtra por tenant para que sea más rápida.",
+    "row_not_found": "Esa fila no existe.",
+    "row_too_large": "Esta fila pasa de 4 MiB.",
+    "not_enabled": "El explorador de datos no está habilitado en este deployment.",
+    "unauthorized": "Inicia sesión para continuar.",
+    "schema_violation": "Ese valor no cumple el esquema.",
+    "immutable_field": "Ese campo no se puede cambiar.",
+    "too_many_ops": "Ese lote tiene más de 500 cambios.",
+    "read_only_key": "Esta llave puede leer datos, pero no cambiarlos.",
+    "writes_disabled": "La edición de datos está apagada.",
+    "protected_table": "Esa tabla no se puede cambiar desde el explorador de datos.",
+    "version_conflict": "Alguien más cambió esta fila. Revisa el valor nuevo e inténtalo de nuevo.",
+    "already_exists": "Ya existe una fila con ese id.",
+    "conflict_retry": "La escritura chocó con otro cambio. Inténtalo de nuevo.",
+    "commit_pending": "El cambio puede haberse aplicado. Actualiza antes de volver a intentarlo.",
+    "internal": "Algo salió mal. Inténtalo de nuevo."
+  },
+  "action": {
+    "retry": "Reintentar",
+    "refresh": "Actualizar",
+    "sortById": "Ordenar por ID",
+    "narrowByTenant": "Acotar por tenant"
+  },
+  "mode": {
+    "readOnly": "Solo lectura",
+    "view": "Ver",
+    "edit": "Editar",
+    "switch": "Modo",
+    "engineNoWrites": "Este deployment necesita una actualización para poder editar. Todavía puedes ver los datos.",
+    "editingOff": "La edición está apagada en este deployment.",
+    "editingOffSettings": "Enciende la edición de datos en los ajustes.",
+    "userCannotWrite": "No puedes editar los datos de este deployment."
+  },
+  "table": {
+    "protected": "Protegida",
+    "protectedReason": "Esta tabla está bloqueada. Puedes verla, no cambiarla.",
+    "hidden": "Esta tabla no está disponible.",
+    "undeclared": "Puedes borrar documentos en esta tabla, no editarlos ni agregarlos."
+  },
+  "copy": {
+    "copied": "Copiado"
+  },
+  "export": {
+    "csv": "Exportar CSV",
+    "truncated": "La exportación se detuvo en {count} filas."
+  },
+  "tabs": {
+    "data": "Datos",
+    "schema": "Esquema",
+    "activity": "Actividad",
+    "activityEmpty": "La actividad llega con el audit de escrituras. Todavía no hay nada que mostrar."
+  },
+  "inspector": {
+    "title": "Inspector",
+    "fields": "Campos",
+    "json": "JSON",
+    "empty": "Selecciona una fila para inspeccionarla.",
+    "close": "Cerrar inspector",
+    "loading": "Cargando fila",
+    "resize": "Redimensionar inspector"
+  },
+  "cost": {
+    "indexed": "Por índice",
+    "scan": "Lee toda la tabla · máx. 5 s",
+    "contains": "Un filtro contiene lee toda la tabla."
+  },
+  "palette": {
+    "label": "Saltar a una tabla o columna",
+    "placeholder": "Tabla, columna o id de documento",
+    "empty": "Sin coincidencias",
+    "tables": "Tablas",
+    "columns": "Columnas",
+    "open": "Abrir",
+    "openId": "Abrir {id}"
+  },
+  "schema": {
+    "readOnly": "El esquema vive en el código. Esta vista no lo cambia.",
+    "strict": "Estricto",
+    "notStrict": "No estricto",
+    "undeclared": "Esta tabla no tiene defineTable.",
+    "columns": "Columnas",
+    "name": "Nombre",
+    "type": "Tipo",
+    "sqlType": "Tipo SQL",
+    "optional": "opcional",
+    "required": "obligatorio",
+    "indexes": "Índices",
+    "noIndexes": "No hay índices declarados.",
+    "copy": "Copiar defineTable"
+  },
+  "keyboard": {
+    "label": "Atajos de teclado",
+    "arrows": "Moverse entre celdas",
+    "enter": "Abrir el inspector",
+    "escape": "Cerrar el inspector",
+    "slash": "Buscar tablas",
+    "brackets": "Tabla anterior o siguiente",
+    "refresh": "Actualizar filas",
+    "inspector": "Mostrar u ocultar el inspector",
+    "palette": "Saltar a una tabla o columna",
+    "copyCell": "Copiar la celda",
+    "copyRow": "Copiar la fila como JSON",
+    "helpKey": "Mostrar estos atajos",
+    "enterEdit": "Editar la celda",
+    "f2": "Editar la celda",
+    "cancelEdit": "Cancelar la edición de la celda",
+    "newDocument": "Nuevo documento",
+    "duplicate": "Duplicar el documento",
+    "deleteSelection": "Marcar la selección para borrar",
+    "undo": "Deshacer el último cambio pendiente",
+    "redo": "Rehacer el cambio pendiente",
+    "apply": "Revisar y aplicar",
+    "modeSwitch": "Cambiar entre ver y editar"
+  },
+  "grid": {
+    "label": "Filas de {table}",
+    "loadedMore": "Se cargaron {count} filas más",
+    "selectRow": "Seleccionar fila"
+  },
+  "tray": {
+    "label": "Cambios pendientes",
+    "summary": "{count} pendientes en {table}",
+    "edits": "{count} ediciones",
+    "deletes": "{count} borrados",
+    "inserts": "{count} documentos nuevos"
+  },
+  "json": {
+    "copyPath": "Copiar ruta",
+    "copyValue": "Copiar valor",
+    "expand": "Expandir {path}",
+    "collapse": "Contraer {path}",
+    "more": "Mostrar {count} más"
+  },
+  "query": {
+    "menu": "Acciones de la consulta",
+    "pageSize": "Tamaño de página"
+  },
+  "oss": {
+    "login": {
+      "title": "Entra a tu dashboard de Vitral",
+      "token": "Token de administración",
+      "hint": "Usa el valor de VITRAL_ADMIN_TOKEN. Nunca se guarda en el navegador."
+    }
+  },
+  "write": {
+    "apply": "Aplicar",
+    "discard": "Descartar",
+    "undo": "Deshacer",
+    "redo": "Rehacer",
+    "review": "Revisar",
+    "newDocument": "Nuevo documento",
+    "duplicate": "Duplicar",
+    "delete": "Borrar",
+    "editJson": "Editar como JSON",
+    "unset": "Quitar campo",
+    "confirmApply": "Aplica este cambio.",
+    "confirmReview": "Revisa cada documento antes de aplicar.",
+    "confirmTypeTable": "Escribe {table} para borrar.",
+    "confirmDeletes": "¿Borrar {count} documentos?",
+    "confirmUndo": "Más de 25 borrados no se pueden deshacer desde aquí.",
+    "noAppFunctions": "Esta escritura no ejecuta funciones de la app.",
+    "filesRemain": "Borrar un documento no quita sus archivos.",
+    "undoReload": "Deshacer vive en esta pestaña. Si recargas, se pierde.",
+    "deleteUndoOff": "Un documento borrado no se puede volver a crear con el mismo id.",
+    "hydrateFirst": "Carga la fila antes de editarla.",
+    "typeMismatch": "El tipo de esta celda no coincide con la columna. Editas el valor guardado.",
+    "immutable": "{field} no se puede cambiar.",
+    "vector": "Los campos vector no se editan aquí.",
+    "revealJson": "Muestra los campos ocultos antes de editar el documento como JSON.",
+    "maskedReplace": "El valor nuevo reemplaza al oculto. El valor anterior sigue oculto.",
+    "conflict": "{id} cambió desde que lo cargaste.",
+    "reapply": "Aplicar encima",
+    "discardYours": "Descartar el tuyo",
+    "currentRefetch": "Cargar el valor actual",
+    "maybeApplied": "El cambio puede haberse aplicado. Actualiza antes de volver a intentarlo.",
+    "tooMany": "Un lote admite como máximo 500 cambios.",
+    "jsonInvalid": "Ese JSON no es válido.",
+    "numberInvalid": "Escribe un número decimal.",
+    "int64Invalid": "Escribe un entero dentro del rango.",
+    "required": "{field} es obligatorio.",
+    "tenantInvalid": "tenantId debe tener de 1 a 64 letras, dígitos, \"_\", \".\" o \"-\".",
+    "conflictRetry": "Otra escritura llegó antes. Vuelve a intentar el lote.",
+    "alreadyExists": "Ya existe un documento con ese id.",
+    "downgradeWrites": "Se apagó la edición. Esta pantalla quedó en solo lectura.",
+    "downgradeKey": "Esta llave puede leer, no escribir. Esta pantalla quedó en solo lectura.",
+    "downgradeTable": "{table} está bloqueada. Puedes verla, no cambiarla.",
+    "partialUndo": "Algunos campos no se pudieron restaurar.",
+    "vectorReplace": "Una tabla con vectores no se puede reemplazar como JSON.",
+    "system": "Ese campo de sistema no se puede editar.",
+    "unknownField": "Ese campo no está en el catálogo.",
+    "pendingDelete": "Este documento ya está marcado para borrar.",
+    "pendingReplace": "Termina o descarta la edición JSON antes de cambiar un campo.",
+    "stay": "Quedarme",
+    "leaveTitle": "Cambios pendientes",
+    "leaveBody": "Aplícalos, descártalos o quédate en esta tabla.",
+    "cancel": "Cancelar",
+    "confirmTitle": "Revisar y aplicar",
+    "typeTable": "Escribe {table}",
+    "sessionUndo": "Deshacer la última aplicación",
+    "applied": "Aplicado.",
+    "markedDelete": "(borrar)",
+    "yours": "Tu cambio",
+    "current": "Valor actual",
+    "conflictTitle": "Este documento cambió",
+    "jsonLabel": "JSON del documento",
+    "stageJson": "Dejar el JSON en la bandeja",
+    "refreshAnyway": "Actualizar de todos modos",
+    "changed": "Cambiado",
+    "retry": "Volver a intentar el lote"
+  },
+  "activity": {
+    "label": "Actividad de {table}",
+    "when": "Cuándo",
+    "action": "Acción",
+    "document": "Documento",
+    "fields": "Campos",
+    "version": "Versión",
+    "commit": "Commit",
+    "actor": "Actor",
+    "loading": "Cargando actividad",
+    "none": "Todavía no hay actividad en esta tabla."
+  }
+}

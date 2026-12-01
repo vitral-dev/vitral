@@ -1,0 +1,27 @@
+{
+  "columns": ["title", "open", "amount", "meta", "blob"],
+  "rows": [
+    {
+      "id": "s01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "cells": [
+        "hello",
+        true,
+        { "t": "num", "v": "9007199254740993" },
+        { "t": "json", "v": { "n": 1, "tags": ["a"] } },
+        { "t": "trunc", "preview": "abcd", "bytes": 48000, "sqlType": "text" }
+      ]
+    },
+    {
+      "id": "s01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "cells": [
+        null,
+        false,
+        { "t": "num", "v": "-1.5" },
+        { "t": "json", "v": [1, { "ok": true }] },
+        { "t": "trunc", "preview": "{\"n\":1", "bytes": 10241, "sqlType": "jsonb" }
+      ]
+    }
+  ],
+  "nextCursor": null,
+  "elapsedMs": 12
+}

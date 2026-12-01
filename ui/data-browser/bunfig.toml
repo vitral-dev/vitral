@@ -1,0 +1,4 @@
+[test]
+# Happy-dom is only here so the React tests have a document.
+# Core tests do not import it. Registering the DOM globals is a no-op for them.
+preload = ["./test/happy-dom.ts"]

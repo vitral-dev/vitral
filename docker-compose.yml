@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: vitral
+      POSTGRES_PASSWORD: vitral
+      POSTGRES_DB: vitral
+    # Host port 5432 may already be taken. The container publishes 54329 instead, bound to
+    # 127.0.0.1 only. DATABASE_URL points at that port. The engine in Docker for development
+    # is in docker-compose.dev.yml.
+    ports:
+      - "127.0.0.1:54329:5432"
+    command: ["postgres", "-c", "max_connections=300"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vitral -d vitral"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

@@ -1,0 +1,67 @@
+{
+  "name": "@vitral-dev/auth-ui",
+  "private": true,
+  "version": "0.0.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitral-dev/vitral.git",
+    "directory": "ui/auth-ui"
+  },
+  "type": "module",
+  "exports": {
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
+    },
+    "./vitral": {
+      "types": "./dist/adapters/vitral.d.ts",
+      "default": "./dist/adapters/vitral.js"
+    },
+    "./better-auth": {
+      "types": "./dist/adapters/better-auth.d.ts",
+      "default": "./dist/adapters/better-auth.js"
+    },
+    "./orgs": {
+      "types": "./dist/orgs/index.d.ts",
+      "default": "./dist/orgs/index.js"
+    },
+    "./messages/*": "./messages/*"
+  },
+  "files": [
+    "dist",
+    "messages",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "@vitral-dev/auth": "0.0.0",
+    "@vitral-dev/orgs": "0.0.0",
+    "react": "^19.2",
+    "react-dom": "^19.2"
+  },
+  "peerDependenciesMeta": {
+    "@vitral-dev/auth": {
+      "optional": true
+    },
+    "@vitral-dev/orgs": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "21.0.4",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  }
+}

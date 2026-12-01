@@ -1,0 +1,165 @@
+{
+  "common": {
+    "working": "Working…",
+    "or": "or"
+  },
+  "fields": {
+    "email": "Email",
+    "password": "Password",
+    "newPassword": "New password",
+    "name": "Name",
+    "code": "Code",
+    "backupCode": "Backup code"
+  },
+  "password": {
+    "hint": "At least {min} characters."
+  },
+  "signIn": {
+    "title": "Sign in",
+    "submit": "Sign in",
+    "needAccount": "Need an account?",
+    "forgotPassword": "Forgot your password?"
+  },
+  "signUp": {
+    "title": "Create an account",
+    "submit": "Create account",
+    "haveAccount": "Already have an account?"
+  },
+  "verify": {
+    "title": "Check your email",
+    "bodyCode": "If this address can sign up, we sent an {length}-digit code to {email}.",
+    "bodyLink": "Open the verification link to finish creating the account.",
+    "resend": "Send the verification email again",
+    "resent": "Verification email sent.",
+    "submit": "Verify",
+    "restart": "Use another email"
+  },
+  "recovery": {
+    "title": "Reset your password",
+    "body": "Enter your email and we will send you a way to choose a new password.",
+    "submit": "Send",
+    "sent": "If an account exists for that email, we sent the next step.",
+    "completeTitle": "Choose a new password",
+    "completeBody": "Enter the {length}-digit code from the email and your new password.",
+    "completeSubmit": "Change password",
+    "done": "Your password was changed. Sign in with the new one."
+  },
+  "emailSignIn": {
+    "magic": "Email me a sign-in link",
+    "magicSent": "If an account exists for that email, a sign-in link is on its way.",
+    "otp": "Email me a sign-in code",
+    "otpSent": "If an account exists for that email, we sent an {length}-digit code.",
+    "otpSubmit": "Sign in",
+    "completing": "Signing you in…",
+    "restart": "Use another email"
+  },
+  "twoFactor": {
+    "title": "Authenticator code",
+    "body": "Enter the 6-digit code from your authenticator app.",
+    "bodyBackup": "Enter one of your backup codes. Each one works once.",
+    "useBackup": "Use a backup code",
+    "useTotp": "Use the authenticator app",
+    "submit": "Confirm"
+  },
+  "oauth": {
+    "google": "Continue with Google",
+    "github": "Continue with GitHub",
+    "completing": "Finishing sign-in…"
+  },
+  "signOut": {
+    "submit": "Sign out"
+  },
+  "errors": {
+    "invalid_credentials": "That email or password is not valid.",
+    "invalid_email": "Enter a valid email address.",
+    "password_too_short": "The password is too short.",
+    "password_too_long": "The password is too long.",
+    "email_not_verified": "Verify your email before signing in.",
+    "provider_email_unverified": "That account's email is not verified with the provider.",
+    "email_taken": "That email is already registered.",
+    "account_conflict": "That account is already linked to another user.",
+    "invalid_code": "That code is not valid.",
+    "expired": "That request expired. Start again.",
+    "wrong_browser": "Open the link in the browser where you asked for it, or ask for a new one.",
+    "oauth_failed": "Sign-in with the provider did not finish. Try again.",
+    "rate_limited": "Too many attempts. Wait a few minutes and try again.",
+    "rate_limited_retry": "Too many attempts. Try again in {seconds} seconds.",
+    "account_disabled": "This account is blocked.",
+    "session_limit": "There are too many open sessions. Sign out somewhere else and try again.",
+    "not_signed_in": "Your session ended. Sign in again.",
+    "method_unavailable": "This sign-in method is not available.",
+    "misconfigured": "Sign-in is not set up correctly. Contact support.",
+    "network": "Could not reach the server. Check your connection and try again.",
+    "unknown": "Something went wrong. Try again."
+  },
+  "orgs": {
+    "roles": {
+      "owner": "Owner",
+      "admin": "Admin",
+      "member": "Member"
+    },
+    "create": {
+      "title": "Create an organization",
+      "name": "Name",
+      "slug": "URL name",
+      "slugHint": "Lowercase letters, numbers and hyphens. Leave it blank to use the name.",
+      "submit": "Create organization",
+      "created": "Organization created."
+    },
+    "invite": {
+      "title": "Invite by email",
+      "email": "Email",
+      "role": "Role",
+      "submit": "Send invitation",
+      "sent": "Invitation sent."
+    },
+    "role": {
+      "label": "Role",
+      "submit": "Change role",
+      "saved": "Role updated."
+    },
+    "invitation": {
+      "title": "Invitation",
+      "body": "Accept this invitation to join {org}.",
+      "role": "Role: {role}",
+      "invitedBy": "Invited by {name}.",
+      "accept": "Accept invitation",
+      "decline": "Decline",
+      "accepted": "You joined {org}.",
+      "declined": "Invitation declined.",
+      "loading": "Loading the invitation…",
+      "wrongAccount": "This invitation was sent to another email address. Sign in with that account to accept it."
+    },
+    "errors": {
+      "forbidden": "You don't have access to this organization.",
+      "unauthenticated": "Sign in to continue.",
+      "user_required": "Sign in with a user account to do this.",
+      "invalid_name": "Enter a name of up to 100 characters.",
+      "invalid_slug": "Use lowercase letters, numbers and single hyphens (up to 60).",
+      "invalid_email": "Enter a valid email address.",
+      "invalid_role": "Choose a valid role.",
+      "invalid_argument": "Something in the request is not valid.",
+      "slug_taken": "That URL name is already taken.",
+      "owner_required": "Only an owner can grant or change the owner role.",
+      "last_owner": "An organization needs at least one owner.",
+      "already_member": "That person is already a member.",
+      "already_owner": "That member is already an owner.",
+      "not_member": "That person is not a member of this organization.",
+      "use_leave": "To remove yourself, leave the organization.",
+      "invitation_pending": "There is already a pending invitation for that email.",
+      "too_many_invitations": "Too many pending invitations. Cancel some first.",
+      "too_many_resends": "This invitation was sent too many times.",
+      "invitation_invalid": "This invitation link is not valid.",
+      "invitation_expired": "This invitation has expired. Ask for a new one.",
+      "invitation_used": "This invitation was already used.",
+      "email_mismatch": "This invitation was sent to another email address.",
+      "email_unverified": "Verify your email address to accept this invitation.",
+      "org_not_found": "This organization no longer exists.",
+      "org_too_large": "This organization is too large to delete here.",
+      "too_many_orgs": "You belong to too many organizations.",
+      "misconfigured": "Organizations are not set up correctly on the server.",
+      "network": "Connection lost. Check whether the change was applied and try again.",
+      "unknown": "Something went wrong. Try again."
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "native": {
+    "applicationID": "vitral-auth-c1",
+    "methods": ["password"],
+    "createUser": "users:createFromAuth",
+    "sendEmail": "email:sendAuthEmail"
+  },
+  "allowedOrigins": ["http://app.test"]
+}

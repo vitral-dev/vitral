@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "read_only_key",
+    "message": "the key is read-only"
+  }
+}

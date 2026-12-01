@@ -1,0 +1,13 @@
+# The image build only needs Cargo.toml, Cargo.lock, schema.sql and src/.
+target
+.git
+.github
+.agents
+client/node_modules
+**/node_modules
+# Dev private key (scripts/dev-identity.ts): never include it in the build context.
+.vitral-dev
+docs
+tests
+data
+*.md

@@ -1,0 +1,23 @@
+{
+  "providers": [
+    {
+      "issuer": "https://issuer.test",
+      "applicationID": "vitral-test",
+      "jwksJson": {
+        "keys": [
+          {
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "k1",
+            "use": "sig",
+            "x": "QId5_u1It4vch_4cJ8PJU4hrdHpFdH-ECPCHIeac2cU",
+            "y": "LP6NF0pGxCoA2ZMRa4JIlxPpAovZRCeemxJ4C3bSvCc"
+          }
+        ]
+      }
+    }
+  ],
+  "allowedOrigins": [
+    "https://app.test"
+  ]
+}

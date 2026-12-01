@@ -1,0 +1,322 @@
+{
+  "nav": {
+    "data": "Data"
+  },
+  "title": "Data browser",
+  "readOnlyBadge": "Read-only",
+  "loading": {
+    "label": "Loading",
+    "rows": "Loading rows"
+  },
+  "tables": {
+    "search": "Search tables",
+    "undeclared": "Without schema",
+    "allDocuments": "All documents",
+    "withSchema": "With schema",
+    "system": "System",
+    "rail": "Tables"
+  },
+  "rows": {
+    "estimate": "≈ {count} rows",
+    "countExact": "Count exactly",
+    "countCapped": "More than {count} rows"
+  },
+  "filter": {
+    "add": "Add filter",
+    "clear": "Clear filters",
+    "tenant": "Tenant",
+    "column": "Column",
+    "operator": "Operator",
+    "value": "Value",
+    "apply": "Apply filter",
+    "remove": "Remove {label}",
+    "removeTenant": "Remove tenant",
+    "ops": {
+      "eq": "equals",
+      "neq": "does not equal",
+      "gt": "greater than",
+      "gte": "greater than or equal to",
+      "lt": "less than",
+      "lte": "less than or equal to",
+      "in": "is any of",
+      "contains": "contains",
+      "startsWith": "starts with",
+      "isNull": "is empty",
+      "notNull": "is not empty",
+      "isTrue": "is true",
+      "isFalse": "is false"
+    }
+  },
+  "sort": {
+    "label": "Sort by {column}",
+    "asc": "ascending",
+    "desc": "descending",
+    "scanWarning": "This sort reads the whole table and may be slow."
+  },
+  "empty": {
+    "table": "This table has no rows yet.",
+    "filtered": "No rows match these filters.",
+    "noDeployment": "You don't have a running deployment yet.",
+    "noTables": "Define a table with defineTable to see it here.",
+    "newDocument": "New document"
+  },
+  "cell": {
+    "truncated": "Truncated · {size}",
+    "loadFull": "Load full value",
+    "masked": "Hidden value",
+    "maskedEmail": "Masked email",
+    "reveal": "Reveal",
+    "revealColumn": "Reveal {column}",
+    "jsonKeys": "{count} keys",
+    "jsonItems": "{count} items",
+    "base64": "Base64 · {size}",
+    "empty": "Empty",
+    "openRef": "Open in {table}",
+    "vector": "Vector · {count}"
+  },
+  "drawer": {
+    "copyJson": "Copy as JSON",
+    "copyId": "Copy ID"
+  },
+  "limit": {
+    "reached": "Showing the first {count} rows. Add a filter to narrow it down."
+  },
+  "error": {
+    "timeout": "The query took too long. Sort by ID or filter by tenant to make it faster.",
+    "busy": "The deployment is busy. Retrying…",
+    "busyAuto": "The deployment is busy. Retrying automatically in {seconds} seconds.",
+    "engineOutdated": "This deployment needs an update to use the data browser.",
+    "forbidden": "You don't have access to this deployment's data.",
+    "generic": "Something went wrong. Try again.",
+    "invalid_request": "That request is not valid.",
+    "unknown_table": "That table does not exist.",
+    "unknown_column": "That column does not exist.",
+    "operator_not_allowed": "That operator does not apply to this column.",
+    "too_many_filters": "You can add at most 10 filters.",
+    "value_too_long": "A filter value is too long.",
+    "sort_value_too_long": "That sort value is too long to load the next page.",
+    "cursor_invalid": "This page link is no longer valid. Refresh and try again.",
+    "cursor_mismatch": "The filters changed, so this page link does not apply. Refresh and try again.",
+    "query_timeout": "The query took too long. Sort by ID or filter by tenant to make it faster.",
+    "row_not_found": "That row does not exist.",
+    "row_too_large": "This row is larger than 4 MiB.",
+    "not_enabled": "The data browser is not enabled on this deployment.",
+    "unauthorized": "Sign in to continue.",
+    "schema_violation": "That value does not match the schema.",
+    "immutable_field": "That field cannot be changed.",
+    "too_many_ops": "That batch has more than 500 changes.",
+    "read_only_key": "This key can read data, but it cannot change it.",
+    "writes_disabled": "Editing data is turned off.",
+    "protected_table": "That table cannot be changed from the data browser.",
+    "version_conflict": "Someone else changed this row. Review the new value and try again.",
+    "already_exists": "A row with that id already exists.",
+    "conflict_retry": "The write hit another change. Try again.",
+    "commit_pending": "The change may already have been applied. Refresh before trying again.",
+    "internal": "Something went wrong. Try again."
+  },
+  "action": {
+    "retry": "Retry",
+    "refresh": "Refresh",
+    "sortById": "Sort by ID",
+    "narrowByTenant": "Narrow by tenant"
+  },
+  "mode": {
+    "readOnly": "Read-only",
+    "view": "View",
+    "edit": "Edit",
+    "switch": "Mode",
+    "engineNoWrites": "This deployment needs an update before you can edit. You can still view data.",
+    "editingOff": "Editing is off for this deployment.",
+    "editingOffSettings": "Turn on data editing in settings.",
+    "userCannotWrite": "You can't edit data in this deployment."
+  },
+  "table": {
+    "protected": "Protected",
+    "protectedReason": "This table is locked. You can view it, not change it.",
+    "hidden": "This table is not available.",
+    "undeclared": "You can delete documents in this table, not edit or add them."
+  },
+  "copy": {
+    "copied": "Copied"
+  },
+  "export": {
+    "csv": "Export CSV",
+    "truncated": "Export stopped at {count} rows."
+  },
+  "tabs": {
+    "data": "Data",
+    "schema": "Schema",
+    "activity": "Activity",
+    "activityEmpty": "Activity arrives with the write audit. There is nothing to show yet."
+  },
+  "inspector": {
+    "title": "Inspector",
+    "fields": "Fields",
+    "json": "JSON",
+    "empty": "Select a row to inspect it.",
+    "close": "Close inspector",
+    "loading": "Loading row",
+    "resize": "Resize inspector"
+  },
+  "cost": {
+    "indexed": "Indexed",
+    "scan": "Reads the whole table · 5 s max",
+    "contains": "A contains filter reads the whole table."
+  },
+  "palette": {
+    "label": "Jump to a table or column",
+    "placeholder": "Table, column, or document id",
+    "empty": "No matches",
+    "tables": "Tables",
+    "columns": "Columns",
+    "open": "Open",
+    "openId": "Open {id}"
+  },
+  "schema": {
+    "readOnly": "The schema lives in code. This view does not change it.",
+    "strict": "Strict",
+    "notStrict": "Not strict",
+    "undeclared": "This table has no defineTable.",
+    "columns": "Columns",
+    "name": "Name",
+    "type": "Type",
+    "sqlType": "SQL type",
+    "optional": "optional",
+    "required": "required",
+    "indexes": "Indexes",
+    "noIndexes": "No declared indexes.",
+    "copy": "Copy defineTable"
+  },
+  "keyboard": {
+    "label": "Keyboard shortcuts",
+    "arrows": "Move between cells",
+    "enter": "Open the inspector",
+    "escape": "Close the inspector",
+    "slash": "Search tables",
+    "brackets": "Previous or next table",
+    "refresh": "Refresh rows",
+    "inspector": "Show or hide the inspector",
+    "palette": "Jump to a table or column",
+    "copyCell": "Copy the cell",
+    "copyRow": "Copy the row as JSON",
+    "helpKey": "Show these shortcuts",
+    "enterEdit": "Edit the cell",
+    "f2": "Edit the cell",
+    "cancelEdit": "Cancel the cell edit",
+    "newDocument": "New document",
+    "duplicate": "Duplicate the document",
+    "deleteSelection": "Mark the selection for delete",
+    "undo": "Undo the last pending change",
+    "redo": "Redo the pending change",
+    "apply": "Review and apply",
+    "modeSwitch": "Switch between view and edit"
+  },
+  "grid": {
+    "label": "{table} rows",
+    "loadedMore": "Loaded {count} more rows",
+    "selectRow": "Select row"
+  },
+  "tray": {
+    "label": "Pending changes",
+    "summary": "{count} pending in {table}",
+    "edits": "{count} edits",
+    "deletes": "{count} deletes",
+    "inserts": "{count} new documents"
+  },
+  "json": {
+    "copyPath": "Copy path",
+    "copyValue": "Copy value",
+    "expand": "Expand {path}",
+    "collapse": "Collapse {path}",
+    "more": "Show {count} more"
+  },
+  "query": {
+    "menu": "Query actions",
+    "pageSize": "Page size"
+  },
+  "oss": {
+    "login": {
+      "title": "Sign in to your Vitral dashboard",
+      "token": "Admin token",
+      "hint": "Use the value of VITRAL_ADMIN_TOKEN. It is never stored in the browser."
+    }
+  },
+  "write": {
+    "apply": "Apply",
+    "discard": "Discard",
+    "undo": "Undo",
+    "redo": "Redo",
+    "review": "Review",
+    "newDocument": "New document",
+    "duplicate": "Duplicate",
+    "delete": "Delete",
+    "editJson": "Edit as JSON",
+    "unset": "Clear field",
+    "confirmApply": "Apply this change.",
+    "confirmReview": "Review each document before you apply.",
+    "confirmTypeTable": "Type {table} to delete.",
+    "confirmDeletes": "Delete {count} documents?",
+    "confirmUndo": "More than 25 deletes can't be undone from here.",
+    "noAppFunctions": "This write does not run app functions.",
+    "filesRemain": "Deleting a document does not remove its files.",
+    "undoReload": "Undo lives in this tab. Reloading drops it.",
+    "deleteUndoOff": "A deleted document can't be put back with the same id.",
+    "hydrateFirst": "Load the row before you edit it.",
+    "typeMismatch": "This cell's type does not match the column. The stored value is what you edit.",
+    "immutable": "{field} cannot be changed.",
+    "vector": "Vector fields cannot be edited here.",
+    "revealJson": "Reveal hidden fields before editing the document as JSON.",
+    "maskedReplace": "The new value replaces the hidden one. The old value stays hidden.",
+    "conflict": "{id} changed since you loaded it.",
+    "reapply": "Apply on top",
+    "discardYours": "Discard yours",
+    "currentRefetch": "Load the current value",
+    "maybeApplied": "The change may already have been applied. Refresh before you try again.",
+    "tooMany": "A batch can hold at most 500 changes.",
+    "jsonInvalid": "That JSON is not valid.",
+    "numberInvalid": "Enter a decimal number.",
+    "int64Invalid": "Enter a whole number in range.",
+    "required": "{field} is required.",
+    "tenantInvalid": "tenantId must be 1–64 letters, digits, \"_\", \".\", or \"-\".",
+    "conflictRetry": "Another write landed first. Try the batch again.",
+    "alreadyExists": "A document with that id already exists.",
+    "downgradeWrites": "Editing was turned off. This screen is view-only now.",
+    "downgradeKey": "This key can read, not write. This screen is view-only now.",
+    "downgradeTable": "{table} is locked. You can view it, not change it.",
+    "partialUndo": "Some fields could not be restored.",
+    "vectorReplace": "A table with vectors cannot be replaced as JSON.",
+    "system": "That system field cannot be edited.",
+    "unknownField": "That field is not in the catalog.",
+    "pendingDelete": "This document is already marked for delete.",
+    "pendingReplace": "Finish or discard the JSON edit before changing a field.",
+    "stay": "Stay",
+    "leaveTitle": "Pending changes",
+    "leaveBody": "Apply them, discard them, or stay on this table.",
+    "cancel": "Cancel",
+    "confirmTitle": "Review and apply",
+    "typeTable": "Type {table}",
+    "sessionUndo": "Undo last apply",
+    "applied": "Applied.",
+    "markedDelete": "(delete)",
+    "yours": "Your change",
+    "current": "Current value",
+    "conflictTitle": "This document changed",
+    "jsonLabel": "Document JSON",
+    "stageJson": "Stage JSON",
+    "refreshAnyway": "Refresh anyway",
+    "changed": "Changed",
+    "retry": "Try the batch again"
+  },
+  "activity": {
+    "label": "Activity for {table}",
+    "when": "When",
+    "action": "Action",
+    "document": "Document",
+    "fields": "Fields",
+    "version": "Version",
+    "commit": "Commit",
+    "actor": "Actor",
+    "loading": "Loading activity",
+    "none": "No activity for this table yet."
+  }
+}

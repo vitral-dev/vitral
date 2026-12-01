@@ -1,0 +1,23 @@
+{
+  // Inside the repo, the sibling packages resolve to their sources (Bun honors `paths` at runtime
+  // and in tests). The published build keeps these imports as bare names (peer dependencies);
+  // see scripts/sdk/build.ts.
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "paths": {
+      "@vitral-dev/client": ["../../client/vitral.ts"],
+      "@vitral-dev/client/react": ["../../client/react.tsx"],
+      "@vitral-dev/client/http": ["../../client/http.ts"],
+      "@vitral-dev/auth": ["../../client/auth/index.ts"],
+      "@vitral-dev/orgs": ["../../client/orgs/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "version_conflict",
+    "message": "the version does not match",
+    "opIndex": 0,
+    "currentVersion": 9
+  }
+}

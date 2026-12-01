@@ -1,0 +1,227 @@
+{
+  "tables": [
+    {
+      "name": "_auth.users",
+      "declared": false,
+      "strict": null,
+      "columns": [
+        {
+          "name": "id",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": [
+            "eq"
+          ],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "email",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "emailCount",
+          "sqlType": "numeric",
+          "kind": "number",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "passwordKind",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "providers",
+          "sqlType": "jsonb",
+          "kind": "array",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "totp",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "backupCodesLeft",
+          "sqlType": "numeric",
+          "kind": "number",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "passkeyCount",
+          "sqlType": "numeric",
+          "kind": "number",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "activeSessions",
+          "sqlType": "numeric",
+          "kind": "number",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "disabledAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "importedAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "lastSignInAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        }
+      ],
+      "indexes": [],
+      "estimatedRows": null,
+      "access": "redacted"
+    },
+    {
+      "name": "_auth.sessions",
+      "declared": false,
+      "strict": null,
+      "columns": [
+        {
+          "name": "id",
+          "sqlType": "text",
+          "kind": "system",
+          "optional": false,
+          "system": true,
+          "sortable": true,
+          "filterOps": [
+            "eq"
+          ],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "userId",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [
+            "eq"
+          ],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "createdAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "expiresAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "revokedAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "lastUsedAt",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": true,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        },
+        {
+          "name": "state",
+          "sqlType": "text",
+          "kind": "string",
+          "optional": false,
+          "system": false,
+          "sortable": false,
+          "filterOps": [],
+          "hiddenByDefault": false
+        }
+      ],
+      "indexes": [],
+      "estimatedRows": null,
+      "access": "redacted"
+    }
+  ],
+  "skipped": [],
+  "serverTime": "2026-11-15T12:00:00Z",
+  "capabilities": {
+    "writes": false,
+    "writeOps": [],
+    "version": true
+  }
+}

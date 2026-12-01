@@ -1,0 +1,10 @@
+# Build context of ui/console-core/Dockerfile is ui/. Only the console and the data browser go in.
+*
+!console-core
+!data-browser
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+console-core/Dockerfile*
+data-browser/test

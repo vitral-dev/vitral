@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "writes_disabled",
+    "message": "writes are turned off"
+  }
+}

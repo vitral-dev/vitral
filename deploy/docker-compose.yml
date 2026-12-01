@@ -1,0 +1,91 @@
+# A complete deployment on one server: Postgres 17 with pgvector, the engine, and the console.
+# From the repo root:
+#   cp deploy/.env.example deploy/.env   # and fill in the secrets
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+# Scenes come from ./scenes (or SCENES_HOST_DIR). See docs/operations/deployment.md.
+# The console (http://127.0.0.1:8790) needs CONSOLE_SESSION_SECRET in deploy/.env, and you sign in
+# with VITRAL_ADMIN_TOKEN. Both ports are local only: put a TLS proxy in front of each.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vitral
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: vitral
+    command: ["postgres", "-c", "max_connections=300"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # First init only: later starts rely on the engine (`ensure` as vitral_app) or
+      # `vitral sql harden` run as the Postgres superuser (`vitral`). The scripts are
+      # idempotent. See docs/operations/sql-read.md.
+      - ./postgres/00-app-role.sh:/docker-entrypoint-initdb.d/00-app-role.sh:ro
+      - ./postgres/harden.sql:/docker-entrypoint-initdb.d/01-harden.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vitral -d vitral"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  vitral:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    # Built here by `--build`; it is not pulled from any registry.
+    image: vitral:local
+    restart: unless-stopped
+    # One replica per deployment: the subscription index and the LISTEN live in the process.
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://vitral_app:${POSTGRES_PASSWORD}@postgres:5432/vitral
+      VITRAL_BIND: ${VITRAL_BIND:-0.0.0.0}
+      VITRAL_ACCESS: ${VITRAL_ACCESS:-enforce}
+      VITRAL_MASTER_KEY: ${VITRAL_MASTER_KEY:-}
+      VITRAL_ADMIN_TOKEN: ${VITRAL_ADMIN_TOKEN:-}
+      VITRAL_METRICS_TOKEN: ${VITRAL_METRICS_TOKEN:-}
+      VITRAL_BACKUP_CRON: ${VITRAL_BACKUP_CRON:-0 3 * * *}
+      VITRAL_FILES_S3_BUCKET: ${VITRAL_FILES_S3_BUCKET:-}
+      VITRAL_FILES_S3_ENDPOINT: ${VITRAL_FILES_S3_ENDPOINT:-}
+      VITRAL_FILES_S3_PREFIX: ${VITRAL_FILES_S3_PREFIX:-files/}
+      VITRAL_FILES_S3_ACCESS_KEY_ID: ${VITRAL_FILES_S3_ACCESS_KEY_ID:-}
+      VITRAL_FILES_S3_SECRET_ACCESS_KEY: ${VITRAL_FILES_S3_SECRET_ACCESS_KEY:-}
+      # The console's data browser can edit documents (audited; protected tables stay read-only).
+      # Set it to 0 in deploy/.env for a read-only data browser.
+      VITRAL_DATA_BROWSER_WRITES: ${VITRAL_DATA_BROWSER_WRITES:-1}
+    ports:
+      - "127.0.0.1:8787:8787"  # local only: put a TLS proxy in front (tokens and keys travel through here)
+    volumes:
+      - ${SCENES_HOST_DIR:-../scenes}:/app/scenes:ro
+      - files:/data/files
+      # Backups on a different volume from files, as docs/configuration.md recommends.
+      - backups:/data/backups
+    stop_grace_period: 15s
+
+  console:
+    build:
+      context: ../ui
+      dockerfile: console-core/Dockerfile
+    # Built here by `--build`, like the engine. Bun only; it does not rebuild the engine.
+    image: vitral-console:local
+    restart: unless-stopped
+    depends_on:
+      - vitral
+    environment:
+      # The engine on the Compose network; the browser never talks to it directly.
+      VITRAL_URL: http://vitral:8787
+      CONSOLE_SESSION_SECRET: ${CONSOLE_SESSION_SECRET:?set CONSOLE_SESSION_SECRET in deploy/.env (openssl rand -hex 32)}
+      CONSOLE_HOST: 0.0.0.0
+      CONSOLE_PORT: "8790"
+      # Empty: the TCP peer is the sign-in limiter key. See deploy/.env.example.
+      CONSOLE_TRUSTED_PROXIES: ${CONSOLE_TRUSTED_PROXIES:-}
+      CONSOLE_TRUSTED_PROXY_HEADER: ${CONSOLE_TRUSTED_PROXY_HEADER:-}
+    ports:
+      - "127.0.0.1:8790:8790"  # local only: put a TLS proxy in front (the admin token is pasted here)
+    stop_grace_period: 5s
+
+volumes:
+  pgdata:
+  files:
+  backups:

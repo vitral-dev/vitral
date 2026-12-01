@@ -1,0 +1,30 @@
+{
+  "ops": [
+    {
+      "op": "patch",
+      "id": "deal-1",
+      "expectedVersion": 7,
+      "set": { "status": "lost" },
+      "unset": ["note"]
+    },
+    {
+      "op": "insert",
+      "document": { "tenantId": "acme", "title": "new" }
+    },
+    {
+      "op": "delete",
+      "id": "deal-old",
+      "expectedVersion": 3
+    },
+    {
+      "op": "delete",
+      "id": "deal-gone"
+    },
+    {
+      "op": "replace",
+      "id": "deal-rep",
+      "expectedVersion": 2,
+      "document": { "title": "reemplazo", "status": "open" }
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "description": "partialEmail (src/core/mask.ts) and mask_email (src/auth_admin.rs) give the same preview. null means not an email.",
+  "cases": [
+    {
+      "input": "ana@example.com",
+      "preview": "a•••@e•••.com"
+    },
+    {
+      "input": "  Ana.Lopez@Example.co.uk  ",
+      "preview": "A•••@E•••.uk"
+    },
+    {
+      "input": "x@y.io",
+      "preview": "x•••@y•••.io"
+    },
+    {
+      "input": "ñandú@correo.mx",
+      "preview": "ñ•••@c•••.mx"
+    },
+    {
+      "input": "a@b.c",
+      "preview": null
+    },
+    {
+      "input": "sin-arroba.example.com",
+      "preview": null
+    },
+    {
+      "input": "a@b@c.com",
+      "preview": null
+    },
+    {
+      "input": "@example.com",
+      "preview": null
+    },
+    {
+      "input": "ana@.com",
+      "preview": null
+    },
+    {
+      "input": "ana@example.",
+      "preview": null
+    },
+    {
+      "input": "con espacio@example.com",
+      "preview": null
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+      "preview": "a•••@e•••.com"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+      "preview": null
+    },
+    {
+      "input": "a@b.cc.d",
+      "preview": "a•••@b•••.d"
+    },
+    {
+      "input": "😀x@dominio.org",
+      "preview": "😀•••@d•••.org"
+    },
+    {
+      "input": "",
+      "preview": null
+    }
+  ]
+}

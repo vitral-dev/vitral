@@ -1,0 +1,93 @@
+{
+  "columns": [
+    "id",
+    "email",
+    "emailCount",
+    "passwordKind",
+    "providers",
+    "totp",
+    "backupCodesLeft",
+    "passkeyCount",
+    "activeSessions",
+    "disabledAt",
+    "importedAt",
+    "lastSignInAt"
+  ],
+  "rows": [
+    {
+      "id": "usr_1",
+      "cells": [
+        "usr_1",
+        {
+          "t": "masked",
+          "kind": "email",
+          "preview": "a•••@e•••.com"
+        },
+        {
+          "t": "num",
+          "v": "1"
+        },
+        "argon2id",
+        {
+          "t": "json",
+          "v": [
+            "github",
+            "google"
+          ]
+        },
+        "active",
+        {
+          "t": "num",
+          "v": "9"
+        },
+        {
+          "t": "num",
+          "v": "1"
+        },
+        {
+          "t": "num",
+          "v": "2"
+        },
+        null,
+        "2026-11-01T09:30:00.000Z",
+        "2026-11-14T18:02:11.250Z"
+      ]
+    },
+    {
+      "id": "usr_2",
+      "cells": [
+        "usr_2",
+        null,
+        {
+          "t": "num",
+          "v": "0"
+        },
+        null,
+        {
+          "t": "json",
+          "v": [
+            "google"
+          ]
+        },
+        null,
+        {
+          "t": "num",
+          "v": "0"
+        },
+        {
+          "t": "num",
+          "v": "0"
+        },
+        {
+          "t": "num",
+          "v": "0"
+        },
+        "2026-11-10T08:00:00.000Z",
+        null,
+        null
+      ]
+    }
+  ],
+  "nextCursor": null,
+  "elapsedMs": 4
+}

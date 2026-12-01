@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "protected_table",
+    "message": "the table is protected"
+  }
+}

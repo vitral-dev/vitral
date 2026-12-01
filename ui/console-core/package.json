@@ -1,0 +1,48 @@
+{
+  "name": "@vitral-dev/console",
+  "private": true,
+  "version": "0.0.0",
+  "license": "AGPL-3.0-only",
+  "description": "Self-host console for a Vitral deployment: themed shell, operator session, data browser, and logs.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitral-dev/vitral.git",
+    "directory": "ui/console-core"
+  },
+  "type": "module",
+  "exports": {
+    "./registry": "./src/registry.ts",
+    "./shell": "./src/ui/shell/index.ts",
+    "./pages/data-browser": "./src/ui/pages/data-browser/index.ts",
+    "./pages/logs": "./src/ui/pages/logs/index.ts",
+    "./client": "./src/client/index.ts",
+    "./server": "./src/server/index.ts",
+    "./oss": "./src/oss.ts",
+    "./styles.css": "./src/styles/console.css"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun scripts/typecheck.ts",
+    "build": "bun scripts/typecheck.ts && bun scripts/build.ts",
+    "start": "bun src/host/main.ts",
+    "dev": "bun scripts/build.ts && CONSOLE_DEV=1 bun src/host/main.ts"
+  },
+  "dependencies": {
+    "@vitral-dev/data-browser": "file:../data-browser"
+  },
+  "peerDependencies": {
+    "react": "^19.2",
+    "react-dom": "^19.2"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "21.0.4",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/bun": "1.4.4",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "typescript": "5.9.3"
+  }
+}

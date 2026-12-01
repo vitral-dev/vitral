@@ -1,0 +1,256 @@
+# `@vitral-dev/auth`
+
+Browser client for Vitral native auth (`native` in `auth.config.json`). It fetches and refreshes
+the access token, keeps the session in storage, keeps tabs in sync, and binds to `VitralClient`.
+Licensed under MIT. No dependencies; peers: `@vitral-dev/client` (types only)
+and, optionally, React (`@vitral-dev/auth/react`). Build and tarball check: `scripts/sdk/`.
+
+The engine contract it follows is in [docs/operations/auth-client.md](../../docs/operations/auth-client.md).
+
+## Setup
+
+```ts
+import { VitralClient } from "@vitral-dev/client";
+import { createVitralAuth } from "@vitral-dev/auth";
+
+const auth = createVitralAuth({ url: "wss://app.vitral.dev" });
+const client = new VitralClient("wss://app.vitral.dev");
+const detach = auth.attach(client); // client.setAuth(...) + re-auth when the session changes
+
+const r = await auth.signIn.password({ email, password });
+if (r.status === "mfaRequired") await auth.mfa.verify({ ...r.challenge, code });
+await auth.signOut();
+```
+
+`auth.attach(client)` calls `client.setAuth(auth.tokenFetcher())`. It calls `setAuth` again only
+when the identity changes (signed out, or another `sessionId`), not on token rotation. When the
+WebSocket reports `NOT_LOGGED_IN` or `invalid token` (`VitralClient.onAuthError`), it checks the
+session once (many subscriptions erroring at the same time give one check); a revoked session
+signs out every tab. The function it returns detaches and calls `client.setAuth(null)`.
+Without `attach`: `client.setAuth(vitralAuthTokenFetcher(auth))`.
+
+`AuthState` is `loading`, `signedOut`, or `signedIn` with `userId` (`sub`), `sessionId` (`sid`),
+`issuer`, `expiresAt` (local ms), and `amr`/`authTime` when the token has them. These are read from
+the access token **without verifying it**. They are UI hints. Authorization stays on the server.
+
+Wrapped routes: password sign-up, verify, sign-in, recovery start and complete, password change,
+MFA verify (login mode), sign-out, list and revoke sessions, magic link and email OTP
+(`auth.email.start` / `complete`), and OAuth (`auth.oauth.start` / `callback`). Everything else (TOTP
+enroll and step-up, passkeys) goes through the seam:
+
+```ts
+const body = await auth.request("POST", "/auth/totp/enroll", {}, { bearer: true });
+await auth.acceptSignInResponse(body); // for a route that signs in: tokens → signed in; { mfaRequired } → the challenge
+```
+
+Sign-up, recovery and email sign-in return `{ id, browserSecret }`; OAuth start returns `{ state,
+nonce, codeVerifier }` with the URL. The package does not persist them: keep them in the app (never
+in a URL). `@vitral-dev/auth-ui` (`ui/auth-ui/`) does that for its forms.
+
+## React
+
+```tsx
+import { VitralAuthProvider, useAuth, useAuthActions } from "@vitral-dev/auth/react";
+
+<VitralAuthProvider auth={auth} client={client}>…</VitralAuthProvider>
+
+const state = useAuth();             // AuthState
+const { signIn, signOut } = useAuthActions();
+```
+
+`useAuthClient()` returns the instance. The provider runs `auth.attach(client)` in an effect when
+`client` is given. The name `useVitralAuth` is not reused: `@vitral-dev/client/react` already exports it
+for the WebSocket state, and it keeps working.
+
+## Storage
+
+The record lives under `vitral-auth:v1:<origin>` (option `namespace`). Default storage is
+`localStorage` when it can be written, otherwise memory. `storage: "memory"` keeps it in this
+instance only (lost on reload, and other tabs cannot adopt it). A record that does not parse is
+deleted; a record with a newer `v` is left alone and the tab is signed out.
+
+> **XSS warning.** In this SPA mode the refresh token is in `localStorage`, so any script that runs
+> on your origin (an XSS, a compromised dependency) can read it and keep the session alive for up to
+> 30 days. Use a strict CSP and keep third-party scripts off the origin. For Next.js and other apps
+> with a server, use [proxy mode](#nextjs-proxy-mode): the refresh token stays in an httpOnly cookie
+> and never reaches JS. An XSS there can still use the 300 s access token while it runs, but it
+> cannot take the session away. The engine uses the same 30-day inactivity for every client; a
+> shorter SPA timeout is an engine follow-up.
+
+## Next.js (proxy mode)
+
+`@vitral-dev/auth/server` is a route handler that proxies the browser's `/auth/*` calls to the
+engine. It keeps the refresh token in an `__Host-` httpOnly cookie and strips it from every answer.
+It uses only web-standard `Request`, `Response` and `Headers`, and it does not import `next`.
+
+```ts
+// lib/vitral-auth.ts  (server only)
+import { createVitralAuthServer } from "@vitral-dev/auth/server";
+export const vitralAuth = createVitralAuthServer({
+  engineUrl: process.env.VITRAL_URL!, audience: "my-app", issuer: process.env.VITRAL_AUTH_ISSUER,
+  appOrigins: ["https://app.example.com"], basePath: "/api/vitral-auth",
+  clientIp: (req) => req.headers.get("x-real-ip"),   // platform-specific; see docs
+});
+
+// app/api/vitral-auth/[...path]/route.ts
+import { vitralAuth } from "@/lib/vitral-auth";
+export const { GET, POST } = vitralAuth;
+export const dynamic = "force-dynamic";
+
+// Server Component / route handler / middleware
+const s = await vitralAuth.getSessionStatus(await cookies());   // or (request) / (request.cookies)
+```
+
+```tsx
+// app/providers.tsx
+"use client";
+import { useState, type ReactNode } from "react";
+import { createVitralProxyAuth, type VitralAuthClient } from "@vitral-dev/auth";
+import { VitralAuthProvider } from "@vitral-dev/auth/react";
+
+const options = { url: process.env.NEXT_PUBLIC_VITRAL_WS!, basePath: "/api/vitral-auth" };
+let browserAuth: VitralAuthClient | undefined;
+// One client per browser tab. Next also renders this module on the server: there the call
+// returns an inert client that stays `loading` and sends nothing.
+function getAuth(): VitralAuthClient {
+  if (typeof window === "undefined") return createVitralProxyAuth(options);
+  return (browserAuth ??= createVitralProxyAuth(options));
+}
+
+export function Providers({ children }: { children: ReactNode }) {
+  const [auth] = useState(getAuth);
+  return <VitralAuthProvider auth={auth}>{children}</VitralAuthProvider>;
+}
+```
+
+The browser client is browser-only. Do not create it at module scope of a `"use client"` file and
+expect it to work on the server: without `window` it never restores, and its origin (from
+`location`) is read only on the first request.
+
+- `basePath` is the path as it appears in `request.url`, so it includes any Next `basePath`
+  (`/docs/api/vitral-auth` with `basePath: "/docs"`). The browser and the server use the same value.
+- `getSessionStatus()` returns `signedIn` (with `session`), `stale` or `signedOut`. It verifies the
+  access cookie locally (ES256 against the engine JWKS) and never refreshes. `getSession()` returns
+  the session or `null`; `requireSession()` throws `VitralSessionRequired` (`status: 401`).
+  `{ live: true }` also asks the engine whether the session is still open (one round trip).
+- `stale` means a refresh cookie is there but the access cookie is missing or does not verify (more
+  than 5 minutes idle, for example). Render a "restoring" shell. The browser client restores the
+  session, and the page re-renders only when the identity differs from what SSR rendered:
+
+  ```tsx
+  "use client";
+  import { useEffect, useRef, type ReactNode } from "react";
+  import { useRouter } from "next/navigation";
+  import { useAuth } from "@vitral-dev/auth/react";
+
+  // serverKey: what SSR rendered — the sessionId when `signedIn`, "signedOut", or null when `stale`.
+  export function RestoreGate({ serverKey, children }: { serverKey: string | null; children: ReactNode }) {
+    const state = useAuth();
+    const router = useRouter();
+    const key = state.status === "loading" ? null : state.status === "signedIn" ? state.sessionId : "signedOut";
+    const rendered = useRef(serverKey);
+    useEffect(() => {
+      if (key === null || key === rendered.current) return; // still loading, or nothing changed
+      rendered.current = key;
+      router.refresh();
+    }, [key, router]);
+    return key === null && serverKey === null ? <p>Restoring your session…</p> : <>{children}</>;
+  }
+
+  // In a Server Component:
+  // const s = await vitralAuth.getSessionStatus(await cookies());
+  // const serverKey = s.status === "signedIn" ? s.session.sessionId : s.status === "signedOut" ? "signedOut" : null;
+  ```
+- `clientIp` is required. The engine rate-limits by IP, and behind the proxy every user would
+  otherwise share the Next server's bucket. See
+  [docs/operations/auth-client.md](../../docs/operations/auth-client.md#proxy-mode) for the topology
+  and the engine variables. `"none"` is an explicit opt-out. `clientIp` must read a header that your
+  hosting platform sets and overwrites on every request (the `x-real-ip` above is only an example);
+  a header the browser can send through unchanged lets anyone pick their rate-limit bucket.
+- `engineUrl` is an origin only (`https://host[:port]`); a path, query or credentials throw.
+- With several `appOrigins`, each origin must serve the route itself: the browser has to call it
+  same-origin (`Sec-Fetch-Site: same-origin`), so one origin cannot post to another's proxy.
+- On `http://localhost`, Chrome and Firefox accept the default `Secure` cookies. Safari does not:
+  pass `secure: false` in development (only allowed with localhost origins; the cookies then drop
+  the `__Host-` prefix).
+- Do not log the `Cookie` header in your app. The refresh cookie is on `Path=/`.
+
+## Cross-tab guarantees
+
+- At most one refresh in flight per deployment across the tabs of a browser profile: Web Locks
+  (`navigator.locks`), else a lease in `localStorage`, else an in-process lock. Inside the lock the
+  tab re-reads storage and adopts a token another tab already rotated, and it writes the new tokens
+  before it releases the lock. A refresh token is never presented twice by design.
+- A forced refresh never returns the same access token twice to the same tab.
+- Sign-out always succeeds locally, under the same lock, and reaches every tab through
+  `BroadcastChannel` and the `storage` event (either one is enough). Sync messages never carry
+  tokens.
+- Network errors and 5xx are retried inside the lock at +300 ms and +1 s, but only while the retry
+  leaves at most 4 s after the first attempt, so it lands inside the engine's 5 s grace and a lost
+  response gets the same successor. The refresh request times out after 3 s, so after a timeout
+  there is one retry (at about 3.3 s) and no second one. Then backoff (2 s doubling to 60 s, and at
+  once on `online`). The tab stays signed in. If the engine did rotate a request whose response
+  never arrived and no retry got through within the grace, the next attempt is reuse and the
+  session ends. `NOT_LOGGED_IN`, `session inactive` and `invalid refresh` sign out (after checking
+  storage for a newer token).
+- If a tab is disposed while its refresh is in flight, a successful answer is still written to
+  storage and announced to the other tabs.
+
+Limits: the storage lease is best-effort across real processes (it is only used without Web Locks).
+A waiting tab takes it only when its `until` has passed (the holder renews it while it lives), or,
+when storage cannot hold the lease at all, after 15 s of waiting. The engine's 5 s grace is per
+process, so one replica is the supported deployment. If `localStorage` cannot be written (quota),
+the tab that got new tokens keeps them in memory and keeps using them, and never presents the
+redeemed refresh token again. The other tabs still read the old record: one that refreshes with it
+after the 5 s grace is reuse, and the engine revokes the session in every tab. A write that later
+succeeds, or any change another tab makes to the record, replaces the memory copy.
+
+## Errors
+
+Failures are `VitralAuthError` with `code`, `status`, `retryAfterSeconds` (429) and `serverMessage`
+(the scene's own text for `rejected`). Messages never include passwords, tokens, codes or
+`browserSecret`. `ENGINE_ERRORS` maps the engine strings:
+
+| Code | Engine string |
+|---|---|
+| `invalid_credentials` | `incorrect email or password` |
+| `invalid_password` | `incorrect password` |
+| `invalid_code` | `invalid code` |
+| `invalid_email` | `invalid email` |
+| `password_too_short` / `password_too_long` | `password too short` / `password too long` |
+| `rate_limited` | `too many attempts` (`Retry-After`) |
+| `email_taken` | `this email is already registered` |
+| `password_save_failed` | `could not store the password` |
+| `too_many_sessions` / `too_many_refresh` | `too many sessions` / `too many outstanding refresh tokens` |
+| `invalid_refresh` / `session_inactive` / `not_logged_in` | `invalid refresh` / `session inactive` / `NOT_LOGGED_IN` |
+| `invalid_token` / `missing_token` | `invalid token` / `token is required` |
+| `session_not_found` | `session not found` |
+| `origin_not_allowed` | `origin not allowed` |
+| `native_off` / `method_unavailable` | `native auth is off` / `method unavailable` |
+| `misconfigured` | `createUser is required`, `sendEmail is required`, `… must be an internal…`, `sendEmail does not accept the arguments` |
+| `bad_request` | `invalid json`, `the body exceeds the limit` |
+| `internal` | `internal error`, any 5xx, an unreadable success body |
+| `network` / `timeout` | no response / 6 s timeout (3 s for `/auth/token/refresh`) |
+| `rejected` | any other text (kept in `serverMessage`) |
+
+## Seams
+
+- `AuthTransport` (`refreshTokenInJs`). `directTransport` talks to the engine. `proxyTransport`
+  (used by `createVitralProxyAuth`, see [proxy mode](#nextjs-proxy-mode)) sets
+  `refreshTokenInJs: false`: refresh is sent as `{ reuse: true }` (initial, adopt, normal,
+  proactive) or `{}` (forced, check, sign-out), the record stores `refreshToken: null`, a token
+  answer's `expiresIn` sets the local expiry, and a first load without a record tries one refresh
+  (the cookie may exist) and retries with backoff after a transient failure. `signOut()` with no
+  bearer still posts `/auth/sign-out` so the proxy can clear the cookie. Locks and sync are
+  unchanged.
+- `request()` and `acceptSignInResponse()` for the routes not wrapped here (TOTP enroll and step-up, passkeys).
+- Every browser global (`navigator.locks`, `localStorage`, `BroadcastChannel`, `fetch`, timers,
+  `Date.now`) is read once in the defaults and can be injected (`storage`, `locks`, `lock`, `sync`,
+  `fetch`, `transport`, `env`).
+
+## Tests
+
+`cd client && bun test` runs them (`client/auth/**/*.test.ts`, including `server/`).
+`integration.test.ts` and `proxy.integration.test.ts` start the real server the way
+`client/vitral.test.ts` does (Postgres from `VITRAL_TEST_PG`, `psql`, and `cargo run --bin vitral`,
+in `test/server.ts`) with the scenes in `test/scenes/`.

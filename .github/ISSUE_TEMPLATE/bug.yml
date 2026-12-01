@@ -1,0 +1,56 @@
+name: Bug report
+description: Something in the engine, the CLI or the client does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug.
+
+        **Do not report security problems here.** Report them privately through the
+        **Security** tab of this repository. See [SECURITY.md](https://github.com/vitral-dev/vitral/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, including error messages and relevant log lines (`vitral logs`).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest scene, arguments and commands that show the problem.
+      placeholder: |
+        1. Scene file `scenes/example.ts` with ...
+        2. `cargo run` / `vitral ...`
+        3. Call `...` with `{...}`
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: e.g. v0.1.0 or a commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, how you run it (cargo run, Docker image, self-hosted), PostgreSQL version, relevant `VITRAL_*` settings. Never paste keys, tokens or secrets.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true
+        - label: I searched the existing issues.
+          required: true

@@ -1,0 +1,5 @@
+{
+  "filters": [{ "column": "status", "op": "eq", "value": "open" }],
+  "tenantId": "acme",
+  "mode": "exact"
+}

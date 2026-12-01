@@ -1,0 +1,97 @@
+# Local development: Postgres 17 with pgvector, the engine (built from this repo's Dockerfile), and
+# the console (ui/console-core/Dockerfile). Docker only: no Rust or Bun needed on the host for the
+# engine. Every port is bound to 127.0.0.1. Not for production: that is deploy/docker-compose.yml.
+#
+#   bun scripts/dev-identity.ts init                    # .vitral-dev/: dev key, auth.config.json, example
+#                                                       # scene, console.env (console session secret)
+#   (run init first, as your user, so Docker does not create .vitral-dev/ as root)
+#   export VITRAL_ADMIN_TOKEN=$(openssl rand -hex 24)   # the console's sign-in token
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   curl -fsS http://127.0.0.1:8787/health
+#   open http://127.0.0.1:8790                          # the console; paste VITRAL_ADMIN_TOKEN
+#   bun scripts/dev-identity.ts token                   # a 1-hour guest JWT for ws://127.0.0.1:8787
+#
+# The console reads CONSOLE_SESSION_SECRET from .vitral-dev/console.env (written by `init`; needs
+# Docker Compose 2.24+ for the optional env_file). To use your own, put
+# `CONSOLE_SESSION_SECRET=<32+ random characters>` in that file. Without it, only the console
+# container fails to start. The data browser's Edit mode is on (VITRAL_DATA_BROWSER_WRITES=1;
+# set VITRAL_DATA_BROWSER_WRITES=0 for read-only).
+#
+# The first build compiles the engine inside Docker and takes a while; later builds reuse the
+# BuildKit cache. `image:` only names the local build; nothing is pulled from a registry.
+#
+# Scenes come from .vitral-dev/scenes (or VITRAL_DEV_SCENES_DIR). After editing one, restart:
+#   docker compose -f docker-compose.dev.yml restart vitral
+# Optional, from the environment or a .env next to this file: VITRAL_ADMIN_TOKEN (16+ chars, turns
+# on /admin/*) and VITRAL_MASTER_KEY (`openssl rand -hex 32`; env vars and native auth need it).
+#
+# The repo's docker-compose.yml (Postgres on 54329 for the tests) is a different project and can run
+# alongside this one.
+name: vitral-dev
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: vitral
+      POSTGRES_PASSWORD: vitral  # local only: the port below is bound to 127.0.0.1
+      POSTGRES_DB: vitral
+    command: ["postgres", "-c", "max_connections=300"]
+    ports:
+      - "127.0.0.1:${VITRAL_DEV_PG_PORT:-54330}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vitral -d vitral"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  vitral:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vitral-dev:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://vitral:vitral@postgres:5432/vitral
+      VITRAL_BIND: "0.0.0.0"
+      VITRAL_ADMIN_TOKEN: ${VITRAL_ADMIN_TOKEN:-}
+      VITRAL_MASTER_KEY: ${VITRAL_MASTER_KEY:-}
+      # Edit mode in the console's data browser. The engine reads 1, true, on, or yes.
+      VITRAL_DATA_BROWSER_WRITES: ${VITRAL_DATA_BROWSER_WRITES:-1}
+    ports:
+      - "127.0.0.1:${VITRAL_DEV_PORT:-8787}:8787"
+    volumes:
+      - ${VITRAL_DEV_SCENES_DIR:-./.vitral-dev/scenes}:/app/scenes:ro
+      - files:/data/files
+    stop_grace_period: 15s
+
+  console:
+    build:
+      context: ./ui
+      dockerfile: console-core/Dockerfile
+    image: vitral-console-dev:local
+    depends_on:
+      - vitral
+    # CONSOLE_SESSION_SECRET, minted by `bun scripts/dev-identity.ts init`. Not CONSOLE_DEV=1: its
+    # public secret is refused on 0.0.0.0, which is where the console listens inside the container.
+    env_file:
+      - path: ./.vitral-dev/console.env
+        required: false
+    environment:
+      VITRAL_URL: http://vitral:8787
+      CONSOLE_HOST: 0.0.0.0
+      CONSOLE_PORT: "8790"
+      # Plain HTTP on 127.0.0.1: the session cookie cannot be Secure here.
+      CONSOLE_COOKIE_SECURE: "false"
+    ports:
+      - "127.0.0.1:${VITRAL_DEV_CONSOLE_PORT:-8790}:8790"
+    stop_grace_period: 5s
+
+# `docker compose -f docker-compose.dev.yml down -v` deletes the dev data.
+volumes:
+  pgdata:
+  files:

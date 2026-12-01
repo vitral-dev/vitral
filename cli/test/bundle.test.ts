@@ -1,0 +1,166 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import vm from "node:vm";
+
+import { BundleError, bundleScenes, formatBundleMessage, MAX_BUNDLE_BYTES, sceneEntries } from "../src/bundle.ts";
+import { NOTES, project } from "./helpers.ts";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+function tree(files: Record<string, string>): string {
+  const p = project(files);
+  cleanups.push(p.cleanup);
+  return p.root;
+}
+
+/** Evaluates the bundle as the engine does (a plain script) with recording registration globals. */
+function evaluate(js: string): { calls: [string, string][] } {
+  const calls: [string, string][] = [];
+  const record = (kind: string) => (name: string) => {
+    calls.push([kind, name]);
+  };
+  const context = vm.createContext({
+    query: record("query"),
+    mutation: record("mutation"),
+    internalQuery: record("internalQuery"),
+    internalMutation: record("internalMutation"),
+    internalAction: record("internalAction"),
+    httpAction: (def: { path: string }) => calls.push(["httpAction", def.path]),
+    defineTable: record("defineTable"),
+    index: (table: string, name: string) => calls.push(["index", `${table}.${name}`]),
+    v: { string: () => "string", number: () => "number", optional: (x: unknown) => x },
+  });
+  new vm.Script(js).runInContext(context);
+  return { calls };
+}
+
+async function expectBundleError(promise: Promise<unknown>): Promise<BundleError> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(BundleError);
+    return err as BundleError;
+  }
+  throw new Error("expected a BundleError");
+}
+
+describe("bundleScenes", () => {
+  test("relative imports, including a subfolder, end up in one script that registers everything", async () => {
+    const root = tree({
+      "scenes/notes.ts": `import { normalize } from "./lib/text.ts";
+import { NOTES_TABLE } from "./lib/tables";
+defineTable(NOTES_TABLE, { text: v.string() });
+query("listNotes", {
+  access: "member",
+  args: { q: v.string() },
+  handler: async (_ctx: unknown, args: { q: string }): Promise<string> => normalize(args.q),
+});
+`,
+      "scenes/lib/text.ts": `export function normalize(text: string): string {
+  return text.trim().toLowerCase();
+}
+internalMutation("libInternal", { args: {}, handler: async () => null });
+`,
+      "scenes/lib/tables.ts": `export const NOTES_TABLE: string = "notes";\n`,
+      "scenes/board.ts": `interface Card { id: string }
+mutation("addCard", { access: "member", args: {}, handler: async (): Promise<Card | null> => null });
+`,
+      "scenes/vitral.d.ts": `declare function query(name: string, def: unknown): void;\n`,
+      "scenes/types.d.ts": `declare const nope: number;\n`,
+    });
+    const bundle = await bundleScenes("scenes", root);
+    // A script, not a module: no import/export left, and no TypeScript.
+    expect(bundle.js).not.toMatch(/^\s*(import|export)\b/m);
+    expect(bundle.js).not.toContain("interface Card");
+    expect(bundle.js).not.toContain(": Promise<");
+    // The helper of the subfolder is inlined.
+    expect(bundle.js).toContain("function normalize(text)");
+    expect(bundle.js).toContain('"notes"');
+    expect(bundle.bytes).toBe(Buffer.byteLength(bundle.js));
+    // Entries: top-level .ts only, sorted, no .d.ts.
+    expect(bundle.entries).toEqual([join(root, "scenes/board.ts"), join(root, "scenes/notes.ts")]);
+    expect([...bundle.inputs].sort()).toEqual(
+      ["scenes/board.ts", "scenes/lib/tables.ts", "scenes/lib/text.ts", "scenes/notes.ts"].map((p) => join(root, p)),
+    );
+    // The top-level registrations run when the script is evaluated, in file order.
+    expect(evaluate(bundle.js).calls).toEqual([
+      ["mutation", "addCard"],
+      ["internalMutation", "libInternal"],
+      ["defineTable", "notes"],
+      ["query", "listNotes"],
+    ]);
+  });
+
+  test("files that only touch globals keep working (one file per scene, like the engine loader)", async () => {
+    const root = tree({ "scenes/notes.ts": NOTES, "scenes/hello.ts": `query("hello", { access: "member", args: {}, handler: async () => "hi" });\n` });
+    const bundle = await bundleScenes(join(root, "scenes"), root);
+    expect(evaluate(bundle.js).calls).toEqual([
+      ["query", "hello"],
+      ["defineTable", "notes"],
+      ["query", "listNotes"],
+    ]);
+  });
+
+  test("a bare npm specifier fails before deploy, naming the specifier and the file", async () => {
+    const root = tree({
+      "scenes/ok.ts": NOTES,
+      "scenes/lib/uses-npm.ts": `\nimport { z } from "zod";\nexport const schema = z;\n`,
+      "scenes/main.ts": `import { schema } from "./lib/uses-npm.ts";\nquery("x", { access: "member", args: {}, handler: async () => String(schema) });\n`,
+    });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    expect(err.messages).toHaveLength(1);
+    const [message] = err.messages;
+    expect(message!.text).toContain('cannot import "zod"');
+    expect(message!.text).toContain("npm packages");
+    expect(message!.text).toContain("not supported yet");
+    expect(message!.file).toBe("scenes/lib/uses-npm.ts");
+    expect(message!.line).toBe(2);
+    const shown = formatBundleMessage(message!);
+    expect(shown).toStartWith("scenes/lib/uses-npm.ts:2:19: error: cannot import \"zod\"");
+    expect(shown).toContain('import { z } from "zod";');
+  });
+
+  test("Node built-ins are refused too", async () => {
+    const root = tree({ "scenes/a.ts": `import { readFileSync } from "node:fs";\nexport const r = readFileSync;\n` });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    expect(err.messages[0]!.text).toContain('cannot import "node:fs"');
+  });
+
+  test("a syntax error points at the source file and line", async () => {
+    const root = tree({ "scenes/a.ts": NOTES, "scenes/broken.ts": `const ok = 1;\n\nconst = ;\n` });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    expect(err.messages[0]!.file).toBe("scenes/broken.ts");
+    expect(err.messages[0]!.line).toBe(3);
+  });
+
+  test("a missing relative import names the importing file", async () => {
+    const root = tree({ "scenes/a.ts": `import "./nope.ts";\n` });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    expect(err.messages[0]!.file).toBe("scenes/a.ts");
+    expect(err.messages[0]!.text).toContain("./nope.ts");
+  });
+
+  test("an empty or missing scenes directory fails clearly", async () => {
+    const root = tree({ "scenes/vitral.d.ts": "declare const x: number;\n", "scenes/lib/a.ts": NOTES });
+    expect(() => sceneEntries(join(root, "scenes"))).toThrow(/no scenes in .*scenes/);
+    await expectBundleError(bundleScenes("scenes", root));
+    expect(() => sceneEntries(join(root, "missing"))).toThrow(/scenes directory not found/);
+  });
+
+  test("a bundle over the engine limit fails locally", async () => {
+    const big = "x".repeat(MAX_BUNDLE_BYTES);
+    const root = tree({ "scenes/big.ts": `query("big", { access: "member", args: {}, handler: async () => ${JSON.stringify(big)} });\n` });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    expect(err.message).toMatch(/bundle too large: \d+ bytes \(the engine accepts up to 2097152 bytes of JS\)/);
+  });
+
+  test("the repo's reference scenes bundle into one script", async () => {
+    const repo = new URL("../../", import.meta.url).pathname;
+    const bundle = await bundleScenes("scenes", repo);
+    expect(bundle.js).not.toMatch(/^\s*(import|export)\b/m);
+    for (const name of ["listTasks", "memberAdd"]) expect(bundle.js).toContain(`"${name}"`);
+  });
+});

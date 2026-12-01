@@ -1,0 +1,155 @@
+# @vitral-dev/console
+
+The self-host console for one Vitral deployment. It is a small server plus a React UI: you sign in with the engine's admin token and get a data browser over your documents and a view of your function logs. The same package is meant to be imported by other hosts (such as the managed Vitral console), which add their own modules through the registry.
+
+Today it ships two screens: the data browser (read and write, the home page) and logs (read-only). Schema, functions, environment, keys, SQL readers, auth admin, local backups, and metrics are reserved capability ids and land in later releases.
+
+License: AGPL-3.0-only (see the repository's `LICENSE`). The package is private and not published.
+
+## How it signs in
+
+The admin token never reaches the browser after you paste it.
+
+1. You paste `VITRAL_ADMIN_TOKEN` on `/login`. The browser sends it once to the console server (`POST /api/session`).
+2. The console server checks it against the engine from the server side (`GET /admin/data/tables`, no browser headers).
+3. On success it sets an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie (`Secure` and `__Host-` in production). The cookie is the token sealed with AES-256-GCM under a key derived from `CONSOLE_SESSION_SECRET`. Page JavaScript cannot read it, and the token is not in any response body or HTML.
+4. The data browser and the logs page call same-origin paths (`/api/engine/admin/data/...`, `/api/engine/admin/logs`). The console server forwards an allowlist of engine routes (`OSS_ENGINE_ROUTES`) with `Authorization: Bearer <token>`. Everything else under `/api/engine` is 404 and never reaches the engine.
+
+The engine keeps refusing browser requests to `/admin/*`; the browser never calls it. Every `/api/*` request must carry the `X-Vitral-Console: 1` header and must not be a cross-site fetch. Sign-out clears the cookie and ends that session in the running process. Sessions last 8 hours by default. A rotated admin token ends every session on the next engine call, and a new `CONSOLE_SESSION_SECRET` ends them all at once. Failed sign-ins are limited per client address (10 per 5 minutes). The address is the TCP peer, unless the peer is a proxy listed in `CONSOLE_TRUSTED_PROXIES` (see "Behind a TLS proxy").
+
+## Logs
+
+`/logs` shows the lines functions write with `console.*`, and the error line of a failed call, as the engine stores them (see `docs/operations/logs.md` at the repository root). It is read-only. Each line shows its time (UTC), level, function, kind, tenant, call id (`execId`, shared by every line of one call), whether the call succeeded, and the full message. Messages are shown as stored, wrapped but never cut, so the engine's `[redacted]` masks stay visible.
+
+- **Filters**: function, tenant, level (a level includes the more severe ones), since (`30s`, `30m`, `2h`, `7d`, or an RFC 3339 time), and limit (default 100; the engine keeps it between 1 and 5000). They live in the page URL (`/logs?function=charge&level=warn`), so a view can be shared and survives a reload. A filter the engine rejects shows the engine's message as it returned it.
+- **Newer lines**: the page shows the last `limit` matching lines. *Newer lines* asks for the lines after the last one on screen (`after=<id>`, the engine's own cursor, also kept in the URL); *Latest* goes back.
+- **Live**: follows new lines (`follow=1`, NDJSON) and appends them as they arrive. The engine shows a line about 2 seconds after it is written. Turning Live off, changing a filter, or leaving the page closes the stream. The page keeps the latest 5000 lines while following.
+
+The console server relays the follow as a stream: it is not buffered, the 30-second engine timeout covers only the wait for the engine's first answer, and the engine request ends when the browser disconnects. `src/host/main.ts` lifts Bun's idle timeout for that one request, because a quiet follow can send nothing for longer than that. Behind a reverse proxy, also make sure it does not buffer or time out long responses on `/api/engine/admin/logs`; the console sends `X-Accel-Buffering: no` on the follow.
+
+## Run it with Docker Compose
+
+The dev compose file at the repository root starts Postgres, the engine, and this console. Every port is bound to `127.0.0.1`.
+
+```sh
+# From the repository root
+bun scripts/dev-identity.ts init                  # also writes .vitral-dev/console.env (CONSOLE_SESSION_SECRET)
+export VITRAL_ADMIN_TOKEN=$(openssl rand -hex 24) # what you paste on /login
+docker compose -f docker-compose.dev.yml up -d --build
+```
+
+Open `http://127.0.0.1:8790` and paste the value of `VITRAL_ADMIN_TOKEN`. The console reads its session secret from `.vitral-dev/console.env` (Docker Compose 2.24 or later); put your own `CONSOLE_SESSION_SECRET=...` there to replace it. It does not use `CONSOLE_DEV=1`: inside the container it listens on `0.0.0.0`, where the public development secret is refused. The dev compose file turns on the data browser's Edit mode (`VITRAL_DATA_BROWSER_WRITES=1` on the engine; set `VITRAL_DATA_BROWSER_WRITES=0` for read-only). Protected tables such as `members` stay read-only. `VITRAL_DEV_CONSOLE_PORT` changes the published port.
+
+For a self-hosted server, `deploy/docker-compose.yml` runs the same image next to the engine. Set `CONSOLE_SESSION_SECRET` in `deploy/.env` (`openssl rand -hex 32`); see `docs/operations/deployment.md`.
+
+The image is `ui/console-core/Dockerfile`. Its build context is `ui/` (it needs `../data-browser`), so it does not touch the engine image or the root `.dockerignore`:
+
+```sh
+docker build -f ui/console-core/Dockerfile -t vitral-console ui
+docker run --rm -p 127.0.0.1:8790:8790 -e CONSOLE_SESSION_SECRET=... -e VITRAL_URL=http://host.docker.internal:8787 vitral-console
+```
+
+It runs `bun src/host/main.ts` as the `bun` user on `0.0.0.0:8790`, with a healthcheck on `/healthz`.
+
+### Timed smoke
+
+`scripts/console-compose-smoke.sh [dev|deploy]` (from the repository root, with Docker) brings the stack up, waits for the engine's `/health` and the console's `/healthz` and `/login`, and prints the seconds to "compose up" and to "panel open". It fails on a timeout (`SMOKE_TIMEOUT_SECS`, default 1800, since the first build compiles the engine) or if `/login` or the UI bundle names a managed-only product. With `VITRAL_ADMIN_TOKEN` set it also signs in and lists tables. `SMOKE_BUILD=0` skips `--build`; `SMOKE_DOWN=1` stops the stack at the end. It is not part of CI; `test/host.test.ts` runs the same checks against a fake engine without Docker.
+
+## Run it from source
+
+You need [Bun](https://bun.sh) 1.4 (tested with 1.4.4) and an engine with an admin token (for example the dev compose stack above).
+
+```sh
+cd ui/console-core
+bun install --frozen-lockfile
+bun run dev            # builds dist/ and serves http://127.0.0.1:8790 with CONSOLE_DEV=1
+```
+
+If the compose console is running, stop it first (`docker compose -f docker-compose.dev.yml stop console`) or it holds port 8790. `CONSOLE_DEV=1` uses a public development secret, so it works only when `CONSOLE_HOST` is a loopback address (`127.0.0.1`, `::1`, or `localhost`); on any other address the console refuses to start.
+
+For production, build once and run the server behind a TLS proxy:
+
+```sh
+bun install --frozen-lockfile
+bun run build
+CONSOLE_SESSION_SECRET=$(openssl rand -hex 32) VITRAL_URL=http://vitral:8787 CONSOLE_HOST=0.0.0.0 bun run start
+```
+
+## Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VITRAL_URL` | `http://127.0.0.1:8787` | Engine base URL. Only the console server uses it. |
+| `CONSOLE_SESSION_SECRET` | required | 32+ characters. Seals the session cookie. Changing it ends every session. |
+| `CONSOLE_HOST` | `127.0.0.1` | Listen address. |
+| `CONSOLE_PORT` | `8790` | Listen port. |
+| `CONSOLE_SESSION_TTL_HOURS` | `8` | Session lifetime, 1 to 24 hours. |
+| `CONSOLE_COOKIE_SECURE` | `true` | Set `false` only for plain-HTTP development. |
+| `CONSOLE_DEV` | unset | `1` allows a public development secret (with a startup warning) and plain-HTTP cookies. Only on a loopback `CONSOLE_HOST`. Never in production. |
+| `CONSOLE_TRUSTED_PROXIES` | unset | Comma-separated IPs or CIDRs of the proxies allowed to name the client. |
+| `CONSOLE_TRUSTED_PROXY_HEADER` | unset | One header name, for example `X-Forwarded-For`. Read only when the TCP peer is in `CONSOLE_TRUSTED_PROXIES`. |
+
+The public development secret is refused on a non-loopback `CONSOLE_HOST` (`0.0.0.0`, `::`, or any other address), whether it comes from `CONSOLE_DEV=1` or is set as `CONSOLE_SESSION_SECRET`: anyone who knows it could forge a session cookie.
+
+### Behind a TLS proxy
+
+The sign-in limiter keys on the client address. By default that is the TCP peer, and a forwarded header is ignored, so a client cannot pick its own bucket by sending `X-Forwarded-For`. Behind a proxy, every user then shares the proxy's bucket. To split them, set both variables (the same model as the engine's `VITRAL_TRUSTED_PROXIES` and `VITRAL_TRUSTED_PROXY_HEADER`):
+
+- `CONSOLE_TRUSTED_PROXIES`: the proxy as the console sees it. With Compose and a proxy on the host, that is the gateway of the Compose network (for example `172.18.0.1`, or `172.16.0.0/12`).
+- `CONSOLE_TRUSTED_PROXY_HEADER`: the header the proxy sets, usually `X-Forwarded-For`.
+
+The header is read only when the TCP peer is in the list. The client is the rightmost address in it (repeated header lines count as one list), which is the hop the trusted proxy added; anything to its left came from the client and is not used. If that value is not an IP address, the peer is the key. A header without a proxy list, an entry that is not an IP or CIDR, or an invalid header name stops startup. A list without a header keeps the peer as the key and prints a warning.
+
+The theme (dark by default, or light) is stored in a plain `vitral_console_theme` cookie that holds only the theme name.
+
+## Package entry points
+
+| Entry | What it is |
+|---|---|
+| `./registry` | `createConsole`, `ConsoleModule`, `OSS_CAPABILITY_IDS`. Navigation and routes come from the registered modules. No React at runtime. |
+| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser` then `logs`). |
+| `./shell` | `ConsoleApp`, `Shell`, `LoginPage`, theme helpers, and `ConsoleRuntimeContext` for a host's own session handling. |
+| `./pages/data-browser` | `DataBrowserPage`, `dataBrowserModule`, and the proxy adapters for `@vitral-dev/data-browser`. |
+| `./pages/logs` | `LogsPage`, `logsModule`, and the logs client (`createLogsClient`). |
+| `./client` | Same-origin fetch helpers, the session client, the data browser adapters, and the logs client. |
+| `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
+| `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
+
+A host adds its own module with an `"<owner>:<name>"` id and leaves the registry unchanged:
+
+```tsx
+import { createConsole } from "@vitral-dev/console/registry";
+import { ossModules } from "@vitral-dev/console/oss";
+import { ConsoleApp } from "@vitral-dev/console/shell";
+
+const console = createConsole({
+  modules: [...ossModules(), { id: "acme:reports", title: "Reports", path: "/reports", render: () => <Reports /> }],
+});
+
+<ConsoleApp console={console} />;
+```
+
+The shell's self-host labels are props with defaults: `editionLabel` (sidebar footer, "Self-hosted"), `identityLabel` (the badge next to Sign out, "Operator"), and `identityTitle` (its tooltip, "Signed in with the admin token"). Pass them to `ConsoleApp` or `Shell` to show other labels without forking the shell:
+
+```tsx
+<ConsoleApp console={console} editionLabel="Acme edition" identityLabel={user.email} identityTitle={`Signed in as ${user.email}`} />
+```
+
+`src/host/main.ts` is the self-host entry (`Bun.serve`). It is not exported; another host mounts `createConsoleServer(...).fetch` or provides its own server. A host with an idle timeout passes `onStream` in the second argument of `fetch` and lifts the timeout there, as `main.ts` does for the log follow.
+
+## Develop
+
+```sh
+bun install --frozen-lockfile
+bun test              # server, config, client, registry, logs proxy and follow, frontier, brand, React, panel, and host-process tests
+bun run typecheck     # strict TypeScript over this package
+bun run build         # typecheck, then bundle the UI into dist/
+```
+
+`@vitral-dev/data-browser` comes from `../data-browser` (`file:` dependency). Bun copies it into `node_modules`, so run `bun install` again after changing that package.
+
+The frontier test fails if this package's sources or docs name a managed-only product, or import anything outside React, the data browser, and Bun/Node built-ins.
+
+## Brand
+
+The colors and type come from the console's theme tokens (`src/styles/tokens.css`) and Geist (`src/assets/fonts`, SIL OFL 1.1; see `SOURCE.md` there). The logos in `src/assets/brand` are the official files, unchanged. `src/styles/console.css` maps the data browser's semantic CSS variables (`--background`, `--foreground`, `--muted`, `--border`, `--ring`, `--card`, `--accent`, `--destructive`, `--input`) onto those tokens. "Vitral" and the logo are trademarks; the AGPL license does not grant rights to them.

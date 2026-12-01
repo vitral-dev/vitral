@@ -1,0 +1,252 @@
+//! Caller session routes. The refresh token travels in the JSON. There is no cookie and no proxy.
+//! If `Origin` is present, it must be in `allowedOrigins`. JWKS does not go through here.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::auth::{AuthFail, Identity};
+use crate::auth_session::SessionErr;
+use crate::http_api::bearer;
+use crate::subscribe::Engine;
+
+const MAX_BODY: usize = 16 * 1024;
+
+pub async fn preflight(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let Some(origin) = origin_of(request.headers()) else {
+        return error(StatusCode::FORBIDDEN, "origin not allowed");
+    };
+    if !engine.auth().origin_allowed(&origin) {
+        return error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    add_cors(&mut response, &origin);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("authorization, content-type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
+    response
+}
+
+pub async fn refresh_token(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let origin = match allowed_origin(&engine, request.headers()) {
+        Ok(origin) => origin,
+        Err(response) => return *response,
+    };
+    let value = match json_body(request.into_body()).await {
+        Ok(value) => value,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let Some(token) = value.get("refreshToken").and_then(Value::as_str) else {
+        return finish(origin.as_deref(), error(StatusCode::BAD_REQUEST, "invalid json"));
+    };
+    match engine.refresh_auth_token(token).await {
+        Ok(done) => finish(
+            origin.as_deref(),
+            json_ok(json!({
+                "accessToken": done.access_token(),
+                "refreshToken": done.refresh_token(),
+            })),
+        ),
+        Err(err) => finish(origin.as_deref(), session_error(err)),
+    }
+}
+
+pub async fn sign_out(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let origin = match allowed_origin(&engine, request.headers()) {
+        Ok(origin) => origin,
+        Err(response) => return *response,
+    };
+    let identity = match user_identity(&engine, request.headers()).await {
+        Ok(identity) => identity,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let (Some(user_id), Some(sid)) = (subject(&identity), identity.sid.as_deref()) else {
+        return finish(
+            origin.as_deref(),
+            error(StatusCode::NOT_FOUND, "session not found"),
+        );
+    };
+    match engine.revoke_user_session(user_id, sid).await {
+        Ok(()) => finish(origin.as_deref(), json_ok(json!({"ok": true}))),
+        Err(err) => finish(origin.as_deref(), session_error(err)),
+    }
+}
+
+pub async fn list_sessions(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let origin = match allowed_origin(&engine, request.headers()) {
+        Ok(origin) => origin,
+        Err(response) => return *response,
+    };
+    let identity = match user_identity(&engine, request.headers()).await {
+        Ok(identity) => identity,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let Some(user_id) = subject(&identity) else {
+        return finish(origin.as_deref(), json_ok(json!({"sessions": []})));
+    };
+    match engine.list_user_sessions(user_id).await {
+        Ok(rows) => {
+            let sessions: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "createdAt": row.created_at.to_rfc3339(),
+                        "expiresAt": row.expires_at.to_rfc3339(),
+                    })
+                })
+                .collect();
+            finish(origin.as_deref(), json_ok(json!({"sessions": sessions})))
+        }
+        Err(err) => finish(origin.as_deref(), session_error(err)),
+    }
+}
+
+pub async fn revoke_session(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let origin = match allowed_origin(&engine, request.headers()) {
+        Ok(origin) => origin,
+        Err(response) => return *response,
+    };
+    let (parts, body) = request.into_parts();
+    let identity = match user_identity(&engine, &parts.headers).await {
+        Ok(identity) => identity,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let value = match json_body(body).await {
+        Ok(value) => value,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let Some(sid) = value.get("sessionId").and_then(Value::as_str) else {
+        return finish(origin.as_deref(), error(StatusCode::BAD_REQUEST, "invalid json"));
+    };
+    let Some(user_id) = subject(&identity) else {
+        return finish(
+            origin.as_deref(),
+            error(StatusCode::NOT_FOUND, "session not found"),
+        );
+    };
+    match engine.revoke_user_session(user_id, sid).await {
+        Ok(()) => finish(origin.as_deref(), json_ok(json!({"ok": true}))),
+        Err(err) => finish(origin.as_deref(), session_error(err)),
+    }
+}
+
+pub(crate) fn subject(identity: &Identity) -> Option<&str> {
+    identity
+        .value
+        .get("subject")
+        .and_then(Value::as_str)
+        .filter(|user| !user.is_empty())
+}
+
+pub(crate) async fn user_identity(engine: &Engine, headers: &HeaderMap) -> Result<Identity, Box<Response>> {
+    let Some(token) = bearer(headers) else {
+        return Err(Box::new(error(StatusCode::UNAUTHORIZED, "token is required")));
+    };
+    match engine.auth().verify(&token).await {
+        // Native access tokens only. A provider JWT, even if its `sub` is a local userId
+        // or it carries its own `sid`, does not list or revoke `auth_sessions`.
+        Ok(identity) if engine.auth().is_native_user(&identity) => Ok(identity),
+        Ok(_) => Err(Box::new(error(StatusCode::UNAUTHORIZED, "invalid token"))),
+        Err(AuthFail::NotLoggedIn) => Err(Box::new(error(StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN"))),
+        Err(AuthFail::Unavailable) => {
+            Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")))
+        }
+        Err(AuthFail::Invalid | AuthFail::Disabled) => {
+            Err(Box::new(error(StatusCode::UNAUTHORIZED, "invalid token")))
+        }
+    }
+}
+
+pub(crate) fn allowed_origin(engine: &Engine, headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+    let Some(origin) = origin_of(headers) else {
+        return Ok(None);
+    };
+    if engine.auth().origin_allowed(&origin) {
+        Ok(Some(origin))
+    } else {
+        Err(Box::new(error(StatusCode::FORBIDDEN, "origin not allowed")))
+    }
+}
+
+fn origin_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+pub(crate) async fn json_body(body: Body) -> Result<Value, Box<Response>> {
+    let mut buf = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid json")))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_BODY {
+            return Err(Box::new(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the body exceeds the limit",
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid json")))
+}
+
+fn session_error(err: SessionErr) -> Response {
+    error(status_of(err), err.message())
+}
+
+fn status_of(err: SessionErr) -> StatusCode {
+    match err {
+        SessionErr::Invalid | SessionErr::Inactive | SessionErr::NotLoggedIn => {
+            StatusCode::UNAUTHORIZED
+        }
+        SessionErr::TooManySessions
+        | SessionErr::TooManyRefresh
+        | SessionErr::DuplicateSession
+        | SessionErr::DuplicateRefresh => StatusCode::CONFLICT,
+        SessionErr::NotFound => StatusCode::NOT_FOUND,
+        SessionErr::BadInput => StatusCode::BAD_REQUEST,
+        SessionErr::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+pub(crate) fn json_ok(body: Value) -> Response {
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+pub(crate) fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+pub(crate) fn finish(origin: Option<&str>, mut response: Response) -> Response {
+    if let Some(origin) = origin {
+        add_cors(&mut response, origin);
+    }
+    response
+}
+
+fn add_cors(response: &mut Response, origin: &str) {
+    let Ok(value) = header::HeaderValue::from_str(origin) else {
+        return;
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+}

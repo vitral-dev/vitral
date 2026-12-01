@@ -1,0 +1,34 @@
+// Runtime smoke of the installed tarballs under plain Node ESM (not bundler): every entry loads and
+// exports what it should. scripts/sdk/pack.sh copies this file outside the repo.
+import assert from "node:assert/strict";
+
+const expect = {
+  "@vitral-dev/client": ["VitralClient", "VitralMutationError", "makeApi"],
+  "@vitral-dev/client/react": ["VitralProvider", "useQuery", "useMutation"],
+  "@vitral-dev/client/http": ["VitralHttpClient", "VitralHttpError"],
+  "@vitral-dev/auth": ["createVitralAuth", "VitralAuthError", "createVitralProxyAuth"],
+  "@vitral-dev/auth/react": ["VitralAuthProvider", "useAuth"],
+  "@vitral-dev/auth/server": ["createVitralAuthServer"],
+  "@vitral-dev/orgs": ["createOrgsClient", "ORGS_ERROR_CODES"],
+  "@vitral-dev/auth-ui/core": ["createTranslator", "AUTH_ERROR_CODES"],
+  "@vitral-dev/auth-ui/react": ["AuthUIProvider"],
+  "@vitral-dev/auth-ui/vitral": ["createVitralAdapter"],
+  "@vitral-dev/auth-ui/better-auth": ["createBetterAuthAdapter"],
+  "@vitral-dev/auth-ui/orgs": ["OrgsProvider", "ORGS_ERROR_CODES"],
+};
+
+for (const [spec, names] of Object.entries(expect)) {
+  const mod = await import(spec);
+  for (const name of names) assert.ok(mod[name] !== undefined, `${spec} does not export ${name}`);
+}
+
+// One copy of each sibling: auth-ui re-exports the installed peers, not a bundled duplicate.
+const orgs = await import("@vitral-dev/orgs");
+const uiOrgs = await import("@vitral-dev/auth-ui/orgs");
+assert.equal(uiOrgs.ORGS_ERROR_CODES, orgs.ORGS_ERROR_CODES);
+
+const en = await import("@vitral-dev/auth-ui/messages/en.json", { with: { type: "json" } });
+assert.equal(typeof en.default, "object");
+
+const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.version}`;
+console.log(`smoke: ${Object.keys(expect).length} entries load under ${runtime}`);

@@ -1,0 +1,7 @@
+{
+  "id": "s01",
+  "tenantId": "acme",
+  "values": { "title": "hello", "n": 1 },
+  "bytes": 12,
+  "version": 7
+}

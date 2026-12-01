@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "too_many_ops",
+    "message": "there are more than 500 operations"
+  }
+}

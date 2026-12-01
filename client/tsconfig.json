@@ -1,0 +1,22 @@
+{
+  // Inside the repo, `client/auth` and `client/orgs` import `@vitral-dev/client` (types only) and
+  // it resolves to these sources. The published packages declare it as a peer dependency; the
+  // build (scripts/sdk/build.ts) uses its own config and is the real type check of these
+  // sources (with React and Node types); CI also runs tsconfig.types.json and tsconfig.scenes.json.
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "noEmit": true,
+    "paths": {
+      "@vitral-dev/client": ["./vitral.ts"],
+      "@vitral-dev/client/react": ["./react.tsx"],
+      "@vitral-dev/client/http": ["./http.ts"]
+    }
+  },
+  "include": ["vitral.ts", "react.tsx", "http.ts", "auth", "orgs"],
+  "exclude": ["**/*.test.ts", "**/test/**", "**/dist/**"]
+}

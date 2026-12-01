@@ -1,0 +1,19 @@
+/target
+/data
+.DS_Store
+client/bun.lock
+client/node_modules
+ui/data-browser/node_modules
+ui/auth-ui/node_modules
+# SDK build output and tools (scripts/sdk/build.ts, scripts/sdk/pack.sh)
+client/dist
+client/auth/dist
+client/orgs/dist
+ui/auth-ui/dist
+# Developer CLI (cli/build.ts). cli/bun.lock is committed: CI installs with --frozen-lockfile.
+cli/dist
+cli/node_modules
+scripts/sdk/node_modules
+deploy/.env
+# Dev identity and scenes of docker-compose.dev.yml (scripts/dev-identity.ts): holds a private key.
+/.vitral-dev

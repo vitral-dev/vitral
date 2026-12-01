@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "conflict_retry",
+    "message": "retry the batch"
+  }
+}

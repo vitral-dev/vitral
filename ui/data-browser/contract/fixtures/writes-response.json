@@ -1,0 +1,11 @@
+{
+  "results": [
+    { "id": "deal-1", "version": 8 },
+    { "id": "deal-new", "version": 1 },
+    { "id": "deal-old", "version": 3 },
+    { "id": "deal-gone", "version": 4 },
+    { "id": "deal-rep", "version": 3 }
+  ],
+  "commit": 4812,
+  "auditId": "w2-audit-4812"
+}

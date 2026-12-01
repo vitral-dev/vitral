@@ -1,0 +1,621 @@
+/*
+ * Vitral console theme.
+ *
+ * tokens.css and fonts.css are the console's theme files, unchanged except
+ * for font URLs. This file maps the data browser's semantic variables (the
+ * shadcn names in @vitral-dev/data-browser/styles.css) onto the theme tokens,
+ * then styles the shell. Dark is the default; light is
+ * [data-theme="light"] on <html>.
+ */
+
+@import "./tokens.css";
+@import "./fonts.css";
+@import "@vitral-dev/data-browser/styles.css";
+
+/* --- Semantic variables for the data browser, from the theme tokens ------- */
+
+:root {
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--surface-1);
+  --card-foreground: var(--text);
+  --popover: var(--surface-2);
+  --popover-foreground: var(--text);
+  --muted: var(--surface-2);
+  --muted-foreground: var(--text-2);
+  --accent: var(--cobalt-wash);
+  --accent-foreground: var(--text);
+  --primary: var(--cobalt);
+  --primary-foreground: #ffffff;
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--text);
+  --border: var(--lead);
+  --input: var(--lead-strong);
+  --ring: var(--cobalt-text);
+  --radius: var(--r-sm);
+
+  /* The theme tokens have no error color; this one is console-local, used only for errors and destructive actions. */
+  --danger: #f0616d;
+  --destructive: var(--danger);
+  --destructive-foreground: var(--plomo);
+}
+
+[data-theme="light"] {
+  --ring: var(--cobalt);
+  --danger: #c4323f;
+  --destructive-foreground: #ffffff;
+}
+
+/* --- Base ------------------------------------------------------------------ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+a {
+  color: var(--cobalt-text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* --- Logo (official files, swapped by theme) ------------------------------- */
+
+.vc-logo {
+  display: inline-block;
+  width: 7.25rem;
+  aspect-ratio: 1162 / 320;
+  background: url("../assets/brand/vitral-logo-traslape-a-ondark.svg") no-repeat left center / contain;
+}
+
+[data-theme="light"] .vc-logo {
+  background-image: url("../assets/brand/vitral-logo-traslape-a.svg");
+}
+
+/* --- Controls -------------------------------------------------------------- */
+
+.vc-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--lead-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.vc-button:hover {
+  background: var(--surface-2);
+}
+
+.vc-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.vc-button-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.vc-button-ghost:hover {
+  color: var(--text);
+}
+
+.vc-button-primary {
+  border-color: var(--cobalt);
+  background: var(--cobalt);
+  color: #ffffff;
+}
+
+.vc-button-primary:hover {
+  border-color: var(--cobalt-hover);
+  background: var(--cobalt-hover);
+}
+
+.vc-input {
+  width: 100%;
+  height: 2.25rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--lead-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-deep);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+}
+
+.vc-input:focus {
+  border-color: var(--cobalt);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--cobalt-light);
+}
+
+.vc-label {
+  display: block;
+  margin-bottom: 0.375rem;
+  font-weight: 500;
+}
+
+.vc-hint {
+  margin: 0.5rem 0 0;
+  color: var(--text-3);
+  font-size: 0.8125rem;
+}
+
+.vc-error {
+  margin: 0.75rem 0 0;
+  color: var(--danger);
+  font-size: 0.8125rem;
+}
+
+.vc-empty {
+  padding: 2rem;
+  color: var(--text-2);
+}
+
+.vc-empty h1 {
+  margin: 0 0 0.5rem;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.vc-empty p {
+  margin: 0;
+}
+
+/* --- Login ----------------------------------------------------------------- */
+
+.vc-login {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+  padding: 2rem 1rem;
+  background: var(--bg-deep);
+}
+
+.vc-login-theme {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
+}
+
+.vc-login-card {
+  width: min(100%, 24rem);
+  padding: 2rem;
+  border: 1px solid var(--lead);
+  border-top-color: var(--edge-light);
+  border-radius: var(--r);
+  background: var(--surface-1);
+}
+
+.vc-login-logo {
+  width: 8.5rem;
+}
+
+.vc-login-title {
+  margin: 1.25rem 0 1.5rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.vc-login-submit {
+  justify-content: center;
+  width: 100%;
+  margin-top: 1.25rem;
+}
+
+/* --- Shell ----------------------------------------------------------------- */
+
+.vc-shell {
+  display: grid;
+  grid-template-columns: 13.5rem minmax(0, 1fr);
+  height: 100%;
+}
+
+.vc-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1rem 0.75rem;
+  border-right: 1px solid var(--lead);
+  background: var(--bg-deep);
+}
+
+.vc-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  color: var(--text-3);
+  text-decoration: none;
+}
+
+.vc-brand-label {
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--lead-strong);
+  font-size: 0.8125rem;
+}
+
+.vc-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vc-nav-link {
+  display: block;
+  padding: 0.375rem 0.625rem;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.vc-nav-link:hover {
+  background: var(--surface-1);
+  color: var(--text);
+}
+
+.vc-nav-link[aria-current="page"] {
+  background: var(--cobalt-wash);
+  box-shadow: inset 2px 0 0 var(--cobalt);
+  color: var(--text);
+}
+
+.vc-sidebar-foot {
+  margin-top: auto;
+  padding: 0 0.5rem;
+  color: var(--text-3);
+  font-size: 0.75rem;
+}
+
+.vc-frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.vc-topbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 1rem;
+  height: 3rem;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--lead);
+  background: var(--bg);
+}
+
+.vc-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+.vc-operator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0 0.5rem;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.vc-operator-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.vc-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.vc-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* --- Data browser inside the shell ---------------------------------------- */
+
+.vc-page-data .vdb {
+  flex: 1;
+  min-height: 0;
+  font-size: 0.875rem;
+}
+
+.vc-page-data .vdb-mono,
+.vc-page-data .vdb-snippet {
+  font-family: var(--font-mono);
+}
+
+.vc-page-data .vdb-grid {
+  --rdg-font-size: 0.8125rem;
+}
+
+/* --- Logs ------------------------------------------------------------------ */
+
+.vc-page-logs {
+  gap: 1rem;
+  padding: 1.25rem 1.5rem 2rem;
+}
+
+.vc-logs-head h1 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.vc-logs-head .vc-hint {
+  margin-top: 0.25rem;
+}
+
+.vc-logs-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--lead);
+  border-radius: var(--r);
+  background: var(--surface-1);
+}
+
+.vc-logs-field {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.vc-logs-field-narrow {
+  flex: 0 1 9rem;
+}
+
+.vc-logs-field .vc-label {
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.vc-logs-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.vc-logs-actions .vc-button {
+  height: 2.25rem;
+}
+
+.vc-logs-invalid,
+.vc-logs-hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.vc-logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.vc-logs-live-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.vc-logs-live[aria-pressed="true"] .vc-logs-live-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(88, 201, 155, 0.25);
+}
+
+.vc-logs-status {
+  margin: 0 0 0 0.25rem;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.vc-logs-empty {
+  margin: 0;
+  padding: 1.5rem 0;
+  color: var(--text-2);
+}
+
+.vc-logs-error {
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--danger);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+}
+
+.vc-logs-error-title {
+  margin: 0;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.vc-logs-error-detail {
+  margin: 0.5rem 0 0;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vc-logs-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--lead);
+  border-radius: var(--r);
+}
+
+.vc-logs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+
+.vc-logs-table th {
+  position: sticky;
+  top: 0;
+  padding: 0.5rem 0.625rem;
+  border-bottom: 1px solid var(--lead-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.vc-logs-table td {
+  padding: 0.375rem 0.625rem;
+  border-bottom: 1px solid var(--lead);
+  vertical-align: top;
+}
+
+.vc-log-time,
+.vc-log-exec,
+.vc-log-function,
+.vc-log-tenant {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.vc-log-time,
+.vc-log-kind {
+  color: var(--text-2);
+}
+
+.vc-log-exec {
+  max-width: 9rem;
+  overflow: hidden;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+}
+
+.vc-log-none {
+  color: var(--text-3);
+}
+
+/* The whole message wraps; nothing is cut, so `[redacted]` and every other word stay visible. */
+.vc-log-message {
+  width: 100%;
+  min-width: 18rem;
+}
+
+.vc-log-message pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vc-log-level {
+  display: inline-block;
+  min-width: 3.25rem;
+  padding: 0 0.375rem;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  text-align: center;
+}
+
+.vc-log-level-info {
+  background: var(--cobalt-wash);
+  color: var(--cobalt-text);
+}
+
+.vc-log-level-warn {
+  background: var(--amber-wash);
+  color: var(--amber-text);
+}
+
+.vc-log-level-error {
+  background: rgba(240, 97, 109, 0.12);
+  color: var(--danger);
+}
+
+.vc-log-error {
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+
+.vc-log-warn {
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+
+.vc-log-ok {
+  color: var(--ok);
+}
+
+.vc-log-failed {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+@media (max-width: 720px) {
+  .vc-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .vc-sidebar {
+    flex-direction: row;
+    align-items: center;
+    padding: 0.5rem 0.75rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--lead);
+  }
+
+  .vc-nav {
+    flex-direction: row;
+  }
+
+  .vc-sidebar-foot {
+    display: none;
+  }
+}

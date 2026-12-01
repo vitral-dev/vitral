@@ -1,0 +1,117 @@
+name: Image
+
+# Builds the engine image from the Dockerfile to prove it still builds. It is NOT pushed anywhere:
+# no registry login, no push, no GHCR or Docker Hub. The image only exists inside this job and is
+# removed at the end.
+#
+# linux/amd64 only. arm64 on these amd64 runners needs QEMU and compiling the engine and V8 under
+# emulation takes hours; arm64 is left until a native arm64 runner is available.
+#
+# Only when the image's inputs change: not on every docs or client PR. The Rust job in ci.yml
+# already compiles src/ on every PR; a dependency or toolchain change shows up here through
+# Cargo.toml / Cargo.lock.
+#
+# All jobs run on GitHub-hosted ubuntu-latest. Do not add self-hosted runners: on a public
+# repository, pull requests from forks would execute untrusted code on our servers. Do not add
+# pull_request_target: it would run with the base repo's token and secrets.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - schema.sql
+      - src/**
+      - templates/dev/**
+      - docker-compose.yml
+      - docker-compose.dev.yml
+      - deploy/docker-compose.yml
+      - .github/workflows/image.yml
+  pull_request:
+    # Same list as push.
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - schema.sql
+      - src/**
+      - templates/dev/**
+      - docker-compose.yml
+      - docker-compose.dev.yml
+      - deploy/docker-compose.yml
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      IMAGE: vitral-ci:${{ github.run_id }}-${{ github.run_attempt }}
+      SMOKE: vitral-image-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Docker
+        run: |
+          docker version
+          df -h .
+      # Plain `docker build` on the runner's own daemon (BuildKit). CARGO_BUILD_JOBS uses the 4
+      # cores of a GitHub-hosted runner.
+      - name: Build (linux/amd64, not pushed)
+        run: |
+          DOCKER_BUILDKIT=1 docker build \
+            --platform linux/amd64 \
+            --build-arg CARGO_BUILD_JOBS=4 \
+            --tag "$IMAGE" \
+            .
+          docker image inspect "$IMAGE" --format 'size: {{.Size}} bytes, arch: {{.Architecture}}'
+      # The image starts against a real Postgres and /health answers 200, with the dev template
+      # scene loaded in `enforce`; the Postgres 17 client that backups need is present. Containers
+      # and network have names unique to this run and publish not ports.
+      - name: Smoke (/health with Postgres)
+        run: |
+          docker network create "$SMOKE"
+          docker run -d --name "$SMOKE-pg" --network "$SMOKE" \
+            -e POSTGRES_USER=vitral -e POSTGRES_PASSWORD=vitral -e POSTGRES_DB=vitral \
+            pgvector/pgvector:pg17
+          for i in $(seq 1 60); do
+            docker exec "$SMOKE-pg" pg_isready -h 127.0.0.1 -U vitral -d vitral >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker create --name "$SMOKE-engine" --network "$SMOKE" \
+            -e DATABASE_URL="postgres://vitral:vitral@$SMOKE-pg:5432/vitral" \
+            -e VITRAL_ACCESS=enforce \
+            "$IMAGE"
+          # Copied in rather than bind-mounted: nothing of the runner's filesystem is shared.
+          docker cp templates/dev/scenes/. "$SMOKE-engine:/app/scenes/"
+          docker start "$SMOKE-engine"
+          for i in $(seq 1 120); do
+            if docker exec "$SMOKE-engine" curl -fsS http://127.0.0.1:8787/health; then
+              echo
+              docker exec "$SMOKE-engine" /usr/lib/postgresql/17/bin/pg_dump --version
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$SMOKE-engine"
+          exit 1
+      - name: Clean up (containers, network, image)
+        if: always()
+        run: |
+          docker rm -f -v "$SMOKE-engine" "$SMOKE-pg" 2>/dev/null || true
+          docker network rm "$SMOKE" 2>/dev/null || true
+          docker image rm -f "$IMAGE" 2>/dev/null || true
+          df -h .

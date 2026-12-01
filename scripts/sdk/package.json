@@ -1,0 +1,12 @@
+{
+  "name": "vitral-sdk-tools",
+  "private": true,
+  "description": "Build tools for the SDK packages (client/, client/auth, client/orgs, ui/auth-ui). Not a package.",
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3"
+  }
+}

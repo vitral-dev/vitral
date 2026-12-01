@@ -1,0 +1,189 @@
+// The engine's development admin routes: `POST /admin/deploy` and `POST /admin/codegen`.
+//
+// It uses `node:http` / `node:https`, not `fetch`: Node's `fetch` adds `Sec-Fetch-Mode: cors`, and
+// the engine refuses any request that looks like it comes from a browser (`Origin`,
+// `Sec-Fetch-Mode: cors|navigate`, a `Sec-Fetch-Site` other than `none`). Only the bearer token,
+// JSON headers and a CLI User-Agent are sent: no `Origin`, `Cookie` or `Referer`.
+import http from "node:http";
+import https from "node:https";
+
+import { VERSION } from "./version.ts";
+
+export interface HttpRequest {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export interface HttpResponse {
+  status: number;
+  text: string;
+}
+
+/** Sends one POST. Tests inject a fake one. */
+export type Transport = (request: HttpRequest) => Promise<HttpResponse>;
+
+export const nodeTransport: Transport = (request) =>
+  new Promise<HttpResponse>((resolvePromise, reject) => {
+    const url = new URL(request.url);
+    const send = url.protocol === "https:" ? https.request : http.request;
+    const req = send(url, { method: "POST", headers: request.headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("end", () =>
+        resolvePromise({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
+      );
+    });
+    req.on("error", reject);
+    req.end(request.body);
+  });
+
+export function userAgent(): string {
+  const runtime = typeof process.versions.bun === "string" ? `bun/${process.versions.bun}` : `node/${process.versions.node}`;
+  return `vitral-cli/${VERSION} ${runtime}`;
+}
+
+/** The headers of every request: bearer, JSON, a CLI User-Agent. Nothing a browser would add. */
+export function requestHeaders(token: string, body: string): Record<string, string> {
+  return {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json",
+    "content-length": String(Buffer.byteLength(body, "utf8")),
+    "user-agent": userAgent(),
+  };
+}
+
+export interface FunctionInfo {
+  name: string;
+  /** The unit that registered it. Always `"app"` for now. */
+  unit: string;
+  kind: string;
+  visibility: string;
+  access: string | null;
+}
+
+/** The project's own unit: the bundled scenes. The only unit the engine accepts for now. */
+export const APP_UNIT = "app";
+
+/** One unit of a deploy: a name and its scene script. */
+export interface DeployUnit {
+  name: string;
+  js: string;
+}
+
+/**
+ * The body of `POST /admin/deploy` and `POST /admin/codegen`: a list of units. The CLI sends the
+ * app unit alone (components are not supported yet). The engine refuses the old `{ js }` body.
+ */
+export function deployBody(js: string): { units: DeployUnit[] } {
+  return { units: [{ name: APP_UNIT, js }] };
+}
+
+/** A successful `POST /admin/deploy` or `POST /admin/codegen`. */
+export interface EngineResult {
+  sha256: string;
+  /** Set by a deploy; `null` for a codegen dry run. */
+  appliedAt: string | null;
+  dataModel: string;
+  api: string;
+  warnings: string[];
+  functions: FunctionInfo[];
+  tables: string[];
+}
+
+/** The engine answered with an error, or could not be reached (`status` 0). */
+export class EngineError extends Error {
+  override name = "EngineError";
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function hint(status: number, code: string, route: string): string | undefined {
+  if (status === 401) return "the engine rejected the admin token (check VITRAL_ADMIN_TOKEN or --token)";
+  if (status === 404) {
+    return `${route} not found: the engine needs VITRAL_ADMIN_TOKEN (16+ characters) set, and a version with this route`;
+  }
+  if (code === "push_mode_required") return "start the development engine with VITRAL_SCENES_SOURCE=push";
+  if (code === "deploy_in_progress") return "another deploy is running on this engine; save again or retry";
+  return undefined;
+}
+
+/** Turns a non-2xx answer into an `EngineError` with the engine's `code` and message. */
+export function errorFrom(status: number, text: string, route: string): EngineError {
+  let code = `http_${status}`;
+  let message = "";
+  try {
+    const body = JSON.parse(text) as unknown;
+    if (body !== null && typeof body === "object") {
+      const record = body as Record<string, unknown>;
+      if (typeof record.code === "string") code = record.code;
+      if (typeof record.message === "string") message = record.message;
+      else if (typeof record.error === "string") message = record.error;
+    }
+  } catch {
+    message = text.trim().slice(0, 2000);
+  }
+  const extra = hint(status, code, route);
+  if (message === "") message = extra ?? `HTTP ${status}`;
+  else if (extra !== undefined) message = `${message}\n${extra}`;
+  return new EngineError(status, code, message);
+}
+
+function parseResult(text: string, route: string): EngineResult {
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new EngineError(200, "bad_response", `${route}: the engine answered with something that is not JSON`);
+  }
+  if (body === null || typeof body !== "object" || typeof body.dataModel !== "string" || typeof body.api !== "string") {
+    throw new EngineError(200, "bad_response", `${route}: the answer has no dataModel/api (is the engine up to date?)`);
+  }
+  return {
+    sha256: typeof body.sha256 === "string" ? body.sha256 : "",
+    appliedAt: typeof body.appliedAt === "string" ? body.appliedAt : null,
+    dataModel: body.dataModel,
+    api: body.api,
+    warnings: Array.isArray(body.warnings) ? body.warnings.filter((w): w is string => typeof w === "string") : [],
+    functions: Array.isArray(body.functions) ? (body.functions as FunctionInfo[]) : [],
+    tables: Array.isArray(body.tables) ? body.tables.filter((t): t is string => typeof t === "string") : [],
+  };
+}
+
+export class EngineClient {
+  constructor(
+    readonly baseUrl: string,
+    private readonly token: string,
+    private readonly transport: Transport = nodeTransport,
+  ) {}
+
+  /** `POST /admin/deploy`: validate, reconcile, store and swap the bundle (as the app unit). */
+  deploy(js: string): Promise<EngineResult> {
+    return this.post("/admin/deploy", js);
+  }
+
+  /** `POST /admin/codegen`: validate the bundle (as the app unit) and return its types without applying it. */
+  codegen(js: string): Promise<EngineResult> {
+    return this.post("/admin/codegen", js);
+  }
+
+  private async post(route: string, js: string): Promise<EngineResult> {
+    const body = JSON.stringify(deployBody(js));
+    let res: HttpResponse;
+    try {
+      res = await this.transport({ url: `${this.baseUrl}${route}`, headers: requestHeaders(this.token, body), body });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new EngineError(0, "unreachable", `cannot reach the engine at ${this.baseUrl}: ${reason}`);
+    }
+    if (res.status < 200 || res.status > 299) throw errorFrom(res.status, res.text, route);
+    return parseResult(res.text, route);
+  }
+}

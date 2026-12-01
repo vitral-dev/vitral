@@ -1,0 +1,165 @@
+{
+  "common": {
+    "working": "Procesando…",
+    "or": "o"
+  },
+  "fields": {
+    "email": "Correo",
+    "password": "Contraseña",
+    "newPassword": "Contraseña nueva",
+    "name": "Nombre",
+    "code": "Código",
+    "backupCode": "Código de respaldo"
+  },
+  "password": {
+    "hint": "Al menos {min} caracteres."
+  },
+  "signIn": {
+    "title": "Iniciar sesión",
+    "submit": "Iniciar sesión",
+    "needAccount": "¿Necesitas una cuenta?",
+    "forgotPassword": "¿Olvidaste tu contraseña?"
+  },
+  "signUp": {
+    "title": "Crear una cuenta",
+    "submit": "Crear cuenta",
+    "haveAccount": "¿Ya tienes una cuenta?"
+  },
+  "verify": {
+    "title": "Revisa tu correo",
+    "bodyCode": "Si esta dirección puede registrarse, enviamos un código de {length} dígitos a {email}.",
+    "bodyLink": "Abre el enlace de verificación para terminar de crear la cuenta.",
+    "resend": "Enviar de nuevo el correo de verificación",
+    "resent": "Correo de verificación enviado.",
+    "submit": "Verificar",
+    "restart": "Usar otro correo"
+  },
+  "recovery": {
+    "title": "Restablece tu contraseña",
+    "body": "Escribe tu correo y te enviaremos cómo elegir una contraseña nueva.",
+    "submit": "Enviar",
+    "sent": "Si existe una cuenta con ese correo, enviamos el siguiente paso.",
+    "completeTitle": "Elige una contraseña nueva",
+    "completeBody": "Escribe el código de {length} dígitos del correo y tu contraseña nueva.",
+    "completeSubmit": "Cambiar contraseña",
+    "done": "Tu contraseña cambió. Inicia sesión con la nueva."
+  },
+  "emailSignIn": {
+    "magic": "Enviar un enlace de acceso",
+    "magicSent": "Si existe una cuenta con ese correo, el enlace de acceso va en camino.",
+    "otp": "Enviar un código de acceso",
+    "otpSent": "Si existe una cuenta con ese correo, enviamos un código de {length} dígitos.",
+    "otpSubmit": "Iniciar sesión",
+    "completing": "Iniciando sesión…",
+    "restart": "Usar otro correo"
+  },
+  "twoFactor": {
+    "title": "Código del autenticador",
+    "body": "Escribe el código de 6 dígitos de la aplicación de autenticación.",
+    "bodyBackup": "Escribe uno de tus códigos de respaldo. Cada uno sirve una vez.",
+    "useBackup": "Usar un código de respaldo",
+    "useTotp": "Usar la aplicación de autenticación",
+    "submit": "Confirmar"
+  },
+  "oauth": {
+    "google": "Continuar con Google",
+    "github": "Continuar con GitHub",
+    "completing": "Terminando el inicio de sesión…"
+  },
+  "signOut": {
+    "submit": "Cerrar sesión"
+  },
+  "errors": {
+    "invalid_credentials": "Ese correo o esa contraseña no es válido.",
+    "invalid_email": "Escribe un correo válido.",
+    "password_too_short": "La contraseña es demasiado corta.",
+    "password_too_long": "La contraseña es demasiado larga.",
+    "email_not_verified": "Verifica tu correo antes de iniciar sesión.",
+    "provider_email_unverified": "El proveedor no tiene verificado el correo de esa cuenta.",
+    "email_taken": "Ese correo ya está registrado.",
+    "account_conflict": "Esa cuenta ya está vinculada a otro usuario.",
+    "invalid_code": "Ese código no es válido.",
+    "expired": "La solicitud venció. Empieza de nuevo.",
+    "wrong_browser": "Abre el enlace en el navegador donde lo pediste, o pide uno nuevo.",
+    "oauth_failed": "El inicio de sesión con el proveedor no terminó. Inténtalo de nuevo.",
+    "rate_limited": "Demasiados intentos. Espera unos minutos y vuelve a intentarlo.",
+    "rate_limited_retry": "Demasiados intentos. Vuelve a intentarlo en {seconds} segundos.",
+    "account_disabled": "Esta cuenta está bloqueada.",
+    "session_limit": "Hay demasiadas sesiones abiertas. Cierra sesión en otro lugar y vuelve a intentarlo.",
+    "not_signed_in": "Tu sesión terminó. Inicia sesión de nuevo.",
+    "method_unavailable": "Este método de acceso no está disponible.",
+    "misconfigured": "El acceso no está bien configurado. Contacta a soporte.",
+    "network": "No se pudo conectar con el servidor. Revisa tu conexión y vuelve a intentarlo.",
+    "unknown": "Algo salió mal. Inténtalo de nuevo."
+  },
+  "orgs": {
+    "roles": {
+      "owner": "Propietario",
+      "admin": "Administrador",
+      "member": "Miembro"
+    },
+    "create": {
+      "title": "Crear una organización",
+      "name": "Nombre",
+      "slug": "Nombre en la URL",
+      "slugHint": "Minúsculas, números y guiones. Déjalo vacío para usar el nombre.",
+      "submit": "Crear organización",
+      "created": "Organización creada."
+    },
+    "invite": {
+      "title": "Invitar por correo",
+      "email": "Correo",
+      "role": "Rol",
+      "submit": "Enviar invitación",
+      "sent": "Invitación enviada."
+    },
+    "role": {
+      "label": "Rol",
+      "submit": "Cambiar rol",
+      "saved": "Rol actualizado."
+    },
+    "invitation": {
+      "title": "Invitación",
+      "body": "Acepta esta invitación para unirte a {org}.",
+      "role": "Rol: {role}",
+      "invitedBy": "Te invitó {name}.",
+      "accept": "Aceptar invitación",
+      "decline": "Rechazar",
+      "accepted": "Te uniste a {org}.",
+      "declined": "Invitación rechazada.",
+      "loading": "Cargando la invitación…",
+      "wrongAccount": "Esta invitación se envió a otro correo. Inicia sesión con esa cuenta para aceptarla."
+    },
+    "errors": {
+      "forbidden": "No tienes acceso a esta organización.",
+      "unauthenticated": "Inicia sesión para continuar.",
+      "user_required": "Inicia sesión con una cuenta de usuario para hacer esto.",
+      "invalid_name": "Escribe un nombre de hasta 100 caracteres.",
+      "invalid_slug": "Usa minúsculas, números y guiones sueltos (hasta 60).",
+      "invalid_email": "Escribe un correo válido.",
+      "invalid_role": "Elige un rol válido.",
+      "invalid_argument": "Algo de la solicitud no es válido.",
+      "slug_taken": "Ese nombre en la URL ya está en uso.",
+      "owner_required": "Solo un propietario puede dar o cambiar el rol de propietario.",
+      "last_owner": "Una organización necesita al menos un propietario.",
+      "already_member": "Esa persona ya es miembro.",
+      "already_owner": "Ese miembro ya es propietario.",
+      "not_member": "Esa persona no es miembro de esta organización.",
+      "use_leave": "Para quitarte a ti, sal de la organización.",
+      "invitation_pending": "Ya hay una invitación pendiente para ese correo.",
+      "too_many_invitations": "Hay demasiadas invitaciones pendientes. Cancela algunas primero.",
+      "too_many_resends": "Esta invitación se envió demasiadas veces.",
+      "invitation_invalid": "Este enlace de invitación no es válido.",
+      "invitation_expired": "Esta invitación venció. Pide una nueva.",
+      "invitation_used": "Esta invitación ya se usó.",
+      "email_mismatch": "Esta invitación se envió a otro correo.",
+      "email_unverified": "Verifica tu correo para aceptar esta invitación.",
+      "org_not_found": "Esta organización ya no existe.",
+      "org_too_large": "Esta organización es demasiado grande para borrarla aquí.",
+      "too_many_orgs": "Perteneces a demasiadas organizaciones.",
+      "misconfigured": "Las organizaciones no están bien configuradas en el servidor.",
+      "network": "Se perdió la conexión. Revisa si el cambio se aplicó y vuelve a intentarlo.",
+      "unknown": "Algo salió mal. Inténtalo de nuevo."
+    }
+  }
+}

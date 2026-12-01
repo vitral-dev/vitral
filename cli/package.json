@@ -1,0 +1,36 @@
+{
+  "name": "@vitral-dev/cli",
+  "private": true,
+  "version": "0.0.0",
+  "license": "MIT",
+  "description": "Vitral developer CLI: watch, bundle and push scene code to a development engine, and write its types.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitral-dev/vitral.git",
+    "directory": "cli"
+  },
+  "type": "module",
+  "bin": {
+    "vitral": "dist/vitral.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "5.9.3"
+  }
+}

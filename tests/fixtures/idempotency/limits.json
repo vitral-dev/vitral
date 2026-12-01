@@ -1,0 +1,12 @@
+{
+  "tenants": {
+    "slow": {
+      "mutationsPerSec": 0.0166666666667,
+      "mutationsBurst": 1
+    },
+    "qslow": {
+      "queriesPerSec": 0.0166666666667,
+      "queriesBurst": 1
+    }
+  }
+}

@@ -1,0 +1,209 @@
+# Scheduled backups and restore
+
+The engine backs up **the Postgres database and the files in `FILE_ROOT`** together, on a schedule,
+with retention, to a local directory and (optionally) to an S3-compatible bucket (R2, S3, MinIO,
+B2…). Each backup is verified when it finishes and touches the file watched by the `backup_stale`
+alert.
+
+## What is in a backup
+
+`vitral-YYYYMMDDTHHMMSSZ/` (UTC; `-0002`, `-0003`… if two land in the same second).
+
+| file | what it is |
+|---|---|
+| `db.dump` | `pg_dump --format=custom --no-owner` of **the whole database** (including `vector` and any other schema) when the engine uses `public`; otherwise only the engine's schema. Taken from an exported snapshot (`pg_export_snapshot`, `REPEATABLE READ READ ONLY`), so it is consistent even with concurrent writes. |
+| `files.zip` | all of `FILE_ROOT` except `incoming/` (half-finished uploads) and `.vitral-restore/` (restore staging and the tree kept from the previous restore), uncompressed. Files stored in a bucket (`s3:` rows) are not included. |
+| `manifest.json` | `format`, `name`, `createdAt`, `database`, `schema`, `engineVersion`; SHA-256 and size of each part; documents per table, a digest of all documents (from the same snapshot as the dump), `ready` files, last commit; `files.count` and `files.missing` |
+
+`pg_dump` includes the `auth_*` engine tables (sessions, refresh-token hashes, password PHC strings, verified emails, challenge hashes, signing-key ciphertext, rate-limit counters, auth audit). Those rows are hashes and ciphertext, plus email addresses and user ids. `vitral export` does not include those engine tables. If document rows use a reserved name, export fails and names them instead of leaving them out. See [auth-area.md](auth-area.md).
+
+The backup is written to `NAME.partial/`, verified there and only then renamed. A directory without
+`.partial` is complete and verified. One that fails verification is deleted and does not take a
+retention slot. Stale `.partial` directories older than 6 h are removed when pruning. In S3 the
+manifest is uploaded last: without a manifest the backup does not count.
+
+The database goes first and files second. A file uploaded between the two parts is an extra
+(harmless); one deleted and swept right in between is missing and counted in `files.missing` (the
+backup log says so).
+
+The `vitral env` variables travel **encrypted** inside the dump: restoring them requires the same
+`VITRAL_MASTER_KEY`. Keep it separately (a secrets manager), not next to the backup.
+
+## Configuration
+
+| variable | default | what it does |
+|---|---|---|
+| `VITRAL_BACKUP_CRON` | unset (no scheduled backups) | 5-field cron schedule, UTC. `0 9 * * *` = 3:00 a.m. in Monterrey (UTC−6). Requires `DATABASE_URL`. |
+| `VITRAL_BACKUP_DIR` | `./data/backups` (`/data/backups` in the image) | local backup directory (a volume separate from `FILE_ROOT`) |
+| `VITRAL_BACKUP_KEEP` | `7` | how many **complete** backups to keep (local and in S3; integer ≥ 1). A backup with missing files (`files.missing`) is kept only while it is newer than the KEEP-th complete one, so it never causes an older complete backup to be deleted |
+| `VITRAL_BACKUP_S3_BUCKET` | unset | when set, each backup is also uploaded to the bucket |
+| `VITRAL_BACKUP_S3_ENDPOINT` | — (required with a bucket) | `https://<account>.r2.cloudflarestorage.com`, `https://s3.us-east-1.amazonaws.com`, … (path-style; must be `http://` or `https://`) |
+| `VITRAL_BACKUP_S3_REGION` | `auto` | SigV4 signing region (`auto` for R2; the bucket's region on AWS) |
+| `VITRAL_BACKUP_S3_PREFIX` | `vitral/` | key prefix: `PREFIX/vitral-…/db.dump`. A trailing `/` is added; an empty value falls back to `vitral/`. |
+| `VITRAL_BACKUP_S3_ACCESS_KEY_ID`, `VITRAL_BACKUP_S3_SECRET_ACCESS_KEY` | — (required with a bucket) | credentials (scoped to that bucket) |
+| `VITRAL_PG_DUMP`, `VITRAL_PG_RESTORE` | `pg_dump`, `pg_restore` (in the image, `/usr/lib/postgresql/17/bin/…`) | binary paths (version 17, the server's version, or newer) |
+| `VITRAL_ALERT_BACKUP_FILE` | unset | a good backup writes `<createdAt RFC 3339>\n<name>\n` here; `backup_stale` checks the file's age (mtime) |
+
+The configuration is validated on every engine start-up: a malformed cron (it must have exactly 5
+fields), a half-configured S3 (`VITRAL_BACKUP_S3_BUCKET is set but X is missing`), a bad endpoint or
+`VITRAL_BACKUP_KEEP` that is not an integer ≥ 1 (`VITRAL_BACKUP_KEEP: must be an integer ≥ 1`) prevents the
+engine from starting.
+
+Only an engine **with the worker** (the normal server process) runs scheduled backups. With several
+replicas, only one takes each turn (`backup_runs`) and keeps it with a heartbeat every minute. If
+that replica dies mid-run (deploy, OOM), another one takes the turn over once the 10-minute lease
+expires (the scheduler checks every 5 minutes, so in practice 10–15 minutes after the last
+heartbeat). A turn missed because the engine was down runs at start-up if it was within the last
+24 h, so a restart at cron time does not skip the day's backup. A turn that failed is not
+repeated: `backup_stale` reports it. `backup_runs` rows older than 90 days are deleted.
+
+The order is: verified local backup, local pruning, upload to S3 and S3 pruning. If S3 fails, the
+local disk is still pruned and the alert file is not touched, so `backup_stale` fires (an error
+while pruning S3 is only logged). Each part is uploaded with a single PUT, up to 5 GiB per part in
+S3/R2. A larger part fails with a clear error before any upload (there is no multipart) and the
+local backup stays.
+
+The transaction that exports the snapshot runs without `statement_timeout` or
+`idle_in_transaction_session_timeout` (only that transaction), so a large database or a long
+`pg_dump` does not get cut off.
+
+## On a container platform
+
+1. The engine image needs `pg_dump`/`pg_restore` 17. The official image (`Dockerfile`) installs
+   `postgresql-client-17` from the PGDG repository (`apt.postgresql.org`). Without it the backup
+   fails and says so in the log.
+2. Mount a persistent volume for backups, e.g. `/data/backups`, separate from the `FILE_ROOT` one.
+3. Service variables:
+   ```
+   VITRAL_BACKUP_CRON=0 9 * * *
+   VITRAL_BACKUP_DIR=/data/backups
+   VITRAL_BACKUP_KEEP=7
+   VITRAL_ALERT_BACKUP_FILE=/data/backups/.last-ok
+   # optional, an off-server copy:
+   VITRAL_BACKUP_S3_BUCKET=vitral-backups
+   VITRAL_BACKUP_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+   VITRAL_BACKUP_S3_ACCESS_KEY_ID=…
+   VITRAL_BACKUP_S3_SECRET_ACCESS_KEY=…
+   ```
+4. A manual backup from the container's terminal: `vitral backup run`.
+5. Your platform's own Postgres backups can keep running; these ones also include the files and the
+   verification.
+
+## Commands
+
+With `DATABASE_URL`, `FILE_ROOT` and the variables above:
+
+```bash
+vitral backup run                         # one now (uploads/prunes like the scheduled one); prints its path
+vitral backup list                        # local and in S3
+vitral backup verify latest               # SHA-256 sums, pg_restore --list, ZIP
+vitral backup verify latest --restore-into postgres://…/scratch   # full test restore
+vitral backup restore latest --yes        # or a name / a path; --from-s3 downloads it first
+```
+
+`latest` is the newest local backup (by name) whose manifest matches its directory; with
+`--from-s3` it is the newest name in the bucket. Instead of `latest` you can pass a backup name or a
+path to a backup directory.
+
+Options:
+
+| option | commands | what it does |
+|---|---|---|
+| `--restore-into URL` | `verify` | test restore into another (empty) database |
+| `--from-s3` | `restore` | download the backup from S3 first |
+| `--yes` | `restore` | confirm the restore |
+| `--dir PATH` | all | use this directory instead of `VITRAL_BACKUP_DIR` |
+| `--no-s3` | all | ignore the S3 configuration (`run` skips the upload and S3 pruning; `list` shows only local backups) |
+
+An option used with the wrong command is an error (`--restore-into only goes with verify`,
+`--from-s3 only goes with restore`, `--yes only goes with restore`); an unknown one is
+`unknown option: --X`. `vitral backup run` does not use the `backup_runs` turn table.
+
+`verify` checks the SHA-256 sums, that `pg_restore --list` reads the dump and contains table data,
+and that the ZIP opens and has `files.count` entries. `verify --restore-into` also restores into
+another database (empty, with the `vector` extension available) and compares documents per table,
+the digest, the `ready` file count and the last commit with the manifest. The files go to a random
+temporary directory that is deleted at the end. Do this from time to time: a backup that was never
+restored is not tested.
+
+## Restoring
+
+1. **Stop the engine** (stop its container or service). Restoring with the engine running mixes writes.
+2. From a terminal with the same image and variables (on a container platform, a one-off container or
+   the stopped service's terminal):
+   ```bash
+   vitral backup restore latest --yes          # or --from-s3 latest if the server was lost
+   ```
+   - Without `--yes` it only prints what it would replace and stops. (With `--from-s3` the download
+     and its verification happen before that check.)
+   - It verifies the backup before touching anything. It checks that the target is the backup's:
+     the database in `DATABASE_URL` must have the same name as the one in the manifest, and the
+     schema must be the engine's.
+   - It extracts the files into `FILE_ROOT/.vitral-restore/restore-<timestamp>-<hex>` (inside
+     `FILE_ROOT`, so every later rename stays on that filesystem). If `FILE_ROOT` does not exist
+     yet, it is created. If extraction fails, a `FILE_ROOT` this restore just created is removed
+     and the previous contents are left as they were. An error during extraction or `pg_restore`
+     also removes that `restore-…` directory. A crash (the process dies), not an error, can leave
+     it behind: a full copy of the backup's files, or a partial one if the crash was during
+     extraction. The next restore warns and leaves it there. After you confirm the restore:
+     ```bash
+     rm -rf /data/files/.vitral-restore/restore-<timestamp>-<hex>
+     ```
+     If that was the only thing left under `.vitral-restore`, remove that directory too.
+   - `pg_restore --clean --if-exists --no-owner --no-privileges --single-transaction
+     --exit-on-error`: replaces every object in the backup. If anything fails, the database stays
+     as it was and the extracted files are deleted. `FILE_ROOT` is unchanged.
+   - It swaps the contents of `FILE_ROOT` for the extracted tree. `FILE_ROOT` itself is never
+     renamed or removed, so this works when that path is a mount point (a Docker named volume on
+     `/data/files`, as in `deploy/docker-compose.yml` and the steps in
+     [deployment.md](deployment.md)). Renaming the mount fails with "Device or resource busy", and
+     a staging directory next to it would be a different filesystem. Only `FILE_ROOT` itself may
+     be a mount point. A subdirectory such as `blobs/` on its own mount is not supported: the
+     swap fails cleanly and is undone. Each top-level entry except
+     `.vitral-restore` is renamed into
+     `FILE_ROOT/.vitral-restore/before-restore-<timestamp>-<hex>`, then each entry of the extracted
+     tree is renamed into `FILE_ROOT`. Afterwards `incoming/` exists and is empty, and the
+     `restore-…` directory is removed. The previous tree stays until you delete it (it is not
+     included in later backups):
+     ```bash
+     rm -rf /data/files/.vitral-restore/before-restore-<timestamp>-<hex>
+     ```
+     If that was the only thing left under `.vitral-restore`, remove that directory too. A
+     `before-restore-…` left by an earlier restore stays put; it is not mixed into the new one.
+     If `FILE_ROOT` did not exist, or held nothing besides `.vitral-restore`, there is no
+     `before-restore-…` directory.
+   - A crash or an error in the middle of that swap leaves `FILE_ROOT/.vitral-restore/SWAP`:
+     ```
+     phase: moving-aside
+     extracted: /data/files/.vitral-restore/restore-…
+     previous: /data/files/.vitral-restore/before-restore-…
+     ```
+     `moving-aside` means the old tree is moving into `previous`. A name still in `FILE_ROOT` (anything
+     except `.vitral-restore`) has not moved; a name already in `previous` has. If `previous` is
+     missing or still empty, the move has not started and `FILE_ROOT` still has the old files; the
+     new tree is complete in `extracted`. `moving-in` means that move finished and the extracted tree
+     is moving into `FILE_ROOT`. A name still in `extracted` has not moved; a name already in
+     `FILE_ROOT` has. If there was nothing to set aside, the phase is `moving-in` from the start and
+     `previous` is `-`. The error from a failed swap prints both paths. Another
+     `vitral backup restore` refuses to start while `SWAP` exists. The database is already the
+     restored one and is not rolled back.
+     To finish, delete `SWAP` and run `vitral backup restore` again on the same backup. That is
+     safe in every one of these states: whatever the interrupted swap left (the old tree, a partial
+     move, or the extracted copy) stays under `.vitral-restore`, and the new run extracts a fresh
+     tree and swaps it in. Do not move `extracted` entries up while old names such as `blobs/` or
+     `incoming/` are still in `FILE_ROOT`. `mv` into a directory that already exists nests the new
+     tree inside the old one (`blobs/blobs`), and deleting `SWAP` afterwards keeps that mixture.
+     To finish by hand instead: in `moving-aside`, first move every remaining `FILE_ROOT` entry
+     except `.vitral-restore` into `previous`. Then, in either phase, move each `extracted` entry
+     up into `FILE_ROOT` only when that destination name is absent, remove the empty `restore-…`
+     directory and delete `SWAP`.
+   - It measures documents, digest, `ready` files and last commit again and compares them with the
+     manifest. If they differ, it fails with the details. At that point the database and
+     `FILE_ROOT` have already been replaced; they are not rolled back.
+   - `--from-s3` downloads the backup into a `.partial` directory, verifies it and only then
+     replaces the local copy with the same name.
+3. Start the engine. Client subscriptions are re-created when they reconnect.
+
+For a new server: create the empty database (with `vector`), set the same variables (including
+`VITRAL_MASTER_KEY`), restore and start.
+

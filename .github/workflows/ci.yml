@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# All jobs run on GitHub-hosted ubuntu-latest. Do not add self-hosted runners: on a
+# public repository, pull requests from forks would execute untrusted code on our
+# servers. Do not add pull_request_target: it would run with the base repo's token
+# and secrets.
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # A container name unique per run and a dynamic host port. DATABASE_URL and
+      # VITRAL_TEST_PG go via $GITHUB_ENV.
+      PG_CONTAINER: vitral-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_TERM_COLOR: always
+      # not incremental cache and not debug info: every run builds from scratch, so incremental
+      # data is never reused, and debug info only makes compiling and linking slower.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # lld links the engine and V8 much faster than GNU ld.
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Temp files from tests go to the per-job temp dir the runner empties, not the shared /tmp.
+      - name: Per-job TMPDIR
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # Free unused hosted-runner toolchains before the build so lld has room.
+      # Tolerate missing paths.
+      - name: Free runner disk
+        run: |
+          df -h
+          for p in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$p" || true
+          done
+          df -h
+      # Postgres 17 + pgvector, as in docker-compose.yml (max_connections=300 cannot
+      # be passed to a service container, hence docker run).
+      - name: Postgres 17 + pgvector
+        run: |
+          docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true  # only a leftover with this same name
+          docker run -d --name "$PG_CONTAINER" --shm-size=1g -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=vitral -e POSTGRES_PASSWORD=vitral -e POSTGRES_DB=vitral \
+            pgvector/pgvector:pg17 postgres -c max_connections=300
+          PG_ADDR=$(docker port "$PG_CONTAINER" 5432/tcp | head -n1)
+          PG_PORT=${PG_ADDR##*:}
+          [ -n "$PG_PORT" ] || { echo "could not read the port of $PG_CONTAINER"; docker logs "$PG_CONTAINER"; exit 1; }
+          echo "DATABASE_URL=postgres://vitral:vitral@127.0.0.1:${PG_PORT}/vitral" >> "$GITHUB_ENV"
+          echo "VITRAL_TEST_PG=postgres://vitral:vitral@127.0.0.1:${PG_PORT}" >> "$GITHUB_ENV"
+          # The entrypoint first runs a temporary server on the socket only: go through TCP and retry.
+          for i in $(seq 1 60); do
+            docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -U vitral -d vitral \
+              -c 'create extension if not exists vector' && exit 0
+            sleep 1
+          done
+          docker logs "$PG_CONTAINER"; exit 1
+      # The backup tests run pg_dump and pg_restore, which must be the server's version (17).
+      - name: PostgreSQL 17 client
+        run: |
+          if ! grep -rqs apt.postgresql.org /etc/apt/sources.list /etc/apt/sources.list.d; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" |
+              sudo tee /etc/apt/sources.list.d/pgdg.list
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - name: lld
+        run: sudo apt-get install -y --no-install-recommends lld
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Do not restore target/: a stale debug cache plus a full
+          # all-targets link has been filling the runner and SIGBUS'ing ld.
+          cache-targets: false
+      - name: Build
+        run: |
+          ld.lld --version
+          cargo build --all-targets --locked
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      # The integration tests are a few binaries (tests/it, the tests/it_* groups and the files
+      # left in tests/ because they need their own process), not one per file: they link in
+      # parallel without filling the disk. Default test threads (one per core), as before.
+      - name: Test
+        run: |
+          cargo test --locked
+          df -h .
+          du -sh target 2>/dev/null || true
+      # The bun tests start `target/debug/vitral` (see client/test/spawn-engine.ts). The Build
+      # step already left it compiled; do not use `cargo run --quiet` here (it may relink after
+      # `cargo test` with no output and miss the 60s start timeout).
+      - uses: oven-sh/setup-bun@v2
+      - name: Client (bun test)
+        working-directory: client
+        run: bun test
+      - name: Data Browser (bun test)
+        working-directory: ui/data-browser
+        run: bun install --frozen-lockfile && bun test
+      - name: Auth UI (bun test)
+        working-directory: ui/auth-ui
+        run: bun install --frozen-lockfile && bun test
+      - name: Console core (bun test)
+        working-directory: ui/console-core
+        run: bun install --frozen-lockfile && bun test && bun run build
+      - name: Remove Postgres container
+        if: always()
+        run: docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true
+
+  # The client's unit tests and its type-level checks, without Rust or Postgres: a quick answer for
+  # client/ changes. The client tests that start the engine (vitral.test.ts, *integration.test.ts)
+  # run in the `rust` job's "Client (bun test)" step, which has Postgres and the vitral binary.
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Per-job TMPDIR
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@v2
+      - name: Unit tests (no engine)
+        working-directory: client
+        run: |
+          files=$(find . -name '*.test.ts' -not -path './node_modules/*' \
+            -not -name 'vitral.test.ts' -not -name '*integration.test.ts' | sort)
+          [ -n "$files" ] || { echo "no client unit tests found"; exit 1; }
+          bun test $files
+      # scripts/dev-identity.ts (docker-compose.dev.yml's guest tokens): signs, verifies, local only.
+      - name: Dev identity script
+        run: bun test scripts/dev-identity.test.ts
+      # The developer CLI (cli/, `vitral dev|deploy|codegen`): bundling, access lint, the deploy
+      # queue and the HTTP client, against fake engines (no engine, no Postgres), then strict tsc.
+      - name: Developer CLI (bun test, tsc)
+        working-directory: cli
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          ./node_modules/.bin/tsc -p tsconfig.json
+      # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts
+      # (scenes/vitral.d.ts types handler args).
+      - name: Types (tsc)
+        working-directory: client
+        run: |
+          bunx -p typescript@5.9.3 tsc -p tsconfig.types.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.scenes.json
+      # The SDK packages (client/, client/auth, client/orgs, ui/auth-ui): build dist/, npm pack,
+      # install the tarballs in a project under $TMPDIR, tsc over every entry and a plain Node ESM
+      # import of each. Then the developer CLI (cli/): its own build, npm pack, and a separate
+      # consumer that runs `vitral --help`, `--version` and a bundle from the tarball.
+      # Publishes nothing: the packages are private and 0.0.0 (scripts/sdk/README.md).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: SDK and CLI tarballs (build, pack, tsc, import, CLI smoke)
+        run: scripts/sdk/pack.sh

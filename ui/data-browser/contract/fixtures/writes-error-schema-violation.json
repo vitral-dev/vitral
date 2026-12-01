@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "schema_violation",
+    "message": "the document does not satisfy the schema: tenantId",
+    "path": "tenantId"
+  }
+}

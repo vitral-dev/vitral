@@ -1,0 +1,17 @@
+{
+  "about": "Better Auth scrypt vectors (salt:key). Dummy passwords, not real credentials. N=16384 r=16 p=1 dkLen=64; the salt is the UTF-8 bytes of the 32-character hex string; the password is NFKC-normalized first.",
+  "command": "python3 -c \"import hashlib,unicodedata; pw='<password>'; salt='<saltHex>'; print(salt+':'+hashlib.scrypt(unicodedata.normalize('NFKC',pw).encode(), salt=salt.encode(), n=16384, r=16, p=1, dklen=64, maxmem=64*1024*1024).hex())\"",
+  "vectors": [
+    {
+      "name": "ascii",
+      "password": "demo-import-key-1",
+      "hash": "5f1c0a7e93b24d6a8e0f2c41b7d39a60:ffc90c5004bc47625077855ae2b2432537c6b11b1128691596fde00638c4d891ba62bd3d45490a502a2e82a06dd00939be94e67b5d1e41d056d262ac6fff83ea"
+    },
+    {
+      "name": "nfkc",
+      "password": "demo-ﬁnal-key-2",
+      "normalized": "demo-final-key-2",
+      "hash": "a0b1c2d3e4f5061728394a5b6c7d8e9f:1559a1d59d7113d461fa6da69902f06ea42ab277cf471cc99e40b4c0af050dc64658adf90d953f882a67bd5b1f45d5dcc33bf886c322920ae3fbef39b8ee2472"
+    }
+  ]
+}

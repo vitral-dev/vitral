@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/vitral-dev/vitral/security/advisories/new
+    about: Please do not report security problems in public issues. See SECURITY.md.

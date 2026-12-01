@@ -1,0 +1,7 @@
+// React render tests. The DOM has to exist before React, react-dom, and
+// Testing Library are evaluated, so the cases load only after it is registered.
+import "./happy-dom";
+
+await import("./ui-cases");
+await import("./panel-cases");
+await import("./logs-cases");
