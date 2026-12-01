@@ -1,8 +1,8 @@
 # @vitral-dev/console
 
-The self-host console for one Vitral deployment. It is a small server plus a React UI: you sign in with the engine's admin token and get a data browser over your documents and a view of your function logs. The same package is meant to be imported by other hosts (such as the managed Vitral console), which add their own modules through the registry.
+The self-host console for one Vitral deployment. It is a small server plus a React UI: you sign in with the engine's admin token and get a data browser over your documents, a view of your function logs, and the scenes' environment variables. The same package is meant to be imported by other hosts (such as the managed Vitral console), which add their own modules through the registry.
 
-Today it ships two screens: the data browser (read and write, the home page) and logs (read-only). Schema, functions, environment, keys, SQL readers, auth admin, local backups, and metrics are reserved capability ids and land in later releases.
+Today it ships three screens: the data browser (read and write, the home page), logs (read-only), and env vars. Schema, functions, keys, SQL readers, auth admin, local backups, and metrics are reserved capability ids and land in later releases.
 
 License: AGPL-3.0-only (see the repository's `LICENSE`). The package is private and not published.
 
@@ -13,7 +13,7 @@ The admin token never reaches the browser after you paste it.
 1. You paste `VITRAL_ADMIN_TOKEN` on `/login`. The browser sends it once to the console server (`POST /api/session`).
 2. The console server checks it against the engine from the server side (`GET /admin/data/tables`, no browser headers).
 3. On success it sets an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie (`Secure` and `__Host-` in production). The cookie is the token sealed with AES-256-GCM under a key derived from `CONSOLE_SESSION_SECRET`. Page JavaScript cannot read it, and the token is not in any response body or HTML.
-4. The data browser and the logs page call same-origin paths (`/api/engine/admin/data/...`, `/api/engine/admin/logs`). The console server forwards an allowlist of engine routes (`OSS_ENGINE_ROUTES`) with `Authorization: Bearer <token>`. Everything else under `/api/engine` is 404 and never reaches the engine.
+4. The data browser, the logs page, and the env vars page call same-origin paths (`/api/engine/admin/data/...`, `/api/engine/admin/logs`, `/api/engine/admin/env`). The console server forwards an allowlist of engine routes (`OSS_ENGINE_ROUTES`) with `Authorization: Bearer <token>`. Everything else under `/api/engine` is 404 and never reaches the engine.
 
 The engine keeps refusing browser requests to `/admin/*`; the browser never calls it. Every `/api/*` request must carry the `X-Vitral-Console: 1` header and must not be a cross-site fetch. Sign-out clears the cookie and ends that session in the running process. Sessions last 8 hours by default. A rotated admin token ends every session on the next engine call, and a new `CONSOLE_SESSION_SECRET` ends them all at once. Failed sign-ins are limited per client address (10 per 5 minutes). The address is the TCP peer, unless the peer is a proxy listed in `CONSOLE_TRUSTED_PROXIES` (see "Behind a TLS proxy").
 
@@ -26,6 +26,18 @@ The engine keeps refusing browser requests to `/admin/*`; the browser never call
 - **Live**: follows new lines (`follow=1`, NDJSON) and appends them as they arrive. The engine shows a line about 2 seconds after it is written. Turning Live off, changing a filter, or leaving the page closes the stream. The page keeps the latest 5000 lines while following.
 
 The console server relays the follow as a stream: it is not buffered, the 30-second engine timeout covers only the wait for the engine's first answer, and the engine request ends when the browser disconnects. `src/host/main.ts` lifts Bun's idle timeout for that one request, because a quiet follow can send nothing for longer than that. Behind a reverse proxy, also make sure it does not buffer or time out long responses on `/api/engine/admin/logs`; the console sends `X-Accel-Buffering: no` on the follow.
+
+## Env vars
+
+`/env` manages the variables scenes read with `process.env` (see `docs/operations/env.md` at the repository root). It uses the engine's `/admin/env` routes through the console proxy, with the admin token from the session.
+
+- **List without values**: each variable shows its name, source, and last update (UTC). The list never carries values, and the page does not fetch them up front.
+- **Reveal**: *Reveal* reads one value (`GET /admin/env/{name}`) and shows it exactly, spaces and line breaks included; *Hide* drops it. A value lives only in the page's memory: never in the URL, `localStorage`, or `sessionStorage`. Refresh, a save, or a removal of that variable hides it again.
+- **Set**: *Save to table* writes a value to the engine's encrypted table (`PUT`). It creates the variable, replaces its table value, or overrides a container variable with the same name. *Edit* and *Override* fill in the name; the value is typed fresh.
+- **Remove from table**: deletes the table row (`DELETE`), after a confirmation. If a container variable has the same name, scenes see that value again. A container-only variable has no Remove: change it in the container's settings (`VITRAL_ENV_NAME`).
+- **Sources**: `container` (from `VITRAL_ENV_*`), `table` (set here or with `vitral env set`), and `table (overrides container)` (the table value wins).
+
+A change applies without restarting the engine, and every live subscription runs again. Engine errors are shown as the engine returned them (for example `no existe`, `no está en la tabla`, or `guardado; no se pudo aplicar en esta réplica`, which means the value was saved but this replica could not apply it yet). The console server relays these calls with `Cache-Control: no-store` and does not log request or response bodies.
 
 ## Run it with Docker Compose
 
@@ -107,11 +119,12 @@ The theme (dark by default, or light) is stored in a plain `vitral_console_theme
 | Entry | What it is |
 |---|---|
 | `./registry` | `createConsole`, `ConsoleModule`, `OSS_CAPABILITY_IDS`. Navigation and routes come from the registered modules. No React at runtime. |
-| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser` then `logs`). |
+| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser`, `logs`, then `env`). |
 | `./shell` | `ConsoleApp`, `Shell`, `LoginPage`, theme helpers, and `ConsoleRuntimeContext` for a host's own session handling. |
 | `./pages/data-browser` | `DataBrowserPage`, `dataBrowserModule`, and the proxy adapters for `@vitral-dev/data-browser`. |
 | `./pages/logs` | `LogsPage`, `logsModule`, and the logs client (`createLogsClient`). |
-| `./client` | Same-origin fetch helpers, the session client, the data browser adapters, and the logs client. |
+| `./pages/env` | `EnvPage`, `envModule`, and the env client (`createEnvClient`). |
+| `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, and the env client. |
 | `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
 | `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
 
@@ -141,7 +154,7 @@ The shell's self-host labels are props with defaults: `editionLabel` (sidebar fo
 
 ```sh
 bun install --frozen-lockfile
-bun test              # server, config, client, registry, logs proxy and follow, frontier, brand, React, panel, and host-process tests
+bun test              # server, config, client, registry, logs and env proxy, frontier, brand, React, panel, and host-process tests
 bun run typecheck     # strict TypeScript over this package
 bun run build         # typecheck, then bundle the UI into dist/
 ```

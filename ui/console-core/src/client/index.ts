@@ -15,3 +15,16 @@ export {
   parseLogsBody,
 } from "./logs";
 export type { FollowHandlers, LogEntry, LogLevel, LogsClient, LogsClientOptions, LogsErrorKind, LogsQuery } from "./logs";
+export {
+  createEnvClient,
+  ENV_NAME_MAX_LENGTH,
+  ENV_SOURCES,
+  ENV_VALUE_MAX_BYTES,
+  envVarPath,
+  EnvRequestError,
+  isTableSource,
+  isValidEnvName,
+  parseEnvList,
+  parseEnvValue,
+} from "./env";
+export type { EnvClient, EnvClientOptions, EnvErrorKind, EnvSource, EnvVarEntry, EnvVarValue } from "./env";
