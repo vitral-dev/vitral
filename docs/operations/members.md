@@ -28,8 +28,10 @@ The package (`components/members/`) ships this same file as its server entry, ge
 same. It deploys as the unit `members` (`GET /admin/functions` reports `unit: "members"` for its
 four functions). Its manifest lists the four function names in `legacyNames` (they keep their
 names), declares no other tables (the table is named like the namespace, `members`), and
-`conflicts: ["orgs"]`: a deploy that installs both is refused with `component_load_error`.
-Do not also keep a copy of `members.ts` in your scenes: the app may not declare the component's
+`conflicts: ["orgs"]`: once an `orgs` component exists, a project cannot install it together with
+this one (the deploy is refused with `component_load_error`). Today `orgs` is still copied as a
+scene (`scenes/orgs/orgs.ts`), and that copy is refused next to this component for another reason:
+it declares the `members` table, which belongs to the component. Do not also keep a copy of `members.ts` in your scenes: the app may not declare the component's
 functions or table. Copying the file into `SCENES_DIR` keeps working for now (`dir` mode has no
 components). See [components](admin.md#components) and
 [components/members/README.md](../../components/members/README.md).

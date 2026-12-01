@@ -21,6 +21,6 @@ export function buildServerEntry(): string {
   return SERVER_ENTRY;
 }
 
-if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (import.meta.main) {
   console.log(`built ${buildServerEntry()} (copy of scenes/members.ts)`);
 }

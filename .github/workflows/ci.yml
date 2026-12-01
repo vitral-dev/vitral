@@ -182,7 +182,9 @@ jobs:
       # The SDK packages (client/, client/auth, client/orgs, ui/auth-ui): build dist/, npm pack,
       # install the tarballs in a project under $TMPDIR, tsc over every entry and a plain Node ESM
       # import of each. Then the developer CLI (cli/): its own build, npm pack, and a separate
-      # consumer that runs `vitral --help`, `--version` and a bundle from the tarball.
+      # consumer that runs `vitral --help`, `--version` and a bundle from the tarball. Then the
+      # members component (components/members): generated server.ts, npm pack, an exact file list,
+      # and the CLI consumer type-checks it and bundles it through vitral.config.ts.
       # Publishes nothing: the packages are private and 0.0.0 (scripts/sdk/README.md).
       - uses: actions/setup-node@v4
         with:

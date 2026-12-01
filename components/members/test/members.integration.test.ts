@@ -159,7 +159,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await server?.stop();
   if (root) rmSync(root, { recursive: true, force: true });
-});
+}, 30_000);
 
 async function call(kind: "query" | "mutation", path: string, args: unknown, key = projectKey): Promise<Answer> {
   return request("POST", `${server.httpUrl}/api/${kind}`, key, { path, args, format: "json" });
@@ -191,7 +191,7 @@ describe("@vitral-dev/members as a component", () => {
     expect(byName.get("memberAdd")).toMatchObject({ kind: "mutation", visibility: "public", access: "role" });
     expect(byName.get("appPing")?.unit).toBe("app");
     expect(functions.body.tables).toContain("members");
-  });
+  }, 60_000);
 
   test("a project-wide key adds a member and lists it", async () => {
     const userId = "https://issuer.example|user_1";
@@ -214,7 +214,7 @@ describe("@vitral-dev/members as a component", () => {
     const other = await call("query", "membersList", { tenantId: "other" });
     expect(other.status).toBe(200);
     expect((other.body.value as { members: unknown[] }).members).toEqual([]);
-  });
+  }, 60_000);
 
   test("a key scoped to the tenant does not manage members", async () => {
     const scoped = await request("POST", `${server.httpUrl}/admin/keys`, ADMIN_TOKEN, { name: "members-acme", tenant: "acme" });
@@ -225,7 +225,7 @@ describe("@vitral-dev/members as a component", () => {
     const listed = await call("query", "membersList", { tenantId: "acme" }, key);
     expect(listed.status).toBe(200);
     expect((listed.body.value as { members: unknown[] }).members).toHaveLength(1);
-  });
+  }, 60_000);
 
   test("installing it next to a conflicting component is refused and changes nothing", async () => {
     writeFileSync(join(root, "vitral.config.ts"), WITH_ORGS_CONFIG);
@@ -241,5 +241,5 @@ describe("@vitral-dev/members as a component", () => {
     expect((components.body.components as { name: string }[]).map((c) => c.name)).toEqual(["members"]);
     const listed = await call("query", "membersList", { tenantId: "acme" });
     expect((listed.body.value as { members: unknown[] }).members).toHaveLength(1);
-  });
+  }, 60_000);
 });

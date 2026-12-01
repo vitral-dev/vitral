@@ -11,8 +11,8 @@ import { resolveComponent } from "../../../cli/src/project.ts";
 import { buildServerEntry, SERVER_ENTRY, SOURCE } from "../build.ts";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
-const pkg = JSON.parse(readFileSync(`${PACKAGE_DIR}/package.json`, "utf8")) as Record<string, unknown>;
-const manifest = JSON.parse(readFileSync(`${PACKAGE_DIR}/vitral.component.json`, "utf8")) as Record<string, unknown>;
+const pkg = JSON.parse(readFileSync(`${PACKAGE_DIR}package.json`, "utf8")) as Record<string, unknown>;
+const manifest = JSON.parse(readFileSync(`${PACKAGE_DIR}vitral.component.json`, "utf8")) as Record<string, unknown>;
 const LEGACY = ["memberAdd", "memberSetRole", "memberRemove", "membersList"];
 
 /** The same descriptor component.js builds, with `@vitral-dev/cli/config` taken from the sources. */
