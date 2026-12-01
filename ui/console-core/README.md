@@ -34,10 +34,10 @@ The console server relays the follow as a stream: it is not buffered, the 30-sec
 - **List without values**: each variable shows its name, source, and last update (UTC). The list never carries values, and the page does not fetch them up front.
 - **Reveal**: *Reveal* reads one value (`GET /admin/env/{name}`) and shows it exactly, spaces and line breaks included; *Hide* drops it. A value lives only in the page's memory: never in the URL, `localStorage`, or `sessionStorage`. Refresh, a save, or a removal of that variable hides it again.
 - **Set**: *Save to table* writes a value to the engine's encrypted table (`PUT`). It creates the variable, replaces its table value, or overrides a container variable with the same name. *Edit* and *Override* fill in the name; the value is typed fresh.
-- **Remove from table**: deletes the table row (`DELETE`), after a confirmation. If a container variable has the same name, scenes see that value again. A container-only variable has no Remove: change it in the container's settings (`VITRAL_ENV_NAME`).
+- **Remove from table**: deletes the table row (`DELETE`), after a confirmation. If a container variable has the same name, scenes see that value again. A container-only variable has no Remove: change it in the container's settings (`VITRAL_ENV_<NAME>`).
 - **Sources**: `container` (from `VITRAL_ENV_*`), `table` (set here or with `vitral env set`), and `table (overrides container)` (the table value wins).
 
-A change applies without restarting the engine, and every live subscription runs again. Engine errors are shown as the engine returned them (for example `no existe`, `no está en la tabla`, or `guardado; no se pudo aplicar en esta réplica`, which means the value was saved but this replica could not apply it yet). The console server relays these calls with `Cache-Control: no-store` and does not log request or response bodies.
+A change applies without restarting the engine, and every live subscription runs again. Engine errors are shown as the engine returned them (for example `does not exist`, `it is not in the table`, or `saved; could not be applied on this replica`, which means the value was saved but this replica could not apply it yet). The console server relays these calls with `Cache-Control: no-store` and does not log request or response bodies.
 
 ## Run it with Docker Compose
 

@@ -30,34 +30,41 @@ export function envEngine(options: { hang?: boolean } = {}) {
       });
     }
     const match = /^\/admin\/env\/([^/]+)$/.exec(url.pathname);
-    if (!match) return engineJson(404, { error: "no encontrado" });
+    // An unknown route or method gets the router's empty 404 / 405.
+    if (!match) return new Response(null, { status: 404 });
     if (options.hang) {
       return new Promise<Response>((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason)));
     }
     const name = decodeURIComponent(match[1] ?? "");
-    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) {
-      return engineJson(400, { error: `nombre de variable inválido: "${name}" (empieza con letra; solo letras, números y _; hasta 256)` });
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || name.length > 256) {
+      return engineJson(400, { error: `invalid variable name: ${JSON.stringify(name)} (must start with a letter; only letters, digits, and _; up to 256)` });
     }
     switch (request.method) {
       case "GET": {
         const row = table.get(name);
         const value = row?.value ?? container.get(name);
-        if (value === undefined) return engineJson(404, { error: "no existe" });
+        if (value === undefined) return engineJson(404, { error: "does not exist" });
         const source = row ? (container.has(name) ? "table (overrides container)" : "table") : "container";
         return engineJson(200, { name, value, source }, { "cache-control": "no-store" });
       }
       case "PUT": {
-        const body = (await request.json()) as { value?: unknown };
-        if (typeof body.value !== "string") return engineJson(400, { error: 'se espera {"value": string}' });
-        if (name === "BROKEN_REPLICA") return engineJson(500, { error: "guardado; no se pudo aplicar en esta réplica" });
+        let body: { value?: unknown } | null;
+        try {
+          body = (await request.json()) as { value?: unknown } | null;
+        } catch {
+          return engineJson(400, { error: "invalid JSON" });
+        }
+        if (typeof body?.value !== "string") return engineJson(400, { error: 'expected {"value": string}' });
+        if (new TextEncoder().encode(body.value).length > 8192) return engineJson(400, { error: `${name}: the value exceeds 8192 bytes` });
+        if (name === "BROKEN_REPLICA") return engineJson(500, { error: "saved; could not be applied on this replica" });
         table.set(name, { value: body.value, updatedAt: "2026-12-01T11:00:00+00:00" });
         return new Response(null, { status: 204 });
       }
       case "DELETE":
-        if (!table.delete(name)) return engineJson(404, { error: "no está en la tabla" });
+        if (!table.delete(name)) return engineJson(404, { error: "it is not in the table" });
         return new Response(null, { status: 204 });
     }
-    return engineJson(405, { error: "método no permitido" });
+    return new Response(null, { status: 405 });
   });
   return { ...engine, container, table };
 }

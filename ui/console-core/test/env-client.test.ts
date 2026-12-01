@@ -117,10 +117,10 @@ describe("env client", () => {
 
   test("errors keep the engine's text as returned", async () => {
     const cases: [Response, string, string | null][] = [
-      [json(404, { error: "no existe" }), "not_found", "no existe"],
-      [json(404, { error: "no está en la tabla" }), "not_found", "no está en la tabla"],
-      [json(400, { error: "API: el valor pasa de 8192 bytes" }), "bad_request", "API: el valor pasa de 8192 bytes"],
-      [json(500, { error: "guardado; no se pudo aplicar en esta réplica" }), "engine", "guardado; no se pudo aplicar en esta réplica"],
+      [json(404, { error: "does not exist" }), "not_found", "does not exist"],
+      [json(404, { error: "it is not in the table" }), "not_found", "it is not in the table"],
+      [json(400, { error: "API: the value exceeds 8192 bytes" }), "bad_request", "API: the value exceeds 8192 bytes"],
+      [json(500, { error: "saved; could not be applied on this replica" }), "engine", "saved; could not be applied on this replica"],
       [json(502, { error: { code: "internal", message: "The console cannot reach the engine." } }), "unreachable", "The console cannot reach the engine."],
       [json(401, { error: { code: "unauthorized", message: "The session ended. Sign in again." } }), "unauthorized", "The session ended. Sign in again."],
       [new Response("plain text", { status: 503 }), "engine", "plain text"],

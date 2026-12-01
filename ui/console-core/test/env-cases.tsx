@@ -42,7 +42,7 @@ function fakeClient(rows: EnvVarEntry[] = ROWS, failures: Failure = {}) {
       calls.get.push(name);
       if (failures.get) throw failures.get;
       const value = values.get(name);
-      if (value === undefined) throw new EnvRequestError("not_found", 404, "no existe");
+      if (value === undefined) throw new EnvRequestError("not_found", 404, "does not exist");
       return { name, value, source: rows.find((row) => row.name === name)?.source ?? "table" };
     },
     async set(name, value) {
@@ -256,17 +256,17 @@ describe("env vars page", () => {
   });
 
   test("engine errors are shown exactly as returned", async () => {
-    // Reveal: 404 `no existe`.
-    const reveal = fakeClient(ROWS, { get: new EnvRequestError("not_found", 404, "no existe") });
+    // Reveal: 404 `does not exist`.
+    const reveal = fakeClient(ROWS, { get: new EnvRequestError("not_found", 404, "does not exist") });
     renderEnv(reveal.client);
     await waitFor(() => expect(bodyRows()).toHaveLength(3));
     fireEvent.click(screen.getByRole("button", { name: "Reveal API_TOKEN" }));
     const revealAlert = await within(row("API_TOKEN")).findByRole("alert");
-    expect(revealAlert.querySelector("pre")?.textContent).toBe("no existe");
+    expect(revealAlert.querySelector("pre")?.textContent).toBe("does not exist");
     cleanup();
 
     // Set: 400 from the engine.
-    const tooBig = "API_TOKEN: el valor pasa de 8192 bytes";
+    const tooBig = "API_TOKEN: the value exceeds 8192 bytes";
     const set = fakeClient(ROWS, { set: new EnvRequestError("bad_request", 400, tooBig) });
     renderEnv(set.client);
     await waitFor(() => expect(bodyRows()).toHaveLength(3));
@@ -279,23 +279,23 @@ describe("env vars page", () => {
     cleanup();
 
     // Set: saved but not applied on this replica. The list is read again anyway.
-    const replica = fakeClient(ROWS, { set: new EnvRequestError("engine", 500, "guardado; no se pudo aplicar en esta réplica") });
+    const replica = fakeClient(ROWS, { set: new EnvRequestError("engine", 500, "saved; could not be applied on this replica") });
     renderEnv(replica.client);
     await waitFor(() => expect(bodyRows()).toHaveLength(3));
     setForm("API_TOKEN", "test-value");
-    expect((await screen.findByRole("alert")).querySelector("pre")?.textContent).toBe("guardado; no se pudo aplicar en esta réplica");
+    expect((await screen.findByRole("alert")).querySelector("pre")?.textContent).toBe("saved; could not be applied on this replica");
     await waitFor(() => expect(replica.calls.list).toBe(2));
     cleanup();
 
-    // Remove: 404 `no está en la tabla` (someone removed it first).
-    const remove = fakeClient(ROWS, { remove: new EnvRequestError("not_found", 404, "no está en la tabla") });
+    // Remove: 404 `it is not in the table` (someone removed it first).
+    const remove = fakeClient(ROWS, { remove: new EnvRequestError("not_found", 404, "it is not in the table") });
     renderEnv(remove.client);
     await waitFor(() => expect(bodyRows()).toHaveLength(3));
     fireEvent.click(screen.getByRole("button", { name: "Remove API_TOKEN from table" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     const removeAlert = await screen.findByRole("alert");
     expect(removeAlert.textContent).toContain("API_TOKEN was not removed.");
-    expect(removeAlert.querySelector("pre")?.textContent).toBe("no está en la tabla");
+    expect(removeAlert.querySelector("pre")?.textContent).toBe("it is not in the table");
   });
 
   test("empty and list error states", async () => {

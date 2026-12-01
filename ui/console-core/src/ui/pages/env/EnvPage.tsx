@@ -289,7 +289,7 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
         <p className="vc-env-empty">Loading…</p>
       ) : rows.length === 0 && listError === null ? (
         <p className="vc-env-empty">
-          No variables yet. Save one above, or set <code>VITRAL_ENV_NAME</code> in the container.
+          No variables yet. Save one above, or set <code>{"VITRAL_ENV_<NAME>"}</code> in the container.
         </p>
       ) : rows.length > 0 ? (
         <div className="vc-env-table-wrap">
@@ -443,7 +443,7 @@ function SourceLegend() {
         <span className="vc-env-source vc-env-source-container">container</span>
       </dt>
       <dd>
-        Set as <code>VITRAL_ENV_NAME</code> in the container. Change or remove it in your deployment settings; that restarts the container.
+        Set as <code>{"VITRAL_ENV_<NAME>"}</code> in the container. Change or remove it in your deployment settings; that restarts the container.
       </dd>
       <dt>
         <span className="vc-env-source vc-env-source-table">table</span>

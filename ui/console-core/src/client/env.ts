@@ -57,7 +57,7 @@ export type EnvErrorKind = "network" | "unauthorized" | "bad_request" | "not_fou
 
 /**
  * A failed env call. `detail` is the text the engine or the console server
- * returned, as returned (engine texts may be in Spanish, such as `no existe`).
+ * returned, as returned (for example `does not exist`).
  */
 export class EnvRequestError extends Error {
   constructor(
@@ -81,11 +81,11 @@ export interface EnvClientOptions {
 export interface EnvClient {
   /** Every variable the scenes see, by name. No values. */
   list(signal?: AbortSignal): Promise<EnvVarEntry[]>;
-  /** One value. Rejects with `not_found` (`no existe`) when it is not set. */
+  /** One value. Rejects with `not_found` (`does not exist`) when it is not set. */
   get(name: string, signal?: AbortSignal): Promise<EnvVarValue>;
   /** Write `value` to the table: creates the variable or overrides a container one. */
   set(name: string, value: string): Promise<void>;
-  /** Delete the table row. Rejects with `not_found` (`no está en la tabla`) for a container-only variable. */
+  /** Delete the table row. Rejects with `not_found` (`it is not in the table`) for a container-only variable. */
   remove(name: string): Promise<void>;
 }
 

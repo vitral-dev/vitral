@@ -98,11 +98,11 @@ describe("env routes through the proxy", () => {
     const bad = await app.fetch(apiRequest("/api/engine/admin/env/bad%20name", { cookie }));
     expect(engine.requests.at(-1)?.url).toBe(`${ENGINE_URL}/admin/env/bad%20name`);
     expect(bad.status).toBe(400);
-    expect((await bad.json()).error).toContain("nombre de variable inválido");
+    expect((await bad.json()).error).toContain("invalid variable name");
 
     const missing = await app.fetch(apiRequest("/api/engine/admin/env/NOPE", { cookie }));
     expect(missing.status).toBe(404);
-    expect(await missing.json()).toEqual({ error: "no existe" });
+    expect(await missing.json()).toEqual({ error: "does not exist" });
   });
 
   test("put forwards the JSON body unchanged and a 204 passes through", async () => {
@@ -124,10 +124,10 @@ describe("env routes through the proxy", () => {
 
     const partly = await app.fetch(apiRequest("/api/engine/admin/env/BROKEN_REPLICA", { method: "PUT", body, cookie }));
     expect(partly.status).toBe(500);
-    expect(await partly.json()).toEqual({ error: "guardado; no se pudo aplicar en esta réplica" });
+    expect(await partly.json()).toEqual({ error: "saved; could not be applied on this replica" });
   });
 
-  test("delete passes a 204 and the engine's 404 `no está en la tabla` through", async () => {
+  test("delete passes a 204 and the engine's 404 `it is not in the table` through", async () => {
     const { app, engine } = testServer(envEngine());
     const cookie = await signIn(app);
     const removed = await app.fetch(apiRequest("/api/engine/admin/env/API_TOKEN", { method: "DELETE", cookie, headers: BROWSER_HEADERS }));
@@ -139,7 +139,7 @@ describe("env routes through the proxy", () => {
     const containerOnly = await app.fetch(apiRequest("/api/engine/admin/env/REGION", { method: "DELETE", cookie }));
     expect(containerOnly.status).toBe(404);
     expect(containerOnly.headers.get("cache-control")).toBe("no-store");
-    expect(await containerOnly.json()).toEqual({ error: "no está en la tabla" });
+    expect(await containerOnly.json()).toEqual({ error: "it is not in the table" });
   });
 
   test("only the documented methods are allowed", async () => {
@@ -161,7 +161,7 @@ describe("env routes through the proxy", () => {
     expect(engine.requests.length).toBe(before);
   });
 
-  test("a PUT body over 1 MiB is refused locally; a larger-than-default one is forwarded", async () => {
+  test("a PUT body over 1 MiB is refused locally; a larger-than-default one is forwarded and the engine decides", async () => {
     const { app, engine } = testServer(envEngine());
     const cookie = await signIn(app);
     const before = engine.requests.length;
@@ -171,11 +171,14 @@ describe("env routes through the proxy", () => {
     expect((await refused.json()).error.code).toBe("invalid_request");
     expect(engine.requests.length).toBe(before);
 
-    // 100 KiB is above the proxy's 64 KiB default but within the route's 1 MiB: the engine decides.
+    // 100 KiB is above the proxy's 64 KiB default but within the route's 1 MiB: the engine decides
+    // (here it refuses, since a value is capped at 8 KiB, and its 400 comes back as is).
     const large = JSON.stringify({ value: "x".repeat(100 * 1024) });
     const forwarded = await app.fetch(apiRequest("/api/engine/admin/env/BIG", { method: "PUT", body: large, cookie }));
-    expect(forwarded.status).toBe(204);
     expect(engine.requests.length).toBe(before + 1);
+    expect(engine.requests.at(-1)?.body).toBe(large);
+    expect(forwarded.status).toBe(400);
+    expect(await forwarded.json()).toEqual({ error: "BIG: the value exceeds 8192 bytes" });
   });
 
   test("other admin routes and unsafe names stay 404 and never reach the engine", async () => {
