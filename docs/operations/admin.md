@@ -121,12 +121,14 @@ Body: a list of **units**, each a name and a script (up to 8 MiB of JSON):
 { "units": [{ "name": "app", "js": "<bundle>" }] }
 ```
 
-With components, each component is one more unit with its manifest (see
-[Components](#components)):
+With components, each component is one more unit with its manifest and, optionally, its install
+`options` (see [Components](#components)):
 
 ```json
 { "units": [
-  { "name": "orgs", "js": "<bundle>", "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" } },
+  { "name": "orgs", "js": "<bundle>",
+    "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" },
+    "options": { "hooks": { "sendInvitation": "mail:sendInvitation" } } },
   { "name": "app", "js": "<bundle>" }
 ] }
 ```
@@ -135,14 +137,17 @@ The rules:
 
 - `units` is required and must be an array. An empty array is **400** `bad_request`.
 - Each unit is an object with a string `name` and a string `js`; anything else is **400**
-  `bad_request`. Other properties of a unit (besides `manifest`) are ignored and not stored.
-- Exactly one unit is named `app` (the project's own scenes) and it has no `manifest`, not even
-  `null`. A missing `app` unit, a second one, a manifest on it, or the same unit name twice is
-  **400** `bad_request`.
+  `bad_request`. Other properties of a unit (besides `manifest` and `options`) are ignored and not
+  stored.
+- Exactly one unit is named `app` (the project's own scenes) and it has no `manifest` and no
+  `options`, not even `null`. A missing `app` unit, a second one, a manifest or options on it, or
+  the same unit name twice is **400** `bad_request`.
 - Every other unit is a component: its name is a valid component name (otherwise **400**
   `bad_request`) and it carries a `manifest` object that passes the manifest rules (otherwise
-  **400** `invalid_manifest`). Nothing is evaluated or stored in any of these cases, and they do
-  not count as a failed deploy.
+  **400** `invalid_manifest`). Its `options`, if present, must be a JSON object of at most 64 KiB
+  of compact JSON, with the same NUL and integer rules as a manifest (otherwise **400**
+  `bad_request`; see [Options and hooks](#options-and-hooks)). Nothing is evaluated or stored in
+  any of these cases, and they do not count as a failed deploy.
 - A body with top-level `js` (`{"js": "<bundle>"}`) is refused with **400** `bad_request` and a
   message that names the new shape. There is no fallback for it.
 
@@ -156,11 +161,12 @@ pushes.
 The bundle hash (`sha256` in the answers and in `scene_bundles`) is the SHA-256, lowercase hex, of
 a canonical encoding of the units list: compact JSON (no whitespace) of the array in order, each
 unit an object with its keys in lexicographic order (`js` and `name` for the app; `js`,
-`manifest` and `name` for a component), strings escaped as `JSON.stringify` writes them. The
-manifest is encoded with its object keys sorted at every level; integers are written as
-`JSON.stringify` writes them. For the app unit alone that is `[{"js":"<bundle>","name":"app"}]`.
-It covers every unit and every manifest, so adding a component, or a new manifest version, changes
-it even when the app JS does not. The row also keeps the app unit's script in `js`.
+`manifest`, `name` and, only when the unit has them, `options` for a component), strings escaped
+as `JSON.stringify` writes them. The manifest and the options are encoded with their object keys
+sorted at every level; integers are written as `JSON.stringify` writes them. For the app unit
+alone that is `[{"js":"<bundle>","name":"app"}]`. It covers every unit, every manifest and every
+unit's options, so adding a component, a new manifest version, or binding a hook to another
+function changes it even when the app JS does not. The row also keeps the app unit's script in `js`.
 
 What the engine does, in order:
 
@@ -214,7 +220,7 @@ store the bundle is **500** `store_failed` and leaves the old code running.
 
 | code | status | when |
 |---|---|---|
-| `bad_request` | 400 | the body or the units list is malformed (see the rules above) |
+| `bad_request` | 400 | the body or the units list is malformed, including a unit's `options` (see the rules above) |
 | `invalid_manifest` | 400 | a component's manifest does not pass the manifest rules |
 | `bundle_too_large` | 413 | the body or the JS of all units is over its limit |
 | `push_mode_required` | 409 | the engine runs in `dir` mode |
@@ -295,11 +301,13 @@ start-up); a refused request (wrong mode, a deploy already running) does not cou
 
 ## Components
 
-A component is a package that ships its own unit next to the app: its scenes and a manifest
-(`vitral.component.json`). Components are packaging and **load-time** checks only. Nothing is
-enforced at run time: once loaded, a function of any unit can read and write any table, every
-unit sees the same `process.env`, the access gate is unchanged, and `hooks`, `exports` and `load`
-are stored but not acted on. Components arrive only through a push-mode deploy; `SCENES_DIR` is
+A component is a package that ships its own unit next to the app: its scenes, a manifest
+(`vitral.component.json`) and the install `options` the project chose. Components are packaging
+and **load-time** checks only. Nothing is enforced at run time: once loaded, a function of any
+unit can read and write any table, every unit sees the same `process.env`, the access gate is
+unchanged, hook bindings are checked at load but the component still calls the bound name
+itself (nothing stops it from calling another one), and `exports` and `load` are stored but not
+acted on. Components arrive only through a push-mode deploy; `SCENES_DIR` is
 always the `app` unit alone. The npm CLI does not install components yet.
 
 ### The manifest
@@ -319,7 +327,10 @@ always the `app` unit alone. The npm CLI does not install components yet.
   ],
   "exports": ["cf:trigger", { "name": "cf:fetch", "tenant": "caller" }],
   "load": ["defineAutomation"],
-  "hooks": [],
+  "hooks": [
+    { "name": "onRunFailed", "kind": "internalMutation", "optional": true,
+      "args": { "tenantId": "string", "runId": "string", "error": "string?" } }
+  ],
   "conflicts": [],
   "tables": { "cf_connections": "hidden" },
   "legacyNames": []
@@ -335,7 +346,8 @@ always the `app` unit alone. The npm CLI does not install components yet.
 | `engine.requires` | optional list of capabilities the engine must announce (`GET /admin/components` lists them; today only `components-v1`) |
 | `env` | optional list of `{ "name" \| "pattern", "required"?, "secret"? }`. A pattern has exactly one `*`, after its first character. `required` applies only to an exact name |
 | `exports` | optional list of function names (a string, or an object with `name`) in the namespace or in `legacyNames` |
-| `load`, `hooks` | optional; stored only |
+| `load` | optional list of names; stored only |
+| `hooks` | optional list of hook declarations `{ "name", "kind", "optional"?, "args"? }` (see [Options and hooks](#options-and-hooks)). A list of bare names is `invalid_manifest` |
 | `conflicts` | optional list of component names that cannot be installed next to this one |
 | `tables` | optional map of table name to `"shared"` (a table outside the prefix that the component declares, such as `members`) or `"hidden"` (one of its own tables; stored only for now) |
 | `legacyNames` | optional list of exact function names the component may declare outside `<ns>:` (for example `memberAdd`) |
@@ -346,6 +358,49 @@ the engine to understand something new says so in `engine.requires`. Anywhere in
 is not an integer (`1.5`, `1e2`) is `invalid_manifest`: Postgres cannot store the first, and it
 rewrites the second, which would change the bundle hash after a restart. A unit's `js` with NUL
 is `bad_request`.
+
+### Options and hooks
+
+A component unit may carry `options`: a JSON object with the project's install choices for that
+component (what `orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })` will produce in
+`vitral.config.ts`). It is stored with the unit in `scene_bundles.units`, is part of the bundle
+hash, and `GET /admin/components` returns it as sent. **Options are not for secrets**: they are
+stored in clear and listed to anyone with the admin token. Put a secret in an `env` variable the
+manifest declares (`vitral env set`). The engine reads one key of `options`, `hooks`; other keys
+are stored and returned only.
+
+A **hook** is a function of the app that the component calls (by scheduling it, or with
+`ctx.runMutation`). The manifest declares each one:
+
+| key | rule |
+|---|---|
+| `name` | required; a letter, then letters, digits or `_`, up to 64; unique in the manifest |
+| `kind` | required: `internalAction` or `internalMutation`, the class of the app function. `internalQuery` is `invalid_manifest`: nothing can call an internal query yet, so such a hook could never run |
+| `optional` | optional boolean (default `false`): an optional hook may stay unbound |
+| `args` | optional map of field name to the type the component sends: `string`, `number`, `boolean` or `any`, with a `?` suffix when the field may be absent or `null`. `any` is any value except `null` |
+
+The install binds each hook in `options.hooks`, a map of hook name to the name of an app function
+(`{ "sendInvitation": "mail:sendInvitation" }`). The binding replaces the old pattern of the app
+registering a function inside the component's namespace (`orgs:sendInvitation`), which the
+namespace rules now reject. `options.hooks` absent or `null` binds nothing (every hook is
+unbound). The engine checks bindings at load only: it does not yet hand `options` to the
+component's code at run time, nor route a call through the binding. At load (**400**
+`component_load_error`, nothing changed):
+
+- every key of `options.hooks` must be a hook the manifest declares (a typo is an error);
+- every hook that is not `optional` must be bound (an optional one may be absent or `null`);
+- a binding must be a non-empty string naming a function the **app** unit declares: not an
+  `httpAction` route, not a migration function, and nothing in a component's namespace, the
+  component's own included (its `<ns>:` functions and its `legacyNames`);
+- the function must be of the hook's `kind` (an `internalAction` hook cannot be bound to a public
+  `action`, an `internalMutation` or an `httpAction`);
+- its `args` must accept every call the hook makes, as the engine validates arguments when the
+  call is scheduled or run: each field the hook sends must be declared by the function, and its
+  validator must accept every value of that type (`v.any()` accepts all; `v.optional(x)` what `x`
+  does; a union what one of its members accepts whole; `v.id(…)` refuses `""` and `v.int64()`
+  refuses fractions, so neither accepts every `string` / `number`); a field the hook marks with
+  `?` must be `v.optional(…)` in the function; and every other argument of the function must be
+  `v.optional(…)`, because the hook does not send it.
 
 ### Load-time rules
 
@@ -372,11 +427,17 @@ and migration, and rejects the deploy (**400** `component_load_error`, nothing c
   mode, if the stored bundle stops passing these rules (for example a required variable was
   unset), the next start boots with no functions, the app's included, until it is fixed and
   redeployed;
-- `engine.requires` names a capability this engine does not announce.
+- `engine.requires` names a capability this engine does not announce;
+- a hook is unbound, bound to something that is not an app function of its kind, or bound to a
+  function whose `args` do not accept what the hook sends; or `options.hooks` binds a hook the
+  manifest does not declare (see [Options and hooks](#options-and-hooks)). These run after the
+  namespace rules, so a deploy reports them once the namespaces are clean.
 
 The message lists each finding with the unit, the declaration and the rule, for example
 `unit "cf": function "listRuns" is outside its namespace (component functions are named
-"cf:<name>" or listed in legacyNames)`.
+"cf:<name>" or listed in legacyNames)` or `unit "orgs": hook "sendInvitation" is bound to
+"mail:send", whose args do not accept what the hook sends: it requires "orgName", which the hook
+does not send`.
 
 ### `GET /admin/components`
 
@@ -392,17 +453,27 @@ Same auth as `GET /admin/functions`; works in both modes (in `dir` mode the list
       { "name": "CF_ENCRYPTION_KEY", "required": true, "secret": true, "set": true },
       { "pattern": "CF_*_CLIENT_SECRET", "required": false, "secret": true, "set": false }
     ],
-    "exports": ["cf:trigger"], "load": [], "hooks": [], "conflicts": [],
+    "exports": ["cf:trigger"], "load": [], "conflicts": [],
+    "hooks": [
+      { "name": "onRunFailed", "kind": "internalMutation", "optional": true,
+        "args": { "tenantId": "string", "runId": "string", "error": "string?" },
+        "target": "alerts:runFailed" }
+    ],
     "tables": { "cf_connections": "hidden" }, "legacyNames": [],
+    "options": { "hooks": { "onRunFailed": "alerts:runFailed" } },
     "installedAt": "2026-12-01T18:04:05.123+00:00", "updatedAt": "2026-12-01T18:04:05.123+00:00"
   }],
   "capabilities": ["components-v1"]
 }
 ```
 
-The list is the components of the live bundle, in deploy order. `set` says whether the variable
-exists (for a pattern, whether any variable matches); values are never returned. `installedAt` and
-`updatedAt` come from the `components` table, which a successful deploy rewrites in the same
-transaction as the stored bundle: a component keeps its install time across deploys, its update
-time moves when its manifest changes, and a component that leaves the bundle loses its row. If
+The list is the components of the live bundle, in deploy order. Each hook carries the app
+function its unit's `options.hooks` binds it to (`target`, `null` for an optional hook left
+unbound, including when `options.hooks` is absent or `null`). `options` is the unit's options as
+sent, or `null` when the unit had none. `set` says whether the variable exists (for a pattern,
+whether any variable matches); values are never returned. `installedAt` and `updatedAt` come from
+the `components` table, which a successful deploy rewrites in the same transaction as the stored
+bundle: a component keeps its install time across deploys, its update time moves when its
+manifest changes (not when only its options change), and a component that leaves the bundle
+loses its row. If
 that table cannot be read the answer is **500** `{"error": "internal error", "code": "internal"}`.
