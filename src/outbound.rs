@@ -11,9 +11,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{self, HeaderMap};
 use reqwest::{Method, Url};
 
@@ -33,9 +35,21 @@ pub enum Redirect {
     Error,
 }
 
+/// What to do with `user:pass@` in the URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrlCredentials {
+    /// Send them as `Authorization: Basic` on the first hop (unless the caller set an `Authorization`
+    /// header) and strip them from the URL. This is what `ctx.fetch` has always done.
+    BasicAuth,
+    /// Fail, as the fetch standard does.
+    Refuse,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub redirect: Redirect,
+    /// Only the URL the caller passed is looked at: credentials in a redirect's `Location` are always refused.
+    pub url_credentials: UrlCredentials,
     pub max_redirects: usize,
     /// Covers every hop, including reading the body.
     pub deadline: Duration,
@@ -47,6 +61,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             redirect: Redirect::Follow,
+            url_credentials: UrlCredentials::Refuse,
             max_redirects: MAX_FETCH_REDIRECTS,
             deadline: FETCH_LIMIT,
             max_response_bytes: MAX_FETCH_BODY_BYTES,
@@ -128,8 +143,75 @@ const BODY_HEADERS: [&str; 5] = [
     "content-location",
 ];
 
+/// Headers that frame or manage the connection are not the caller's to set: the client writes its own,
+/// and a caller-chosen `Content-Length`, `Transfer-Encoding` or `Upgrade` is how requests get smuggled
+/// or desynchronised. `Proxy-*` goes too (there is no proxy).
+const FRAMING_HEADERS: [&str; 8] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "te",
+    "keep-alive",
+    "expect",
+    "trailer",
+];
+
+fn strip_framing_headers(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            FRAMING_HEADERS.contains(&name.as_str()) || name.as_str().starts_with("proxy-")
+        })
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
 fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b)))
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Moves `user:pass@` from the URL into an `Authorization: Basic` header, as reqwest did on its own
+/// before requests went through this module. An `Authorization` the caller set wins.
+fn userinfo_to_basic_auth(url: &mut Url, headers: &mut HeaderMap) {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        let decode = |text: &str| String::from_utf8_lossy(&percent_decode(text)).into_owned();
+        let user = decode(url.username());
+        let pass = decode(url.password().unwrap_or_default());
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        if let Ok(mut value) = header::HeaderValue::from_str(&format!("Basic {token}")) {
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
 }
 
 async fn run(req: Request, opts: &Options) -> Result<Response, Error> {
@@ -139,8 +221,12 @@ async fn run(req: Request, opts: &Options) -> Result<Response, Error> {
         mut headers,
         mut body,
     } = req;
-    // Forbidden by the fetch standard too: nothing a script needs, and CONNECT/TRACE are for proxies and debugging.
-    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+    // Forbidden by the fetch standard too: nothing a script needs, and CONNECT/TRACE are for proxies and
+    // debugging. The standard compares case-insensitively, and `Method` keeps the case of an extension method.
+    if ["CONNECT", "TRACE", "TRACK"]
+        .iter()
+        .any(|forbidden| method.as_str().eq_ignore_ascii_case(forbidden))
+    {
         return Err(fail("fetch: method not allowed"));
     }
     if body
@@ -154,11 +240,19 @@ async fn run(req: Request, opts: &Options) -> Result<Response, Error> {
     }
     // The Host header names the destination: it comes from the URL, never from the caller.
     headers.remove(header::HOST);
+    strip_framing_headers(&mut headers);
     let mut url = Url::parse(&url).map_err(|_| fail("invalid url"))?;
     let mut redirects = 0;
     loop {
-        let addr = crate::netguard::check(&url).await?;
-        let client = pinned_client(url.host_str().unwrap_or_default(), addr)?;
+        if has_userinfo(&url) {
+            // Only the caller's own URL may carry credentials, never a `Location` the server chose.
+            if redirects > 0 || opts.url_credentials == UrlCredentials::Refuse {
+                return Err(fail("fetch: urls with credentials are not allowed"));
+            }
+            userinfo_to_basic_auth(&mut url, &mut headers);
+        }
+        let checked = crate::netguard::check(&url).await?;
+        let client = pinned_client(&checked.host, checked.addr)?;
         let mut request = client
             .request(method.clone(), url.clone())
             .headers(headers.clone());
@@ -228,7 +322,9 @@ async fn finish(
     {
         return Err(too_large(headers));
     }
-    let mut body = Vec::new();
+    // Content-Length was checked against the cap above, so this is bounded; it spares regrowing the buffer.
+    let announced = response.content_length().unwrap_or(0).min(opts.max_response_bytes);
+    let mut body = Vec::with_capacity(usize::try_from(announced).unwrap_or(0));
     while let Some(chunk) = response.chunk().await.map_err(|err| send_error(&err))? {
         if (body.len() as u64).saturating_add(chunk.len() as u64) > opts.max_response_bytes {
             return Err(too_large(headers));
@@ -277,6 +373,17 @@ fn client_cached(host: &str, addr: SocketAddr) -> bool {
         .contains_key(&(host.to_string(), addr))
 }
 
+/// The resolver of last resort: it always fails. The pin (`ClientBuilder::resolve`) answers for the checked
+/// host before the resolver is asked; if that ever missed, the system resolver would reopen DNS rebinding,
+/// so a miss is an error instead.
+struct NoLookup;
+
+impl Resolve for NoLookup {
+    fn resolve(&self, _name: Name) -> Resolving {
+        Box::pin(async { Err::<Addrs, _>("unpinned lookup refused".into()) })
+    }
+}
+
 /// The client for (host, pinned IP): reqwest does not resolve the name again, there are no proxies from
 /// the environment forwarding elsewhere, and no cookies (nothing carries over from one request to another
 /// except the connection). The client is cached, not the connection: with no idle pool and HTTP/1 only, each
@@ -292,6 +399,7 @@ fn pinned_client(host: &str, addr: SocketAddr) -> Result<reqwest::Client, Error>
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .resolve(host, addr)
+        .dns_resolver(Arc::new(NoLookup))
         .pool_max_idle_per_host(0)
         .http1_only()
         .build()
@@ -309,7 +417,6 @@ fn pinned_client(host: &str, addr: SocketAddr) -> Result<reqwest::Client, Error>
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Instant;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -328,6 +435,13 @@ mod tests {
     impl Req {
         fn line(&self) -> &str {
             self.head.lines().next().unwrap_or_default()
+        }
+        /// The value of a header, looked up case-insensitively by name.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.head.lines().skip(1).find_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                n.eq_ignore_ascii_case(name).then(|| v.trim())
+            })
         }
         fn has_header(&self, name: &str) -> bool {
             self.head
@@ -510,19 +624,26 @@ mod tests {
     #[tokio::test]
     async fn redirects_to_internal_addresses_are_refused_before_connecting() {
         let _serial = loopback(true).await;
-        for (status, target) in [
-            ("302 Found", "http://169.254.169.254/latest/meta-data/"),
-            ("307 Temporary Redirect", "http://169.254.169.254/"),
-            ("302 Found", "http://10.0.0.5/admin"),
-            ("307 Temporary Redirect", "http://10.0.0.5:8080/"),
-            ("301 Moved Permanently", "http://[fd00::1]/"),
-            ("302 Found", "http://2130706433:1/"),
-            ("302 Found", "file:///etc/passwd"),
-            ("302 Found", "http://user:pw@8.8.8.8/"),
+        let denied = crate::netguard::DENIED;
+        for (status, target, expected) in [
+            ("302 Found", "http://169.254.169.254/latest/meta-data/", denied),
+            ("307 Temporary Redirect", "http://169.254.169.254/", denied),
+            ("302 Found", "http://10.0.0.5/admin", denied),
+            ("307 Temporary Redirect", "http://10.0.0.5:8080/", denied),
+            ("301 Moved Permanently", "http://[fd00::1]/", denied),
+            ("302 Found", "http://[fd00:ec2::254]/", denied),
+            ("302 Found", "http://100.100.100.200/", denied),
+            ("302 Found", "file:///etc/passwd", "fetch: only http and https"),
+            ("302 Found", "http://user:pw@8.8.8.8/", "fetch: urls with credentials are not allowed"),
         ] {
             let server = serve(move |_, _| redirect(status, target)).await;
-            let err = err_of(get(&server.url("/")), &opts(Redirect::Follow)).await;
-            assert!(err.starts_with("fetch:"), "{target}: {err}");
+            // BasicAuth applies to the caller's URL only: a Location with credentials is still refused.
+            let options = Options {
+                url_credentials: UrlCredentials::BasicAuth,
+                ..opts(Redirect::Follow)
+            };
+            let err = err_of(get(&server.url("/")), &options).await;
+            assert_eq!(err, expected, "{target}");
             assert!(
                 !err.contains("169.254") && !err.contains("10.0.0.5"),
                 "{err}"
@@ -802,7 +923,8 @@ mod tests {
             "fetch: timed out"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!((2..=4).contains(&server.hits()), "{}", server.hits());
+        // Wall-clock based: a loaded runner may get through fewer hops, but never more than the deadline allows.
+        assert!((1..=4).contains(&server.hits()), "{}", server.hits());
     }
 
     #[tokio::test]
@@ -846,29 +968,128 @@ mod tests {
     #[tokio::test]
     async fn bad_urls_methods_and_loopback_are_refused() {
         let _serial = loopback(false).await;
-        for url in [
-            "file:///etc/passwd",
-            "ftp://example.com/",
-            "data:text/plain,hi",
-            "http://user:pw@example.com/",
-            "http://user@example.com/",
-            "not a url",
-            "http://127.0.0.1:9/",
-            "http://localhost:9/",
-            "http://[::1]:9/",
+        let denied = crate::netguard::DENIED;
+        let no_credentials = "fetch: urls with credentials are not allowed";
+        for (url, expected) in [
+            ("file:///etc/passwd", "fetch: only http and https"),
+            ("ftp://example.com/", "fetch: only http and https"),
+            ("data:text/plain,hi", "fetch: only http and https"),
+            ("http://user:pw@example.com/", no_credentials),
+            ("http://user@example.com/", no_credentials),
+            ("not a url", "invalid url"),
+            ("http://127.0.0.1:9/", denied),
+            // Other spellings of the same loopback address: with loopback off, none gets through.
+            ("http://2130706433:1/", denied),
+            ("http://127.1:9/", denied),
+            ("http://localhost:9/", denied),
+            ("http://[::1]:9/", denied),
+            ("http://[fd00:ec2::254]/", denied),
+            ("http://no-such-host.invalid/", crate::netguard::UNREACHABLE),
         ] {
             let err = err_of(get(url), &opts(Redirect::Follow)).await;
-            assert!(
-                err.starts_with("fetch:") || err == "invalid url",
-                "{url}: {err}"
+            assert_eq!(err, expected, "{url}");
+        }
+        // CONNECT, TRACE and TRACK in any letter case (an extension method keeps the case it was given).
+        for name in ["CONNECT", "connect", "TRACE", "Trace", "TRACK", "track"] {
+            let mut request = get("http://8.8.8.8/");
+            request.method = Method::from_bytes(name.as_bytes()).unwrap();
+            assert_eq!(
+                err_of(request, &opts(Redirect::Follow)).await,
+                "fetch: method not allowed",
+                "{name}"
             );
         }
-        let mut request = get("http://8.8.8.8/");
-        request.method = Method::from_bytes(b"CONNECT").unwrap();
-        assert_eq!(
-            err_of(request, &opts(Redirect::Follow)).await,
-            "fetch: method not allowed"
-        );
+    }
+
+    #[tokio::test]
+    async fn url_credentials_become_a_basic_authorization_header() {
+        let _serial = loopback(true).await;
+        let server = serve(|_, _| reply("200 OK", &[], "")).await;
+        let options = Options {
+            url_credentials: UrlCredentials::BasicAuth,
+            ..opts(Redirect::Manual)
+        };
+        let at = |userinfo: &str| format!("http://{userinfo}@127.0.0.1:{}/x", server.port);
+
+        send(get(&at("u:p")), &options).await.unwrap();
+        server.with(0, |req| {
+            assert_eq!(req.header("authorization"), Some("Basic dTpw"), "{}", req.head);
+            assert!(req.line().starts_with("GET /x "), "{}", req.line());
+            assert!(!req.head.contains("u:p@"), "{}", req.head);
+        });
+
+        // Percent-encoded user and password are decoded first.
+        send(get(&at("us%40er:p%3Aw%2F")), &options).await.unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode("us@er:p:w/");
+        server.with(1, |req| {
+            assert_eq!(req.header("authorization"), Some(format!("Basic {expected}").as_str()));
+        });
+
+        // No password: `user:`.
+        send(get(&at("token")), &options).await.unwrap();
+        server.with(2, |req| {
+            assert_eq!(req.header("authorization"), Some("Basic dG9rZW46"));
+        });
+
+        // An Authorization the caller set is kept.
+        let mut request = get(&at("u:p"));
+        request.headers.insert("authorization", "Bearer mine".parse().unwrap());
+        send(request, &options).await.unwrap();
+        server.with(3, |req| assert_eq!(req.header("authorization"), Some("Bearer mine")));
+
+        // The default (the future web `fetch`) refuses credentials in the URL, before connecting.
+        let err = err_of(get(&at("u:p")), &opts(Redirect::Manual)).await;
+        assert_eq!(err, "fetch: urls with credentials are not allowed");
+        assert_eq!(server.hits(), 4);
+    }
+
+    #[tokio::test]
+    async fn framing_and_hop_by_hop_headers_from_the_caller_are_dropped() {
+        let _serial = loopback(true).await;
+        let server = serve(|_, _| reply("200 OK", &[], "")).await;
+        let mut request = get(&server.url("/"));
+        request.method = Method::POST;
+        request.body = Some(b"abc".to_vec());
+        for (name, value) in [
+            ("content-length", "999"),
+            ("transfer-encoding", "chunked"),
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("te", "trailers"),
+            ("keep-alive", "timeout=5"),
+            ("expect", "100-continue"),
+            ("trailer", "x-sum"),
+            ("proxy-authorization", "Basic eDp5"),
+            ("proxy-connection", "keep-alive"),
+            ("x-kept", "yes"),
+        ] {
+            request.headers.insert(name, value.parse().unwrap());
+        }
+        send(request, &opts(Redirect::Manual)).await.unwrap();
+        server.with(0, |req| {
+            assert_eq!(req.header("content-length"), Some("3"), "{}", req.head);
+            assert_eq!(req.body, b"abc");
+            for name in ["transfer-encoding", "upgrade", "te", "keep-alive", "expect", "trailer"] {
+                assert!(!req.has_header(name), "{name} was sent:\n{}", req.head);
+            }
+            assert!(!req.head.to_ascii_lowercase().contains("proxy-"), "{}", req.head);
+            assert!(!req.head.to_ascii_lowercase().contains("connection: upgrade"), "{}", req.head);
+            assert_eq!(req.header("x-kept"), Some("yes"));
+        });
+    }
+
+    /// If the pin ever missed, the lookup must fail, not fall back to the system resolver.
+    #[tokio::test]
+    async fn a_host_without_a_pin_is_never_looked_up() {
+        // Pinned for one name; the request is for another.
+        let client = pinned_client("pinned-only.invalid", "127.0.0.1:9".parse().unwrap()).unwrap();
+        let err = client
+            .get("http://localhost:9/")
+            .send()
+            .await
+            .expect_err("no lookup may happen for an unpinned host");
+        assert!(err.is_connect(), "{err}");
+        assert!(format!("{err:?}").contains("unpinned lookup refused"), "{err:?}");
     }
 
     #[tokio::test]

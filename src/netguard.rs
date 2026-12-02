@@ -77,40 +77,49 @@ fn is_localhost_name(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
+/// A destination that passed `check`: connect to `addr`, and use `host` (as the URL parser wrote it)
+/// as the key that pins the connection to it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub host: String,
+    pub addr: SocketAddr,
+}
+
+/// Shown for a literal address or `localhost` that is internal.
+pub(crate) const DENIED: &str = "fetch: destination not allowed (internal network)";
+/// One message for a name that does not resolve and for one that resolves to an internal address, so
+/// the answer cannot be used to find out which internal names exist.
+pub(crate) const UNREACHABLE: &str = "fetch: could not resolve the host or it is not allowed";
+
 /// Validates the URL's destination and returns the checked address to pin the connection to.
+/// Credentials in the URL are not looked at here: the caller decides what to do with them.
 ///
 /// The URL parser has already normalised IP literals (`127.1`, `0x7f.1`, `2130706433`, `0`, a trailing
 /// dot, bracketed IPv6) into their canonical text, so a literal is checked as an address and never
 /// resolved; a name is resolved once here and the caller connects to the returned address, not to the name.
-pub async fn check(url: &reqwest::Url) -> Result<SocketAddr, String> {
+pub async fn check(url: &reqwest::Url) -> Result<Checked, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("fetch: only http and https".into());
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("fetch: urls with credentials are not allowed".into());
-    }
     let host = url.host_str().ok_or("url without a host")?;
     let port = url.port_or_known_default().ok_or("url without a port")?;
-    let denied = || "fetch: destination not allowed (internal network)".to_string();
+    let checked = |addr| Ok(Checked { host: host.to_string(), addr });
     let literal = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = literal.parse::<IpAddr>() {
-        return if blocked(ip) { Err(denied()) } else { Ok(SocketAddr::new(ip, port)) };
+        return if blocked(ip) { Err(DENIED.into()) } else { checked(SocketAddr::new(ip, port)) };
     }
     if !ALLOW_LOOPBACK.load(Ordering::SeqCst) && is_localhost_name(host) {
-        return Err(denied());
+        return Err(DENIED.into());
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| "fetch: could not resolve the host".to_string())?
+        .map_err(|_| UNREACHABLE.to_string())?
         .collect();
-    if addrs.is_empty() {
-        return Err("fetch: could not resolve the host".into());
-    }
     // If any address is internal, reject the whole thing: never pick "the good one" out of a mix.
-    if addrs.iter().any(|a| blocked(a.ip())) {
-        return Err(denied());
+    if addrs.is_empty() || addrs.iter().any(|a| blocked(a.ip())) {
+        return Err(UNREACHABLE.into());
     }
-    Ok(addrs[0])
+    checked(addrs[0])
 }
 
 /// Serialises the unit tests that depend on the process-global loopback switch.
@@ -131,7 +140,7 @@ mod tests {
         allow_loopback(false);
         for ip in [
             "169.254.169.254", "10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1", "0.0.0.0", "100.64.0.1",
-            "::1", "::", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:127.0.0.1",
+            "::1", "::", "fd00::1", "fd00:ec2::254", "100.100.100.200", "192.0.0.192", "fe80::1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:127.0.0.1",
             "64:ff9b::a00:1", "64:ff9b:1:a9fe:a9:fe00::", "2002:a00:1::1", "::10.0.0.1", "ff02::1", "224.0.0.1", "255.255.255.255",
             // Special-purpose ranges: discard, IETF assignments (Teredo, benchmarking, ORCHID), documentation, SRv6.
             "100::1", "100::ffff:ffff:ffff:ffff", "2001::1", "2001:2::1", "2001:10::1", "2001:20::1", "2001:1ff::1",
@@ -158,16 +167,19 @@ mod tests {
             "http://127.0.0.1./", "http://[::1]/", "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/",
             "http://[0:0:0:0:0:ffff:a00:1]/", "http://169.254.169.254/", "http://0xa9fea9fe/", "http://025177524776/",
             "http://[fd00::1]:8080/", "http://[2001:db8::1]/", "http://[100::1]/", "https://10.0.0.5:8443/x",
-            "http://0177.0.0.1/", "http://[::127.0.0.1]/",
+            "http://0177.0.0.1/", "http://[::127.0.0.1]/", "http://[fd00:ec2::254]/", "http://100.100.100.200/",
+            "http://192.0.0.192/",
         ] {
             let err = check(&parse(url)).await.unwrap_err();
-            assert_eq!(err, "fetch: destination not allowed (internal network)", "{url}");
+            assert_eq!(err, DENIED, "{url}");
         }
         // A public literal passes and is pinned as written, with the URL's port.
-        let addr = check(&parse("http://8.8.8.8:8080/")).await.unwrap();
-        assert_eq!(addr, "8.8.8.8:8080".parse().unwrap());
-        let addr = check(&parse("https://[2606:4700:4700::1111]/")).await.unwrap();
-        assert_eq!(addr, "[2606:4700:4700::1111]:443".parse().unwrap());
+        let checked = check(&parse("http://8.8.8.8:8080/")).await.unwrap();
+        assert_eq!(checked.addr, "8.8.8.8:8080".parse().unwrap());
+        assert_eq!(checked.host, "8.8.8.8");
+        let checked = check(&parse("https://[2606:4700:4700::1111]/")).await.unwrap();
+        assert_eq!(checked.addr, "[2606:4700:4700::1111]:443".parse().unwrap());
+        assert_eq!(checked.host, "[2606:4700:4700::1111]");
     }
 
     /// `localhost` names are refused by name, before any lookup.
@@ -180,7 +192,7 @@ mod tests {
             "http://a.b.Localhost./",
         ] {
             let err = check(&parse(url)).await.unwrap_err();
-            assert_eq!(err, "fetch: destination not allowed (internal network)", "{url}");
+            assert_eq!(err, DENIED, "{url}");
         }
         // Only the name `localhost` and its subdomains: look-alikes go to the resolver as usual.
         for name in ["notlocalhost", "localhost.example.com", "mylocalhost.com", "example.com"] {
@@ -189,15 +201,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheme_and_credentials_are_refused() {
+    async fn scheme_is_refused_and_credentials_are_left_to_the_caller() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().await;
+        allow_loopback(false);
         for url in ["file:///etc/passwd", "ftp://example.com/", "data:text/plain,hi", "ws://example.com/"] {
             let err = check(&parse(url)).await.unwrap_err();
             assert!(err.contains("only http and https"), "{url}: {err}");
         }
-        for url in ["http://user:pw@8.8.8.8/", "http://user@8.8.8.8/", "http://:pw@8.8.8.8/"] {
-            let err = check(&parse(url)).await.unwrap_err();
-            assert_eq!(err, "fetch: urls with credentials are not allowed", "{url}");
-        }
+        // The guard looks at the destination only: what to do with `user:pw@` is up to `outbound`.
+        let checked = check(&parse("http://user:pw@8.8.8.8/")).await.unwrap();
+        assert_eq!(checked.addr, "8.8.8.8:80".parse().unwrap());
+        let err = check(&parse("http://user:pw@10.0.0.1/")).await.unwrap_err();
+        assert_eq!(err, DENIED);
+    }
+
+    /// A name that does not resolve gets the same message as one that resolves to an internal address
+    /// (both come from `UNREACHABLE`), so the message is no oracle for internal DNS.
+    #[tokio::test]
+    async fn unresolvable_names_use_the_shared_message() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().await;
+        allow_loopback(false);
+        // `.invalid` never resolves (RFC 6761).
+        let unresolvable = check(&parse("http://no-such-host.invalid/")).await.unwrap_err();
+        assert_eq!(unresolvable, UNREACHABLE);
     }
 
     #[tokio::test]

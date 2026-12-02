@@ -321,12 +321,16 @@ Every request that user code sends (today `ctx.fetch`) goes through one Rust mod
 `src/outbound.rs`, with the address rules in `src/netguard.rs`. Nothing is enforced in JavaScript.
 On every hop, including each redirect that is followed:
 
-- Only `http` and `https`; a URL with `user:pass@` is refused.
+- Only `http` and `https`. `user:pass@` in the URL is a per-caller option: `ctx.fetch` turns it into an
+  `Authorization: Basic` header on the first hop (as it always did) and strips it from the URL; the
+  default is to refuse it, and a `Location` that carries it is always refused.
 - The host is resolved once and the connection is pinned to the address that was checked, so a DNS
   change between the check and the connect has no effect. If any resolved address is blocked, the
   request is refused. IP literals in any spelling the URL parser normalises (`127.1`, `0x7f.1`,
   `2130706433`, `http://0/`, a trailing dot, bracketed or IPv4-mapped IPv6) are checked as addresses.
-  `localhost` and `*.localhost` are refused by name, without asking the resolver.
+  `localhost` and `*.localhost` are refused by name, without asking the resolver. A name that does
+  not resolve and a name that resolves to a blocked address get the same message. The client's own
+  resolver always fails, so a lookup the pin did not cover can never reach the system resolver.
 - Blocked: loopback, private, link-local (including 169.254.169.254), CGNAT, multicast, reserved and
   broadcast IPv4; `0.0.0.0/8`; the IETF and documentation blocks (`192.0.0.0/24`, `192.0.2.0/24`,
   `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `192.88.99.0/24`); in IPv6 loopback, unspecified,
@@ -336,7 +340,9 @@ On every hop, including each redirect that is followed:
   `netguard::allow_loopback` lets through loopback only.
 - No proxies (the environment's `*_PROXY` variables are ignored), no cookies, no automatic redirects,
   HTTP/1 only, one connection per request.
-- `Host` always comes from the URL; `CONNECT`, `TRACE` and `TRACK` are refused.
+- `Host` always comes from the URL; `CONNECT`, `TRACE` and `TRACK` are refused in any letter case.
+  Headers the caller sets that frame or manage the connection (`Content-Length`, `Transfer-Encoding`,
+  `Connection`, `Upgrade`, `TE`, `Keep-Alive`, `Expect`, `Trailer`, `Proxy-*`) are dropped.
 
 Redirects are `follow`, `manual` or `error`. `ctx.fetch` uses `manual`: a 3xx is returned to the
 action as it is. When following, `303` becomes a bodiless `GET` (a `HEAD` stays `HEAD`), `301`/`302`

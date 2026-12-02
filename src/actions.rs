@@ -509,6 +509,8 @@ async fn http_fetch(
     // Manual redirects: a 3xx comes back to the action as it is, and no hop is followed for it.
     let options = crate::outbound::Options {
         redirect: crate::outbound::Redirect::Manual,
+        // `https://user:token@host/` has always become a Basic Authorization header here.
+        url_credentials: crate::outbound::UrlCredentials::BasicAuth,
         ..Default::default()
     };
     let request = crate::outbound::Request {
