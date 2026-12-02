@@ -28,8 +28,8 @@ export function base64Bytes(text: string): Uint8Array | undefined {
 /**
  * Little-endian float32 values of a base64 string, as plain numbers. Each one is printed with 9
  * significant digits, enough to give back the same float32 (`Math.fround` of the number is the
- * value that came on the wire) and about 11 bytes in JSON instead of the 20 of a float32 widened
- * to a double: it matters for the hook's arguments and for the documents the app stores.
+ * value that came on the wire) and about 13 bytes in JSON instead of the 20 or more of a float32
+ * widened to a double: it matters for the hook's arguments and for the documents the app stores.
  */
 export function decodeFloat32(text: string): number[] | undefined {
   const bytes = base64Bytes(text);

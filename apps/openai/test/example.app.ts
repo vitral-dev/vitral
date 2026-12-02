@@ -16,7 +16,8 @@ function startEmbedding(ctx: MutationCtx, tenantId: string, purpose: "index" | "
   return (async () => {
     const requestId = ctx.newId();
     await ctx.db.insert("embed_requests", { id: requestId, tenantId, purpose, texts, status: "pending" });
-    // The job's idempotency key is the requestId: scheduling the same request twice runs it once.
+    // The job's idempotency key is the requestId: a second job for the same request still runs, but
+    // it replays the first one's stored steps (the OpenAI call and the hook call) while they exist.
     await ctx.scheduler.runAt(ctx.now(), "openai:createEmbedding", { requestId, input: texts }, { idempotencyKey: requestId });
     return { requestId };
   })();
@@ -100,7 +101,8 @@ query("searchResults", {
   handler: async (ctx, args) => {
     await ctx.auth.requireMember(args.tenantId);
     const request = await ctx.db.get("embed_requests", args.requestId, { tenantId: args.tenantId });
-    if (request === null) return null;
+    // Not found, or the id of an `addChunks` request: there is no question vector to search with.
+    if (request === null || request.purpose !== "search") return null;
     if (request.status !== "done") return { status: request.status, error: request.error ?? null, hits: [] };
     const hits = await ctx.db.vectorSearch("chunks", {
       tenantId: args.tenantId,

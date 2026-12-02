@@ -31,10 +31,14 @@ export async function post(ctx: ActionCtx, path: string, body: unknown, key: str
       body: JSON.stringify(body),
     });
   } catch (err) {
+    // A 2xx body over 1 MiB never reaches the script: the engine fails the fetch with
+    // "fetch response (status 200) exceeds the limit of N bytes" and stores that failure, so every
+    // retry would get the same one. It is not a network error: report it, do not retry.
+    const over = /^fetch response \(status (\d+)\) exceeds the limit of \d+ bytes/.exec(textOf(err));
+    if (over !== null) return failure(Number(over[1]), "unexpected_response", "OpenAI's response is over the 1 MiB fetch limit");
     return { ...failure(0, "network_error", scrub(textOf(err), key)), transient: true };
   }
   if (res.status >= 200 && res.status < 300) {
-    if (res.bodyTooLarge === true) return failure(res.status, "unexpected_response", "OpenAI's response is over the 1 MiB fetch limit");
     const parsed = parseJson(res.body);
     if (!isRecord(parsed)) return failure(res.status, "unexpected_response", "OpenAI's response is not a JSON object");
     return { ok: true, result: parsed };

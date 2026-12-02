@@ -550,6 +550,26 @@ describe("errors", () => {
     }
   });
 
+  test("a 2xx over the fetch limit (the engine fails the fetch) is reported at once, not retried as a network error", async () => {
+    const loaded = await load(WITH_HOOK);
+    loaded.env.OPENAI_API_KEY = FAKE_KEY;
+    for (const attempt of [0, LAST_ATTEMPT]) {
+      const { mutations } = await run(
+        loaded,
+        "openai:createEmbedding",
+        EMBED_ARGS,
+        [new Error("fetch response (status 200) exceeds the limit of 1048576 bytes")],
+        undefined,
+        attempt,
+      );
+      expect(mutations[0]!.args.error).toStrictEqual({
+        status: 200,
+        code: "unexpected_response",
+        message: "OpenAI's response is over the 1 MiB fetch limit",
+      });
+    }
+  });
+
   test("a network failure throws, without the key even if the failure text had it", async () => {
     const loaded = await load(WITH_HOOK);
     loaded.env.OPENAI_API_KEY = PLAIN_KEY;

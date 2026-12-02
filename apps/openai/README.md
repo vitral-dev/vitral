@@ -21,12 +21,19 @@ action files.
 ## Using it today
 
 The package is not on npm, and neither is `@vitral-dev/cli` that it needs. Use it from a clone of
-this repository: link or copy `apps/openai/` to `node_modules/@vitral-dev/openai` of your project (a
-symlink, or a workspace entry that points at the directory, which the package manager links there).
-The CLI finds the app by its package name from the project root, so that is all it needs; see
-[cli/README.md](../../cli/README.md#components) for how the config is loaded and
-`scripts/sdk/README.md` for building the CLI itself. The files the package ships are `component.js`,
-`component.d.ts`, `vitral.component.json`, `server.ts`, `actions/`, `lib/`, `LICENSE` and this file.
+this repository, in two steps:
+
+1. Install `@vitral-dev/cli` in your project, built and packed from this clone as
+   `scripts/sdk/README.md` describes. The app's `component.js` imports `@vitral-dev/cli/config`, and
+   Node resolves that from where the file really is.
+2. **Copy** the files the package ships (`component.js`, `component.d.ts`, `vitral.component.json`,
+   `server.ts`, `actions/`, `lib/`, `LICENSE`, `README.md`, plus `package.json`) into
+   `<your project>/node_modules/@vitral-dev/openai/`. That is what an install would put there.
+
+A symlink to `apps/openai/` is not enough: it loads `component.js` from the clone, and the deploy
+fails with "Cannot find package '@vitral-dev/cli'" unless some folder above the clone has it in
+`node_modules`. The CLI then finds the app by its package name from the project root; see
+[cli/README.md](../../cli/README.md#components) for how the config is loaded.
 
 The engine must run in push mode (`VITRAL_SCENES_SOURCE=push`): `vitral deploy` and `vitral dev`
 send the app as its own unit, `openai`, next to your own code.
@@ -142,8 +149,9 @@ attempts in all. The thrown message is `openai:<action>: HTTP <status> (<code>):
 retry could have fixed (network, rate limit, 5xx) and your hook is bound, the action does not
 throw: it calls `onResult` with `ok: false` and `error: { status, code: "retries_exhausted",
 message }`, where `status` is the last HTTP status (`0` for a network error) and `message` starts
-with `gave up after 4 attempts:`. So your app learns the outcome instead of keeping a request
-"pending" for ever. **Without a bound hook** the action keeps throwing on the last attempt, the job
+with `gave up after 4 attempts:`. So your app normally learns the outcome instead of keeping a
+request "pending" for ever. (Not always: if the engine itself dies during that last attempt, it
+marks the job `failed` when it recovers it, without calling your hook.) **Without a bound hook** the action keeps throwing on the last attempt, the job
 ends `failed` and shows in the console (and in the engine's `job_failed` alert,
 [docs/operations/alerts.md](../../docs/operations/alerts.md)). The number 3 is
 `LAST_ATTEMPT` in `lib/last-attempt.ts`; a unit test reads `src/limits.rs` and fails if
@@ -161,10 +169,12 @@ ends `failed` and shows in the console (and in the engine's `job_failed` alert,
 - A call **interrupted in flight** (the engine stopped, or the connection dropped, after OpenAI
   started working and before the answer was stored) has no stored step: the retry sends it again,
   and OpenAI may bill both.
-- Schedule with `{ idempotencyKey: requestId }`: scheduling the same request twice then replays
-  the first one's stored steps while they exist (see `VITRAL_EFFECTS_RETENTION_DAYS` below). The
-  second job still runs and still calls your hook, so make `onResult` idempotent: the example below
-  only acts on a request that is still `pending`.
+- Schedule with `{ idempotencyKey: requestId }`: job keys are not unique, so scheduling the same
+  request twice runs the second job too, but it **replays the first one's stored steps**, the
+  OpenAI call and the hook call included (the hook is not run again). That holds while the steps
+  exist: after `VITRAL_EFFECTS_RETENTION_DAYS` purged them, or if both jobs run at the same time
+  (nothing stored yet), the second one calls OpenAI and your hook again. So keep `onResult`
+  idempotent anyway: the example below only acts on a request that is still `pending`.
 
 ## `openai:createChatCompletion`
 
@@ -226,8 +236,8 @@ fails the same way again): ask for few tokens, and think twice before a slow rea
 
 ### Size: why 64 texts, and why base64
 
-The engine caps a `fetch` response at **1 MiB** and a 2xx over the cap fails the call (it is thrown
-and retried, to fail again). A vector is a long list of numbers, so the cap is on how many numbers
+The engine caps a `fetch` response at **1 MiB** and a 2xx over the cap fails the call (the action
+reports it as `unexpected_response` with `status` 200, and does not retry). A vector is a long list of numbers, so the cap is on how many numbers
 a call may return: **`inputs x width <= 98 304`** (64 texts of 1536). `width` is `dimensions`, or
 the model's own: 1536 for `text-embedding-3-small` and `text-embedding-ada-002`, 3072 for
 `text-embedding-3-large`, and 3072 for a model the app does not know. So 64 texts with the
@@ -239,8 +249,9 @@ float32 values itself (scenes have no `atob` or `Buffer`; `DataView` is enough; 
 Base64 is 5.33 bytes per number, a JSON float 10 to 20: the same 98 304 numbers are about 525 KB as
 base64, half the cap, and would not fit as floats. Each decoded number is printed with 9
 significant digits, which is exactly enough to be the same float32 (`Math.fround` gives back the
-value OpenAI sent), and makes the arguments of your hook and the documents you store about 11
-bytes per number instead of 20. The vectors you get are therefore float32 values as plain numbers,
+value OpenAI sent), and makes the arguments of your hook and the documents you store about 13
+bytes per number (`-0.0123456789,`) instead of 20 or more. A largest batch still sends about 1.3 MB
+of arguments to your hook. The vectors you get are therefore float32 values as plain numbers,
 ready for a `vectorIndex`.
 
 ### Feeding vector search
@@ -280,7 +291,8 @@ function startEmbedding(ctx: MutationCtx, tenantId: string, purpose: "index" | "
   return (async () => {
     const requestId = ctx.newId();
     await ctx.db.insert("embed_requests", { id: requestId, tenantId, purpose, texts, status: "pending" });
-    // The job's idempotency key is the requestId: scheduling the same request twice runs it once.
+    // The job's idempotency key is the requestId: a second job for the same request still runs, but
+    // it replays the first one's stored steps (the OpenAI call and the hook call) while they exist.
     await ctx.scheduler.runAt(ctx.now(), "openai:createEmbedding", { requestId, input: texts }, { idempotencyKey: requestId });
     return { requestId };
   })();
@@ -364,7 +376,8 @@ query("searchResults", {
   handler: async (ctx, args) => {
     await ctx.auth.requireMember(args.tenantId);
     const request = await ctx.db.get("embed_requests", args.requestId, { tenantId: args.tenantId });
-    if (request === null) return null;
+    // Not found, or the id of an `addChunks` request: there is no question vector to search with.
+    if (request === null || request.purpose !== "search") return null;
     if (request.status !== "done") return { status: request.status, error: request.error ?? null, hits: [] };
     const hits = await ctx.db.vectorSearch("chunks", {
       tenantId: args.tenantId,
@@ -390,7 +403,8 @@ both actions, branch on `args.operation` in the hook: it is one function for eve
   job's steps are purged, because a retry replays it. Here that is **the model's reply**
   (`content`) and **the embeddings** (up to about 525 KB per embeddings call) in the `effects`
   table, in clear; your request (the prompt, the texts) is not stored there, but it is in the job's
-  arguments. The key is never in a response. The calls are **not** made `sensitive: true`: the
+  arguments. The key is not in a successful response; a 401 body, which is stored too, quotes OpenAI's
+  masked copy of it (a prefix and the last 4 characters). The calls are **not** made `sensitive: true`: the
   retry after a failed hook needs the stored reply, and a `sensitive` step would give it back
   empty.
 - `VITRAL_EFFECTS_RETENTION_DAYS=N` deletes the steps of finished jobs after N days (off by
@@ -414,7 +428,7 @@ See [docs/operations/effects.md](../../docs/operations/effects.md).
   burst of 40, `mutationsPerSec` 50/s: a step waits up to 10 s for a token and then fails the
   attempt). See [docs/operations/limits.md](../../docs/operations/limits.md). OpenAI's own rate
   limits come back as 429 and are retried.
-- A document is limited to 1 MiB: one 1536-number vector is about 18 KB as stored, one of 3072 about 36 KB.
+- A document is limited to 1 MiB: one 1536-number vector is about 20 KB as stored, one of 3072 about 40 KB.
 
 ## What it does not do
 
