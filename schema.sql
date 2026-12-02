@@ -39,6 +39,12 @@ create unique index if not exists commits_num on commits (num);
 create index if not exists commits_unsequenced on commits (id) where num is null;
 create index if not exists commits_xid on commits (xid);
 
+-- Where a commit came from (`engine`, or `ext` for a write captured by the opt-in external-writes
+-- triggers; see docs/operations/external-writes.md) and whether it touches a whole table or every
+-- tenant (`wide`): tenant-scoped queries must not skip those, so they test `wide OR tenants && ...`.
+alter table commits add column if not exists origin text not null default 'engine';
+alter table commits add column if not exists wide boolean not null default false;
+
 create table if not exists jobs (
   id uuid primary key,
   name text not null,

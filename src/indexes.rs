@@ -654,11 +654,11 @@ pub async fn run_query(
         .flatten()
         .filter(|pair| pair.len() == 2 && pair[0] == "tenantId")
         .and_then(|pair| pair[1].as_str().map(str::to_string));
-    session.read(Read::Index { table: table.clone(), fields: fields.clone(), range: read }, tenant.as_deref());
+    session.read(Read::Index { table: table.clone(), fields: fields.clone(), range: read, tenant: None }, tenant.as_deref());
     for doc in &out {
         if let Some(id) = doc.get("id").and_then(Value::as_str) {
             let t = doc.get("tenantId").and_then(Value::as_str);
-            session.read(Read::Point { table: table.clone(), id: id.to_string() }, t);
+            session.read(Read::Point { table: table.clone(), id: id.to_string(), tenant: None }, t);
         }
     }
     if !paginate {

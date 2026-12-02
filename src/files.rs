@@ -172,6 +172,7 @@ pub async fn storage_get(
         Read::Point {
             table: FILES_TABLE.to_string(),
             id: file_id,
+            tenant: None,
         },
         tenant_hint.as_deref(),
     );

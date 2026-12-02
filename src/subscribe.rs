@@ -248,11 +248,29 @@ impl Engine {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Arc<Self>, String> {
+        let ext = crate::extwrites::Config::from_env()?;
+        Self::boot_with_ext(pool, scenes_dir, worker, file_root, access, source, ext).await
+    }
+
+    /// `boot_with_source` with the external-writes configuration as a parameter (the process
+    /// reads `VITRAL_EXTERNAL_WRITES`; tests start several engines in one process and pass it).
+    /// Off: the capture objects are removed if an earlier run left them. On: they are installed
+    /// or upgraded before the first query runs.
+    pub async fn boot_with_ext(
+        pool: PgPool,
+        scenes_dir: &Path,
+        worker: bool,
+        file_root: PathBuf,
+        access: crate::access::Mode,
+        source: crate::deploy::ScenesSource,
+        ext: crate::extwrites::Config,
+    ) -> Result<Arc<Self>, String> {
         use crate::deploy::ScenesSource;
         std::fs::create_dir_all(&file_root)
             .map_err(|err| format!("file directory: {err}"))?;
         crate::files::init_store()?;
         db::apply_schema(&pool).await?;
+        crate::extwrites::ensure(&pool, &ext).await?;
         // Document rows with a reserved name: warn and continue. The export is what fails.
         // If the scan does not finish (`statement_timeout`) or another query fails, the same
         // `could not check` warning is logged and startup continues.

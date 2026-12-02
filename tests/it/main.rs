@@ -37,6 +37,7 @@ mod commit_order;
 mod concurrency;
 mod crypto;
 mod effects;
+mod external_writes;
 mod files;
 mod http_api;
 mod http_routes;
