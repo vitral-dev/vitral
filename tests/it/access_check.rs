@@ -215,7 +215,7 @@ async fn access_check_suggests() {
     assert!(marked.contains("custom") && marked.contains("the catalog is open"), "{marked}");
     assert!(detail("projectOnly").contains(r#"access: "project""#), "{text}");
     assert!(detail("serverOnly").contains(r#"access: "server""#), "{text}");
-    assert!(detail("send").contains("internalAction"), "{text}");
+    assert!(detail("send").contains("access: \"user\""), "{text}");
     assert!(detail("http:POST /signed").contains(r#"public: "signed webhook""#), "{text}");
     // No evidence, no guessing: the general advice remains.
     let general = detail("nothing");
