@@ -82,7 +82,8 @@ function fatal(message) {
 // Guarded egress: the engine starts the worker with NODE_USE_ENV_PROXY=1 and the proxy variables.
 // A Node that does not know the setting (before 22.21) ignores it and would connect directly, so
 // the worker refuses to run rather than run unguarded.
-if (process.env.NODE_USE_ENV_PROXY === "1" && !process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
+const guarded = process.env.NODE_USE_ENV_PROXY === "1";
+if (guarded && !process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
   fatal(
     `Node.js ${process.versions.node} does not support NODE_USE_ENV_PROXY (22.21 or newer is needed), ` +
       "so outbound requests could not go through the engine's guard. Upgrade Node.js, or set VITRAL_NODE_EGRESS=direct to run without the guard.",
@@ -264,9 +265,19 @@ function analyze() {
   }
 }
 
+// Proxy settings the app's own variables may not change when guarded. Node's fetch re-reads
+// NO_PROXY on every request, so an app with NO_PROXY=* (or a list naming an internal host) would
+// otherwise skip the proxy.
+const PROXY_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NODE_USE_ENV_PROXY"];
+
 function setEnv(env) {
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, env);
+  if (guarded) {
+    for (const key of PROXY_VARS) delete process.env[key];
+    process.env.NO_PROXY = "";
+    process.env.no_proxy = "";
+  }
 }
 
 async function invoke(msg) {

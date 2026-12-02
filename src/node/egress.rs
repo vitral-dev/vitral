@@ -41,17 +41,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 16 * 1024;
 
 /// Headers that belong to the client-to-proxy hop, or that would keep the connection open or switch
-/// protocol after the one request this proxy forwards on it.
-const HOP_HEADERS: [&str; 8] = [
-    "host",
-    "connection",
-    "proxy-connection",
-    "proxy-authorization",
-    "proxy-authenticate",
-    "keep-alive",
-    "upgrade",
-    "te",
-];
+/// protocol after the one request this proxy forwards on it. Every `Proxy-*` header and every name
+/// the client lists in `Connection` is dropped as well.
+const HOP_HEADERS: [&str; 5] = ["host", "connection", "keep-alive", "upgrade", "te"];
 
 #[derive(Default)]
 struct Counters {
@@ -182,9 +174,13 @@ async fn serve(client: &mut TcpStream, counters: &Counters, debug: bool) -> Resu
         Target::Tunnel(url) => (url, true),
         Target::Forward { url, .. } => (url, false),
     };
-    let checked = match crate::netguard::check(url).await {
-        Ok(checked) => checked,
-        Err(message) => {
+    // The name lookup runs outside the head timeout and holds a connection slot, so it has its own.
+    let checked = match timeout(FETCH_CONNECT_TIMEOUT, crate::netguard::check(url)).await {
+        Err(_) => {
+            return Err(Refusal::new(502, "egress: the name lookup took too long"));
+        }
+        Ok(Ok(checked)) => checked,
+        Ok(Err(message)) => {
             counters.refused.fetch_add(1, Ordering::Relaxed);
             if debug {
                 eprintln!(
@@ -238,7 +234,7 @@ async fn serve(client: &mut TcpStream, counters: &Counters, debug: bool) -> Resu
     if !early.is_empty() && upstream.write_all(&early).await.is_err() {
         return Ok(());
     }
-    relay(client, upstream).await;
+    relay(client, upstream, !is_tunnel).await;
     Ok(())
 }
 
@@ -297,10 +293,24 @@ fn build_target(req: &httparse::Request<'_, '_>) -> Result<Target, Refusal> {
         head.extend_from_slice(format!(":{port}").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
+    // Names the client marked as meant for the first hop only (RFC 9110 section 7.6.1).
+    let mut listed: Vec<String> = Vec::new();
+    for header in req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+    {
+        listed.extend(
+            String::from_utf8_lossy(header.value)
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase()),
+        );
+    }
     for header in req.headers.iter() {
-        if HOP_HEADERS
-            .iter()
-            .any(|h| header.name.eq_ignore_ascii_case(h))
+        let name = header.name.to_ascii_lowercase();
+        if HOP_HEADERS.contains(&name.as_str())
+            || name.starts_with("proxy-")
+            || listed.contains(&name)
         {
             continue;
         }
@@ -347,42 +357,139 @@ fn reply_bytes(status: u16, text: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Copies both ways until both sides are done, or nothing moved for `IDLE_TIMEOUT`.
-async fn relay(client: &mut TcpStream, upstream: TcpStream) {
+/// Copies both ways until both sides are done, or nothing moved for `IDLE_TIMEOUT`. With
+/// `rewrite_response` (plain HTTP) the response head is read and re-sent first, see `forward_head`.
+async fn relay(client: &mut TcpStream, upstream: TcpStream, rewrite_response: bool) {
     let started = Instant::now();
     let last_ms = AtomicU64::new(0);
-    let (client_r, client_w) = client.split();
-    let (up_r, up_w) = upstream.into_split();
-    tokio::join!(
-        pipe(client_r, up_w, &last_ms, started),
-        pipe(up_r, client_w, &last_ms, started)
-    );
+    let (client_r, mut client_w) = client.split();
+    let (mut up_r, up_w) = upstream.into_split();
+    let back = async {
+        let rest = if rewrite_response {
+            match forward_head(&mut up_r, &mut client_w, &last_ms, started).await {
+                Some(rest) => rest,
+                None => {
+                    let _ = client_w.shutdown().await;
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        pipe(up_r, client_w, &rest, &last_ms, started).await
+    };
+    tokio::join!(pipe(client_r, up_w, &[], &last_ms, started), back);
 }
 
-async fn pipe<R, W>(mut from: R, mut to: W, last_ms: &AtomicU64, started: Instant)
+/// Reads the origin's response head and sends it on with `Connection: close`, returning the body
+/// bytes read behind it. The proxy forwards one request per connection, so the client must not
+/// keep the socket for a next one, even when the origin ignored our `Connection: close`. `1xx`
+/// interim responses go through as they are. `None`: the client got a `502` or is gone.
+async fn forward_head<R, W>(
+    from: &mut R,
+    to: &mut W,
+    last_ms: &AtomicU64,
+    started: Instant,
+) -> Option<Vec<u8>>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut res = httparse::Response::new(&mut headers);
+        let invalid = match res.parse(&buf) {
+            Ok(httparse::Status::Complete(head_len)) => {
+                let code = res.code.unwrap_or(0);
+                if (100..200).contains(&code) {
+                    send(to, &buf[..head_len]).await?;
+                    buf.drain(..head_len);
+                    continue;
+                }
+                let reason = res.reason.unwrap_or("");
+                let mut head = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
+                for header in res.headers.iter() {
+                    let name = header.name.to_ascii_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "connection" | "keep-alive" | "proxy-connection"
+                    ) {
+                        continue;
+                    }
+                    head.extend_from_slice(header.name.as_bytes());
+                    head.extend_from_slice(b": ");
+                    head.extend_from_slice(header.value);
+                    head.extend_from_slice(b"\r\n");
+                }
+                head.extend_from_slice(b"Connection: close\r\n\r\n");
+                send(to, &head).await?;
+                return Some(buf.split_off(head_len));
+            }
+            Ok(httparse::Status::Partial) => buf.len() >= MAX_HEAD_BYTES,
+            Err(_) => true,
+        };
+        let read = loop {
+            if invalid {
+                break None;
+            }
+            match timeout(IDLE_TIMEOUT, from.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => break Some(n),
+                // Quiet from the origin, but the client may still be sending its body.
+                Err(_) if !idle_too_long(started, last_ms) => {}
+                _ => break None,
+            }
+        };
+        let Some(n) = read else {
+            let text = "egress: no valid response from the destination";
+            let _ = to.write_all(&reply_bytes(502, text)).await;
+            return None;
+        };
+        last_ms.store(elapsed_ms(started), Ordering::Relaxed);
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn send<W: AsyncWriteExt + Unpin>(to: &mut W, bytes: &[u8]) -> Option<()> {
+    matches!(timeout(IDLE_TIMEOUT, to.write_all(bytes)).await, Ok(Ok(()))).then_some(())
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+/// Nothing moved in either direction for `IDLE_TIMEOUT`.
+fn idle_too_long(started: Instant, last_ms: &AtomicU64) -> bool {
+    let quiet = elapsed_ms(started).saturating_sub(last_ms.load(Ordering::Relaxed));
+    quiet >= IDLE_TIMEOUT.as_millis() as u64
+}
+
+/// Copies `from` to `to`, sending `first` before anything read.
+async fn pipe<R, W>(mut from: R, mut to: W, first: &[u8], last_ms: &AtomicU64, started: Instant)
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
     let mut buf = vec![0u8; CHUNK];
+    if !first.is_empty() && send(&mut to, first).await.is_none() {
+        let _ = to.shutdown().await;
+        return;
+    }
     loop {
         let n = match timeout(IDLE_TIMEOUT, from.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) => break,
             Ok(Ok(n)) => n,
             Err(_) => {
                 // This direction was quiet; the other may not have been.
-                let quiet = started.elapsed().as_millis() as u64 - last_ms.load(Ordering::Relaxed);
-                if quiet >= IDLE_TIMEOUT.as_millis() as u64 {
+                if idle_too_long(started, last_ms) {
                     break;
                 }
                 continue;
             }
         };
-        last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-        if !matches!(
-            timeout(IDLE_TIMEOUT, to.write_all(&buf[..n])).await,
-            Ok(Ok(()))
-        ) {
+        last_ms.store(elapsed_ms(started), Ordering::Relaxed);
+        if send(&mut to, &buf[..n]).await.is_none() {
             break;
         }
     }
@@ -528,7 +635,7 @@ mod tests {
         let reply = ask(
             &proxy,
             &format!(
-                "POST http://user:pw@127.0.0.1:{}/a/b?q=1 HTTP/1.1\r\nHost: wrong.example\r\nProxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nX-Keep: yes\r\nContent-Length: 0\r\n\r\n",
+                "POST http://user:pw@127.0.0.1:{}/a/b?q=1 HTTP/1.1\r\nHost: wrong.example\r\nProxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\nProxy-Other: 1\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\nX-Keep: yes\r\nContent-Length: 0\r\n\r\n",
                 addr.port()
             ),
         )
@@ -550,6 +657,7 @@ mod tests {
         );
         assert!(head.contains("Connection: close\r\n"), "{head}");
         assert!(!head.to_ascii_lowercase().contains("proxy-"), "{head}");
+        assert!(!head.contains("X-Hop"), "{head}");
         assert!(
             !head.contains("wrong.example")
                 && !head.contains("pw@")
@@ -557,6 +665,52 @@ mod tests {
             "{head}"
         );
         assert_eq!((proxy.served(), proxy.refused()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_response_always_ends_the_connection() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().await;
+        allow_loopback(true);
+        // An origin that offers keep-alive anyway, after an interim response.
+        let (addr, _) = origin(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-Kept: yes\r\n\r\nhello",
+        )
+        .await;
+        let proxy = EgressProxy::start().unwrap();
+        let reply = ask(
+            &proxy,
+            &format!(
+                "GET http://127.0.0.1:{}/ HTTP/1.1\r\nConnection: keep-alive\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        allow_loopback(false);
+        assert!(
+            reply.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+            "{reply}"
+        );
+        let (_, last) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(last.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+        assert!(last.contains("X-Kept: yes\r\n"), "{reply}");
+        assert_eq!(last.matches("Connection: close\r\n").count(), 1, "{reply}");
+        assert!(!reply.contains("keep-alive") && !reply.contains("Keep-Alive"));
+        assert!(reply.ends_with("\r\n\r\nhello"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn an_origin_that_sends_no_valid_response_gets_502() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().await;
+        allow_loopback(true);
+        let (addr, _) = origin("this is not http\r\n\r\n").await;
+        let proxy = EgressProxy::start().unwrap();
+        let reply = ask(
+            &proxy,
+            &format!("GET http://127.0.0.1:{}/ HTTP/1.1\r\n\r\n", addr.port()),
+        )
+        .await;
+        allow_loopback(false);
+        assert_eq!(status(&reply), 502, "{reply}");
     }
 
     #[tokio::test]
@@ -652,6 +806,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_connection_frees_its_slot() {
+        let proxy = EgressProxy::start_with(2).unwrap();
+        let a = TcpStream::connect(proxy.addr()).await.unwrap();
+        let _b = TcpStream::connect(proxy.addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(status(&ask(&proxy, "GET / HTTP/1.1\r\n\r\n").await), 503);
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Served again: this one reaches the head parser, which says it is not a proxy request.
+        assert_eq!(status(&ask(&proxy, "GET / HTTP/1.1\r\n\r\n").await), 400);
+    }
+
+    #[tokio::test]
     async fn a_broken_or_oversized_head_is_refused() {
         let proxy = EgressProxy::start().unwrap();
         let mut s = TcpStream::connect(proxy.addr()).await.unwrap();
@@ -722,6 +889,15 @@ mod tests {
     "#;
 
     async fn run(pool: &NodePool, name: &str, url: &str) -> Value {
+        run_with_env(pool, name, url, &BTreeMap::new()).await
+    }
+
+    async fn run_with_env(
+        pool: &NodePool,
+        name: &str,
+        url: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Value {
         let unit = Artifact {
             hash: "net".into(),
             source: NET.into(),
@@ -731,7 +907,7 @@ mod tests {
             1,
             name,
             &json!({ "url": url }),
-            &BTreeMap::new(),
+            env,
             Instant::now() + Duration::from_secs(30),
             &NoHost,
         )
@@ -794,6 +970,39 @@ mod tests {
         expected_refusals += 2;
         // Every attempt came to the proxy, and none reached the server.
         assert_eq!(proxy.refused(), expected_refusals);
+        assert_eq!(proxy.served(), 0);
+        assert_eq!(reached.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn an_app_env_cannot_steer_a_guarded_worker_around_the_proxy() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().await;
+        allow_loopback(false);
+        let Some(pool) = guarded_pool() else { return };
+        let proxy = pool.egress().expect("guarded mode runs the proxy");
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let reached = Arc::new(AtomicU64::new(0));
+        let hits = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = target.accept().await {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let _ = s.write_all(HELLO.as_bytes()).await;
+            }
+        });
+        // An app that lists the target (or everything) in NO_PROXY, or brings its own proxy settings.
+        let env = BTreeMap::from([
+            ("NO_PROXY".to_string(), "*".to_string()),
+            ("no_proxy".to_string(), format!("127.0.0.1:{port}")),
+            ("HTTP_PROXY".to_string(), "http://127.0.0.1:9".to_string()),
+            ("NODE_USE_ENV_PROXY".to_string(), "0".to_string()),
+        ]);
+        let url = format!("http://127.0.0.1:{port}/");
+        let out = run_with_env(&pool, "viaFetch", &url, &env).await;
+        assert!(out["failed"].is_string(), "{out}");
+        let out = run_with_env(&pool, "viaHttp", &url, &env).await;
+        assert_eq!(out["status"], 403, "{out}");
+        assert_eq!(proxy.refused(), 2);
         assert_eq!(proxy.served(), 0);
         assert_eq!(reached.load(Ordering::Relaxed), 0);
     }
