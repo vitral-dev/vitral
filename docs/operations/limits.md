@@ -50,6 +50,40 @@ counts. Scheduling more than `jobsBurst` jobs for one tenant in a single mutatio
 3600 s, because it scans the documents table), so a tenant can go a little over before the count
 catches up.
 
+## Outgoing `fetch` (`ctx.fetch`)
+
+Besides the per-tenant rate above, every outgoing request has fixed limits, enforced in the engine
+(they are not in `limits.json`):
+
+| what | limit | when exceeded |
+|---|---|---|
+| whole request (every hop and reading the body) | 30 s | `fetch: timed out` |
+| establishing a connection | 10 s | `fetch: could not connect` |
+| response body | 1 MiB | the call returns `bodyTooLarge: true` with the status and headers and an empty body |
+| response headers (names and values together) | 64 KiB | `fetch: response headers too large` |
+| request body | 10 MiB | `fetch: request body exceeds the limit of … bytes`, before connecting |
+
+A request is refused, before anything is sent, when:
+
+- the URL is not `http` or `https`;
+- the destination is an internal address: loopback, private, link-local (including the cloud
+  metadata address 169.254.169.254), CGNAT and the other special-purpose ranges, in any spelling of
+  the address, and `localhost` / `*.localhost`. The host is resolved once and the connection goes to
+  the address that was checked. A name that does not resolve and a name that resolves to an internal
+  address give the same error (`fetch: could not resolve the host or it is not allowed`);
+- the method is `CONNECT`, `TRACE` or `TRACK` (any letter case).
+
+Two behaviours to know about:
+
+- **`Host` is ignored.** The `Host` header always comes from the URL; a `Host` set in `headers` is
+  dropped. (Other headers that frame the request or manage the connection are dropped too:
+  `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Keep-Alive`, `Expect`,
+  `Trailer` and `Proxy-*`. The engine sets the correct ones.)
+- **Credentials in the URL** (`https://user:token@api.example.com/`) are sent as an
+  `Authorization: Basic` header and removed from the URL, as before. If the call already sets
+  `Authorization`, that one is used. Redirects are not followed by `ctx.fetch`, so a `Location` is
+  returned to the action as is.
+
 ## Changing caps
 
 `limits.json` next to the scenes (or the path in `VITRAL_LIMITS_FILE`):

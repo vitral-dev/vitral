@@ -132,6 +132,19 @@ pub const FETCH_LIMIT: Duration = Duration::from_secs(30);
 /// 1 MiB covers an API JSON payload and cuts off an unbounded download.
 pub const MAX_FETCH_BODY_BYTES: u64 = 1024 * 1024;
 
+/// Longest a single outbound connection may take to establish. The whole request, redirects and
+/// body included, is still bounded by `FETCH_LIMIT`.
+pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum body of an outbound request. Generous (a file upload to a third-party API) but finite.
+pub const MAX_FETCH_REQUEST_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Redirects an outbound request follows before failing (the same number browsers use).
+pub const MAX_FETCH_REDIRECTS: usize = 20;
+
+/// Maximum size of a response's headers, names and values together.
+pub const MAX_FETCH_HEADER_BYTES: usize = 64 * 1024;
+
 /// Maximum body of `POST /api/*`. Anything larger gets a 413, before running.
 /// Same number as `ctx.fetch`: the arguments JSON goes into the isolate.
 pub const MAX_API_BODY_BYTES: u64 = 1024 * 1024;
