@@ -16,6 +16,8 @@ cli/node_modules
 scripts/sdk/node_modules
 # Generated copy of scenes/members.ts (components/members/build.ts). Never edited by hand.
 components/members/server.ts
+# Generated copy of scenes/orgs/orgs.ts (client/orgs/build-component.ts). Never edited by hand.
+client/orgs/server.ts
 deploy/.env
 # Dev identity and scenes of docker-compose.dev.yml (scripts/dev-identity.ts): holds a private key.
 /.vitral-dev
