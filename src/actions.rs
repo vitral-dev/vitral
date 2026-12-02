@@ -14,8 +14,170 @@ use crate::db;
 use crate::isolate::{self, CallFail, Fail, Pool};
 use crate::limits::{ACTION_LIMIT, MAX_FETCH_BODY_BYTES};
 use crate::mutate;
-use crate::registry::Registry;
+use crate::registry::{Registry, Tier};
 use crate::script;
+
+/// Runs action `name` on the tier it is registered for: strict isolates (`run`), a Node worker
+/// (`run_node`), or nothing yet for the web tier. Jobs and `/api/action` both come through here.
+///
+/// The arguments are as in `run`. `owner` is the job that runs it, if any: with one, steps are
+/// stored and replayed; without (a client's call) nothing is stored and `idempotency_key` only
+/// names the engine-added `Idempotency-Key` of a strict `fetch`. The caller enforces `access`
+/// first (`Engine::action_logged`); a job runs as `system` and has no gate.
+///
+/// A name that is not registered goes to `run`, which fails it the way it always did.
+pub async fn dispatch(
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    attempt: i32,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+) -> Result<Value, CallFail> {
+    let func = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?
+        .get(name)
+        .cloned();
+    dispatch_func(
+        func.as_ref(),
+        pool,
+        isolates,
+        scenes,
+        registry,
+        kick,
+        name,
+        args,
+        attempt,
+        idempotency_key,
+        owner,
+        identity,
+    )
+    .await
+}
+
+/// `dispatch` for a function the caller already read from the registry. `/api/action` reads it
+/// once and uses that same entry to check access, gate and run, so a deploy in between cannot
+/// gate one version and run another.
+pub async fn dispatch_func(
+    func: Option<&crate::registry::Func>,
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    attempt: i32,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+) -> Result<Value, CallFail> {
+    let func = func.map(|func| (func.tier, func.returns.clone()));
+    match func {
+        None | Some((Tier::Strict, _)) => {
+            run(
+                pool,
+                isolates,
+                scenes,
+                registry,
+                kick,
+                name,
+                args,
+                attempt,
+                idempotency_key,
+                owner,
+                identity,
+            )
+            .await
+        }
+        Some((Tier::Web, _)) => Err(CallFail::Unavailable(format!(
+            "{name} is a web action, and the web tier is not supported yet"
+        ))),
+        Some((Tier::Node, returns)) => {
+            // A Node action runs once. Its code is not deterministic (SDK retries, timers,
+            // `Promise.all`), so replaying a journal by call position could hand one mutation
+            // another's stored result, and its external calls cannot be replayed at all. A job
+            // (`owner`) therefore keeps the longer action limit but gets no journal: its
+            // `runMutation` calls commit directly, and `jobs::finish_action` makes a failure final.
+            let limit = if owner.is_some() {
+                ACTION_LIMIT
+            } else {
+                crate::limits::HTTP_ACTION_LIMIT
+            };
+            let node = scenes.node();
+            let (Some(workers), Some(module)) = (node.pool(), node.module()) else {
+                return Err(CallFail::Unavailable(node.call_error()));
+            };
+            // The app's variables, as `process.env` is for a strict action; `version` is what a
+            // worker's warm key follows.
+            let env = scenes.env();
+            let vars = env
+                .vars
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect();
+            let value = run_node(
+                workers,
+                &module,
+                env.version,
+                &vars,
+                pool,
+                isolates,
+                scenes,
+                registry,
+                kick,
+                name,
+                args,
+                idempotency_key,
+                limit,
+                None,
+                identity,
+            )
+            .await?;
+            // A strict action checks `returns` inside its isolate, before the call ends.
+            if let Some(returns) = returns {
+                crate::registry::validate_value(&returns, &value)
+                    .map_err(|err| CallFail::caller(format!("returns: {err}")))?;
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// A public action called by a client (`/api/action`): the same checks a query or mutation gets,
+/// in the same order. An internal function does not exist for the caller, and a public action
+/// that declares no `access` is refused whatever `VITRAL_ACCESS` says: nothing a client could not
+/// call before becomes callable by deploying this engine, and an action reaches outside the
+/// engine. Returns the function so the caller can read its `access`.
+pub(crate) fn ensure_action(
+    registry: &Arc<Mutex<Registry>>,
+    name: &str,
+    args: &Value,
+) -> Result<crate::registry::Func, CallFail> {
+    let registry = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?;
+    let func = registry
+        .get(name)
+        .ok_or_else(|| CallFail::not_registered(name))?;
+    if func.internal {
+        return Err(CallFail::not_registered(name));
+    }
+    if func.kind != crate::registry::Kind::Action {
+        return Err(CallFail::caller("it is not an action"));
+    }
+    crate::registry::validate_args(&func.args, args).map_err(CallFail::caller)?;
+    if func.access.is_none() {
+        return Err(CallFail::caller(crate::access::NOT_DECLARED));
+    }
+    Ok(func.clone())
+}
 
 /// Runs the action outside the transaction that claimed the job.
 /// Each `fetch` and each `runMutation` is a step `n` with key `<idempotencyKey>:<n>`.
@@ -43,7 +205,7 @@ pub async fn run(
             .map_err(|_| CallFail::internal("registry lock poisoned"))?
             .get(name)
             .and_then(crate::access::expected_policy),
-        gate_only: false,
+        ..Default::default()
     };
     let source = script::build_checked(
         scenes,
@@ -158,6 +320,7 @@ pub async fn run(
 /// (`run` reports the latter as the caller's failure).
 ///
 /// The caller must enforce the function's `access` before calling this: nothing here checks it.
+/// `dispatch` passes no `owner` for a Node action, so no step is journaled (see there).
 ///
 /// Only `ctx.runMutation` is served. `runQuery` and `runAction` answer "not supported yet": an
 /// action does not use the database. A mutation is step `n` with key `<idempotencyKey>:<n>`,
@@ -175,6 +338,7 @@ pub async fn run_node(
     name: &str,
     args: &Value,
     idempotency_key: &str,
+    limit: Duration,
     owner: Option<Owner<'_>>,
     identity: Option<&Value>,
 ) -> Result<Value, CallFail> {
@@ -182,11 +346,6 @@ pub async fn run_node(
         .and_then(|i| i.get("$serverKey"))
         .and_then(|k| k.get("tenantId"))
         .and_then(Value::as_str);
-    let limit = if owner.is_none() {
-        crate::limits::HTTP_ACTION_LIMIT
-    } else {
-        ACTION_LIMIT
-    };
     // Same as the `RunMutation` arm of `run`.
     let mutation = |n: i64, mname: String, margs: Value| -> futures_util::future::BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
@@ -619,6 +778,125 @@ fn fetch_body_too_large(status: u64) -> String {
     format!(
         "fetch response (status {status}) exceeds the limit of {MAX_FETCH_BODY_BYTES} bytes"
     )
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::access::Access;
+    use crate::registry::{Func, Kind, V};
+
+    fn func(kind: Kind, tier: Tier, internal: bool, access: Option<Access>) -> Func {
+        let mut args = BTreeMap::new();
+        args.insert("n".to_string(), V::Number);
+        Func {
+            kind,
+            args,
+            returns: None,
+            internal,
+            http: false,
+            access,
+            tier,
+        }
+    }
+
+    fn registry() -> Arc<Mutex<Registry>> {
+        let mut reg = Registry::default();
+        let user = || Some(Access::User);
+        let funcs = [
+            ("open", func(Kind::Action, Tier::Strict, false, user())),
+            ("noAccess", func(Kind::Action, Tier::Strict, false, None)),
+            ("hidden", func(Kind::Action, Tier::Strict, true, None)),
+            ("read", func(Kind::Query, Tier::Strict, false, user())),
+            ("web", func(Kind::Action, Tier::Web, false, user())),
+            ("node", func(Kind::Action, Tier::Node, false, user())),
+        ];
+        for (name, func) in funcs {
+            reg.insert(name.into(), func);
+        }
+        Arc::new(Mutex::new(reg))
+    }
+
+    #[test]
+    fn a_client_call_sees_only_public_actions_with_access_and_valid_args() {
+        let reg = registry();
+        let good = json!({ "n": 1 });
+        assert!(ensure_action(&reg, "open", &good).is_ok());
+        assert!(matches!(
+            ensure_action(&reg, "missing", &good),
+            Err(CallFail::NotRegistered(_))
+        ));
+        // An internal function does not exist for a client, whatever the arguments are.
+        assert!(matches!(
+            ensure_action(&reg, "hidden", &json!({})),
+            Err(CallFail::NotRegistered(_))
+        ));
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "read", &good) else {
+            panic!("a query is not an action")
+        };
+        assert_eq!(text, "it is not an action");
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "open", &json!({ "n": "x" })) else {
+            panic!("bad args")
+        };
+        assert!(text.contains("n"), "{text}");
+        // Nothing becomes callable from outside by being deployed without `access`.
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "noAccess", &good) else {
+            panic!("no access")
+        };
+        assert_eq!(text, "access not declared");
+    }
+
+    async fn dispatch_on(reg: &Arc<Mutex<Registry>>, name: &str) -> Result<Value, CallFail> {
+        // Neither tier below reaches the database or an isolate: the pool never connects.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let isolates = Pool::new(1, 1);
+        let scenes = script::Scenes::new(String::new(), Default::default());
+        dispatch(
+            &pool,
+            &isolates,
+            &scenes,
+            reg,
+            &Kick::new(),
+            name,
+            &json!({}),
+            1,
+            "key",
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_web_tier_is_not_supported_yet() {
+        let Err(CallFail::Unavailable(text)) = dispatch_on(&registry(), "web").await else {
+            panic!("expected Unavailable")
+        };
+        assert!(text.contains("not supported yet"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_node_action_without_node_says_node_runtime_unavailable() {
+        // No runtime is set on these scenes: Node is off.
+        let Err(err) = dispatch_on(&registry(), "node").await else {
+            panic!("expected an error")
+        };
+        assert!(
+            err.is_engine(),
+            "it is the engine's to fix, not the caller's"
+        );
+        let CallFail::Unavailable(text) = err else {
+            panic!("expected Unavailable")
+        };
+        // The caller does not learn how the operator configures the engine.
+        assert_eq!(text, "node_runtime_unavailable");
+    }
 }
 
 #[cfg(test)]

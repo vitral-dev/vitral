@@ -191,12 +191,13 @@ query("a", { args: { tenantId: v.string() }, handler: async () => 1 });`);
     ).toEqual([]);
   });
 
-  test("a public action is a finding and internalAction is not", () => {
+  test("a public action needs access like a mutation, and internalAction does not", () => {
     const found = lint(`action("deliverPing", { args: {}, handler: async () => 1 });
+action("declared", { args: {}, access: "user", handler: async () => 1 });
 internalAction("ok", { args: {}, handler: async () => 1 });`);
     expect(found).toHaveLength(1);
     expect([found[0]!.kind, found[0]!.name]).toEqual(["action", "deliverPing"]);
-    expect(found[0]!.message).toContain("internalAction");
+    expect(found[0]!.message).toMatch(/^missing access/);
     // A method call named `action` is not a definition.
     expect(lint('ctx.action("x", {});')).toEqual([]);
   });
@@ -470,7 +471,7 @@ describe("repo scenes", () => {
     expect(found.some((f) => f.name === "listTasks" && f.message.startsWith("missing access"))).toBe(true);
     expect(found.some((f) => f.name === "addTask" && f.message.startsWith("missing access"))).toBe(true);
     expect(lintSource("board.ts", board)).toEqual([]);
-    // A public action too.
+    // A public action without `access` too.
     const effects = readFileSync(new URL("effects.ts", scenes), "utf8");
     const actionFound = lintSource(
       "effects.ts",

@@ -67,6 +67,12 @@ describe("deploy body", () => {
     expect(JSON.stringify(deployBody(js, []))).toBe(JSON.stringify({ units: [{ name: "app", js }] }));
   });
 
+  test('a "use node" module rides on the app unit only', () => {
+    const body = deployBody("app();", [{ name: "a", js: "a();", manifest: { name: "a" } }], "export const x = 1;");
+    expect(body.units[0]).not.toHaveProperty("node");
+    expect(body.units[1]).toEqual({ name: "app", js: "app();", node: { js: "export const x = 1;" } });
+  });
+
   test("components come first, in order, with their manifest; the app is last and has none", () => {
     const body = deployBody("app();", [
       { name: "a", js: "a();", manifest: { name: "a" } },

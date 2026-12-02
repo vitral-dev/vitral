@@ -17,17 +17,6 @@ test("query, mutation and action hit /api with Bearer and no Origin", async () =
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     seen.push({ url: String(input), init: init ?? {} });
     const url = String(input);
-    if (url.endsWith("/api/action")) {
-      return new Response(
-        JSON.stringify({
-          status: "error",
-          errorMessage:
-            "an action can only be scheduled from a mutation with ctx.scheduler.runAt and idempotencyKey; /api/action does not run it",
-          logLines: [],
-        }),
-        { status: 400, headers: { "content-type": "application/json" } },
-      );
-    }
     return new Response(
       JSON.stringify({
         status: "success",
@@ -45,12 +34,11 @@ test("query, mutation and action hit /api with Bearer and no Origin", async () =
     });
     const queried = await client.query("listTasks", { tenantId: "A" });
     const mutated = await client.mutation("addTask", { tenantId: "A", title: "x" });
-    await expect(client.action("deliverPing", { tenantId: "A" })).rejects.toThrow(
-      "scheduled from a mutation",
-    );
+    const acted = await client.action("deliverPing", { tenantId: "A" });
 
     expect(queried).toEqual({ id: "t1", kind: "query" });
     expect(mutated).toEqual({ id: "t1", kind: "mutation" });
+    expect(acted).toEqual({ id: "t1", kind: "action" });
     expect(seen.map((call) => call.url)).toEqual([
       "http://127.0.0.1:8787/api/query",
       "http://127.0.0.1:8787/api/mutation",

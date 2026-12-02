@@ -5917,6 +5917,7 @@ mod tests {
                     user_field: Some("uid".into()),
                     role: Some(vec!["admin".into()]),
                 })),
+                tier: crate::registry::Tier::Strict,
             },
         );
         let team = info_from("team", true, Some(false), &def, Vec::new(), None, &registry).unwrap();

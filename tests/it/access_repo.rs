@@ -34,7 +34,6 @@ async fn repo_scenes_start_under_enforce() {
             .unwrap_or_else(|err| panic!("[{label}] does not start under enforce: {err}"));
         let report = access::report(&server.engine.registry_snapshot());
         assert!(report.missing.is_empty(), "[{label}] without access: {:?}", report.missing);
-        assert!(report.public_actions.is_empty(), "[{label}] public actions: {:?}", report.public_actions);
         assert!(!report.by_mode.is_empty(), "[{label}] no function declares access");
         server.shutdown().await;
     }

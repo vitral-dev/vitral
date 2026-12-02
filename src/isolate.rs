@@ -47,6 +47,9 @@ pub enum CallFail {
     NotLoggedIn,
     /// No free isolate in time: 503 on a route; the WebSocket shows it as is. Engine-side.
     Busy,
+    /// The function needs a runtime this engine does not have (a Node action with `VITRAL_NODE`
+    /// unset): 503 over HTTP, with this text, which says what to enable. Engine-side.
+    Unavailable(String),
     /// The query's snapshot collided with a write: `query::run` reads it again. Engine-side.
     Reread,
     /// The snapshot saw an in-scope commit without a number and could not be labeled: it gets numbered and reread.
@@ -86,9 +89,10 @@ impl CallFail {
 
     pub fn message(&self) -> &str {
         match self {
-            Self::Caller(message) | Self::Internal(message) | Self::NotRegistered(message) => {
-                message
-            }
+            Self::Caller(message)
+            | Self::Internal(message)
+            | Self::NotRegistered(message)
+            | Self::Unavailable(message) => message,
             Self::Limited(limited) => &limited.message,
             Self::NotLoggedIn => NOT_LOGGED_IN,
             Self::Busy => BUSY,
@@ -102,7 +106,7 @@ impl CallFail {
     pub fn is_engine(&self) -> bool {
         matches!(
             self,
-            Self::Internal(_) | Self::Busy | Self::Reread | Self::Unnumbered
+            Self::Internal(_) | Self::Busy | Self::Unavailable(_) | Self::Reread | Self::Unnumbered
         )
     }
 
@@ -110,7 +114,9 @@ impl CallFail {
     /// failure (SQL, isolate, registry) as "internal error", with the details only in the log.
     pub fn public_message(&self, what: &str) -> String {
         match self {
-            Self::Caller(message) | Self::NotRegistered(message) => message.clone(),
+            Self::Caller(message) | Self::NotRegistered(message) | Self::Unavailable(message) => {
+                message.clone()
+            }
             Self::NotLoggedIn => NOT_LOGGED_IN.into(),
             Self::Limited(limited) => limited.message.clone(),
             Self::Busy => BUSY.into(),
@@ -123,9 +129,10 @@ impl CallFail {
 
     pub fn into_message(self) -> String {
         match self {
-            Self::Caller(message) | Self::Internal(message) | Self::NotRegistered(message) => {
-                message
-            }
+            Self::Caller(message)
+            | Self::Internal(message)
+            | Self::NotRegistered(message)
+            | Self::Unavailable(message) => message,
             Self::Limited(limited) => limited.message,
             other => other.message().to_string(),
         }

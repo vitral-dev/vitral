@@ -201,6 +201,8 @@ pub struct Engine {
     worker: bool,
     /// Scenes source (`dir` or `push`), the live bundle and the last deploy failure.
     deploys: crate::deploy::Tracker,
+    /// Cap on a client's concurrent action calls, so jobs and crons keep isolates and workers.
+    client_actions: crate::action_slots::ClientSlots,
 }
 
 impl Engine {
@@ -265,6 +267,24 @@ impl Engine {
         source: crate::deploy::ScenesSource,
         ext: crate::extwrites::Config,
     ) -> Result<Arc<Self>, String> {
+        // `VITRAL_NODE` unset is no Node: nothing starts, and the engine boots as it always did.
+        let node = crate::node::runtime::NodeRuntime::from_env()?;
+        Self::boot_with_node(pool, scenes_dir, worker, file_root, access, source, ext, node).await
+    }
+
+    /// `boot_with_ext` with the Node tier as a parameter, like `ext` (tests start several engines
+    /// in one process, so they do not read `VITRAL_NODE`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn boot_with_node(
+        pool: PgPool,
+        scenes_dir: &Path,
+        worker: bool,
+        file_root: PathBuf,
+        access: crate::access::Mode,
+        source: crate::deploy::ScenesSource,
+        ext: crate::extwrites::Config,
+        node: crate::node::runtime::NodeRuntime,
+    ) -> Result<Arc<Self>, String> {
         use crate::deploy::ScenesSource;
         std::fs::create_dir_all(&file_root)
             .map_err(|err| format!("file directory: {err}"))?;
@@ -300,19 +320,26 @@ impl Engine {
             },
         };
         let scenes = Arc::new(script::Scenes::new(units.scene_js(), env));
+        scenes.set_node(Arc::new(node));
+        scenes.node().install(units.node_module());
         scenes.set_access_enforce(access.is_enforce());
         scenes.set_log_writer(crate::logs::Writer::spawn(&pool));
         let limits_file = crate::quota::file_path(scenes_dir);
         crate::quota::install(crate::quota::load(&limits_file)?);
         auth.refresh_all().await;
         let registry = Arc::new(Mutex::new(Registry::default()));
+        let action_isolates = crate::limits::env_usize(
+            "VITRAL_ACTION_ISOLATES",
+            crate::limits::action_isolates_default(),
+        );
         let isolates = Arc::new(Pool::new(
             crate::limits::env_usize("VITRAL_ISOLATES", 4),
-            crate::limits::env_usize(
-                "VITRAL_ACTION_ISOLATES",
-                crate::limits::action_isolates_default(),
-            ),
+            action_isolates,
         ));
+        let client_actions = crate::action_slots::ClientSlots::sized(
+            action_isolates,
+            scenes.node().pool().map_or(0, |pool| pool.workers()),
+        );
         // Registration, `access` (a warning in `warn`, an error in `enforce`) and crons, before
         // touching indexes, crons or workers: an engine that fails to start leaves nothing half done.
         let crons = match load_checked(&pool, &isolates, &scenes, &units, &registry, access).await {
@@ -323,6 +350,7 @@ impl Engine {
                 *registry.lock().map_err(|_| "registry lock poisoned".to_string())? = Registry::default();
                 units = crate::deploy::Units::app("");
                 scenes.install_js(units.scene_js());
+                scenes.node().install(None);
                 applied_at = None;
                 boot_error = Some(format!("the stored bundle did not load at boot: {err}"));
                 Vec::new()
@@ -425,6 +453,7 @@ impl Engine {
             access,
             worker,
             deploys,
+            client_actions,
         });
         crate::sequence::spawn(
             engine.pool.clone(),
@@ -548,7 +577,44 @@ impl Engine {
         if len > crate::deploy::MAX_BUNDLE_BYTES {
             return Err(DeployError::TooLarge(len));
         }
-        Ok(self.evaluate_bundle(units).await?.0)
+        let mut units = units.clone();
+        self.analyze_node(&mut units).await?;
+        Ok(self.evaluate_bundle(&units).await?.0)
+    }
+
+    /// Reads what the app unit's `"use node"` module exports, from a worker (`NodePool::analyze`),
+    /// into `units`. Without Node the deploy is refused (`node_runtime_unavailable`): nothing
+    /// could run the actions it would register.
+    async fn analyze_node(&self, units: &mut crate::deploy::Units) -> Result<(), crate::deploy::DeployError> {
+        use crate::deploy::{DeployError, NodeAction};
+        let Some(node) = units.node_mut() else {
+            return Ok(());
+        };
+        let runtime = self.scenes.node();
+        let Some(workers) = runtime.pool() else {
+            return Err(DeployError::NodeUnavailable(runtime.unavailable()));
+        };
+        let module = crate::node::pool::Artifact { hash: node.hash.clone(), source: node.source.clone() };
+        let deadline = tokio::time::Instant::now() + crate::limits::REGISTER_LIMIT;
+        let found = workers
+            .analyze(&module, deadline)
+            .await
+            .map_err(|err| match err {
+                // Not the developer's module: no free worker in time, or no runtime.
+                crate::node::worker::NodeError::Busy => DeployError::NodeBusy(err.to_string()),
+                crate::node::worker::NodeError::Unavailable(_) => DeployError::NodeUnavailable(runtime.unavailable()),
+                err => DeployError::Invalid(format!("the node module did not load: {err}")),
+            })?;
+        node.actions = found
+            .into_iter()
+            .map(|d| NodeAction {
+                name: d.name,
+                args: d.args,
+                returns: Some(d.returns).filter(|v| !v.is_null()),
+                access: Some(d.access).filter(|v| !v.is_null()),
+            })
+            .collect();
+        Ok(())
     }
 
     /// Evaluates `units` into a registry of its own with the boot checks. Touches nothing live.
@@ -570,11 +636,13 @@ impl Engine {
 
     async fn deploy_checked(
         self: &Arc<Self>,
-        units: crate::deploy::Units,
+        mut units: crate::deploy::Units,
         sha256: &str,
     ) -> Result<crate::deploy::Applied, crate::deploy::DeployError> {
         use crate::deploy::DeployError;
         let closed = || DeployError::Store("registry lock poisoned".into());
+        // 0. A Node module is analyzed first: its exports are registered like declarations.
+        self.analyze_node(&mut units).await?;
         // 1. Validate in a registry of its own. The live code, registry and indexes stay as they are.
         let (next, crons) = self.evaluate_bundle(&units).await?;
         let components = Arc::new(units.installed());
@@ -600,6 +668,7 @@ impl Engine {
             let mut live = self.registry.lock().map_err(|_| closed())?;
             *live = next.clone();
             self.scenes.install_js(units.scene_js());
+            self.scenes.node().install(units.node_module());
             drop(live);
             // Subscriptions ran with the old generation (`Scenes::generation`): the drain re-runs
             // them. Scheduled here, before any later await, so a failure below cannot leave
@@ -1081,6 +1150,72 @@ impl Engine {
             out
         });
         (out, if replayed { Vec::new() } else { lines })
+    }
+
+    /// A client's call to a public action (`POST /api/action`), run synchronously with its `logLines`
+    /// (also when it fails). Order, as for a mutation: session, the action's rate, then visibility,
+    /// arguments and `access` declared (`actions::ensure_action`), then the gate, then the handler.
+    ///
+    /// The gate runs on its own before the handler, with the caller's identity (`query::gate_check`):
+    /// an action has no database, and this is the same `members` read a query's gate does. It spends
+    /// a query token, like a replay's gate. The handler then runs as its caller and nothing is
+    /// stored: no owner, so no journal and no retries. `returns` is checked where the action runs
+    /// (`actions::dispatch`). The key only names the `Idempotency-Key` a strict `fetch` sends.
+    pub async fn action_logged(
+        &self,
+        name: &str,
+        args: &Value,
+        who: &Principal,
+    ) -> (Result<Value, CallFail>, Vec<String>) {
+        let tenant = who.tenant(args);
+        let call = crate::tenants::Call::begin(tenant, crate::tenants::Class::Action);
+        if let Err(err) = self.ensure_session(who).await {
+            call.end(err.is_engine());
+            return (Err(err), Vec::new());
+        }
+        let meta = crate::logs::Meta { function: name, kind: "action", tenant: Some(tenant) };
+        let identity = who.identity();
+        let identity = identity.as_ref().map(|i| &i.value);
+        let run = async {
+            crate::quota::take(call.usage(), tenant, crate::quota::Rate::Actions, 1.0)?;
+            // The registry entry is read once: the access check, the gate and the run all use it.
+            let func = crate::actions::ensure_action(&self.registry, name, args)?;
+            // Held until the action ends; a full engine or tenant answers `server busy` at once.
+            let _slot = self.client_actions.enter(tenant, func.tier)?;
+            if func.access.as_ref().is_some_and(crate::access::Access::has_gate_rule) {
+                crate::quota::take(call.usage(), tenant, crate::quota::Rate::Queries, 1.0)?;
+                query::gate_check_func(
+                    &self.query_pool,
+                    &self.isolates,
+                    &self.scenes,
+                    &self.registry,
+                    &func,
+                    name,
+                    args,
+                    identity,
+                )
+                .await?;
+            }
+            let key = format!("action:{}", ulid::Ulid::new());
+            crate::actions::dispatch_func(
+                Some(&func),
+                &self.pool,
+                &self.isolates,
+                &self.scenes,
+                &self.registry,
+                &self.kick,
+                name,
+                args,
+                1,
+                &key,
+                None,
+                identity,
+            )
+            .await
+        };
+        let (out, lines) = crate::logs::capture(self.scenes.log_writer(), meta, log_fail, run).await;
+        call.end(out.as_ref().is_err_and(CallFail::is_engine));
+        (out, crate::logs::client_lines(&lines))
     }
 
     /// Visibility and the args first (`ensure_mutation` for a client), so a client cannot probe an
@@ -1911,6 +2046,7 @@ async fn load_checked(
     register_scenes(pool, isolates, scenes, registry)
         .await
         .map_err(DeployError::Invalid)?;
+    register_node(units, registry).map_err(DeployError::Invalid)?;
     let reg = registry
         .lock()
         .map_err(|_| DeployError::Invalid("registry lock poisoned".into()))?
@@ -1920,6 +2056,37 @@ async fn load_checked(
     let report = crate::access::report(&reg);
     crate::access::apply(&report, access).map_err(DeployError::Invalid)?;
     validate_crons(&reg).map_err(DeployError::Invalid)
+}
+
+/// Registers what the app unit's `"use node"` module exports as actions of the Node tier, after
+/// the scenes (so a name a scene already uses is a clash, not an overwrite). They go through the
+/// same declaration checks as a strict `action(...)`. Needs no Node: the exports were read at
+/// deploy and are stored with the unit.
+fn register_node(units: &crate::deploy::Units, registry: &Arc<Mutex<Registry>>) -> Result<(), String> {
+    use crate::registry::Tier;
+    let Some(node) = units.node() else {
+        return Ok(());
+    };
+    let poisoned = || "registry lock poisoned".to_string();
+    registry.lock().map_err(|_| poisoned())?.set_unit(crate::deploy::APP_UNIT.to_string());
+    for action in &node.actions {
+        let name = &action.name;
+        if registry.lock().map_err(|_| poisoned())?.get(name).is_some() {
+            return Err(format!("the node action {name} has the name of another function"));
+        }
+        // `custom` says the handler checks the caller, and a Node action has no `ctx.auth` to do it with.
+        if let Some(raw) = &action.access
+            && matches!(crate::access::parse(raw), Ok(crate::access::Access::Custom(_)))
+        {
+            return Err(format!(
+                "the node action {name}: access custom is not supported in node actions yet (they have no ctx.auth)"
+            ));
+        }
+        db::register_in(registry, "action", name.clone(), &action.args, action.returns.as_ref(), action.access.as_ref(), false)
+            .map_err(|err| format!("the node action {name}: {err}"))?;
+        registry.lock().map_err(|_| poisoned())?.set_tier(name, Tier::Node);
+    }
+    Ok(())
 }
 
 /// Crons are always validated: each one calls a registered mutation or action, with valid args.

@@ -199,9 +199,9 @@ const TEMPLATE: &str = r#"
       kind, name, args: def.args, returns: def.returns === undefined ? null : def.returns,
       access, http: false,
     });
-    // Only a public query or mutation has a gate here (`__gate`); the httpAction brings its own.
+    // Only a public query, mutation or action has a gate here (`__gate`); the httpAction brings its own.
     const hasTenant = def.args !== undefined && def.args !== null && Object.prototype.hasOwnProperty.call(def.args, "tenantId");
-    const policy = __freezePolicy(kind === "query" || kind === "mutation" ? __policyOf(access, hasTenant) : { mode: "skip", hasTenant });
+    const policy = __freezePolicy(kind === "query" || kind === "mutation" || kind === "action" ? __policyOf(access, hasTenant) : { mode: "skip", hasTenant });
     if (def.returns === undefined) { __handlers.set(name, Object.freeze({ policy, http: false, run: def.handler })); return; }
     __handlers.set(name, Object.freeze({ policy, http: false, run: async (ctx, args) => {
       const raw = await def.handler(ctx, args);
@@ -769,7 +769,9 @@ const TEMPLATE: &str = r#"
     const __next = JSON.parse(__inputText);
     __vitralInput = __next;
     if (!__next.call) return null;
-    const __e = __handlers.get(__next.name);
+    // A Node action has no handler in this scene: for its gate-only call Rust sends the whole policy
+    // (`access::standalone_policy`), which the scene cannot influence.
+    const __e = __next.gate === true && __next.policy ? { policy: __freezePolicy(__next.policy), run() {} } : __handlers.get(__next.name);
     if (__e === undefined || typeof __e.run !== "function") throw new Error("function not registered: " + __next.name);
     __logTok = __tok;
     const __c = (op, payload) => __opCall(__tok, op, payload === undefined ? {} : payload);
@@ -788,7 +790,8 @@ const TEMPLATE: &str = r#"
       return null;
     }
     // The gate runs after the arguments are validated (by Rust, before the isolate) and before the handler.
-    // An action has none: it is scheduled by a mutation or a cron (the httpAction carries its own inside).
+    // An action has none here: it has no database. When a client calls it, Rust first runs the gate alone
+    // (above, `query::gate_check`); a job or a cron is `system`. The httpAction carries its own inside.
     if (__next.kind !== "action") await __gate(__e.policy, __st, __ctx, __args);
     // The handler is called without a receiver (`this` is not the `__handlers` entry). Only the http
     // route receives the caller state: a scene handler sees (ctx, args) and nothing else, because
@@ -820,6 +823,9 @@ pub struct Scenes {
     writes: tokio::sync::RwLock<()>,
     /// The engine's `function_logs` writer (set by `Engine::boot`).
     log_writer: std::sync::OnceLock<crate::logs::Writer>,
+    /// The Node tier (`VITRAL_NODE`): its pool and the live `"use node"` module. Set once by
+    /// `Engine::boot`; without it there is no Node (`node()` answers a runtime that is off).
+    node: std::sync::OnceLock<Arc<crate::node::runtime::NodeRuntime>>,
     env: std::sync::RwLock<Arc<crate::envvars::Snapshot>>,
     /// This engine's `VITRAL_ACCESS=enforce`. Set once at startup, before the scenes are evaluated:
     /// it goes into the script text, so a different mode is different code and a different warm scene.
@@ -838,6 +844,7 @@ impl Scenes {
             code_gen: std::sync::atomic::AtomicU64::new(0),
             writes: tokio::sync::RwLock::new(()),
             log_writer: Default::default(),
+            node: Default::default(),
             env: std::sync::RwLock::new(env),
             access_enforce: Default::default(),
         }
@@ -853,6 +860,17 @@ impl Scenes {
 
     pub fn log_writer(&self) -> Option<&crate::logs::Writer> {
         self.log_writer.get()
+    }
+
+    pub fn set_node(&self, node: Arc<crate::node::runtime::NodeRuntime>) {
+        let _ = self.node.set(node);
+    }
+
+    pub fn node(&self) -> Arc<crate::node::runtime::NodeRuntime> {
+        self.node
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(crate::node::runtime::NodeRuntime::off()))
     }
 
     pub fn env(&self) -> Arc<crate::envvars::Snapshot> {
@@ -1011,8 +1029,11 @@ pub struct Check {
     /// The policy Rust validated at load time (`access::expected_policy`): the prelude compares it
     /// with the one its scene built and fails if they differ.
     pub expected: Option<Value>,
-    /// Only the gate, no handler (idempotent replay): see `query::gate_check`.
+    /// Only the gate, no handler (idempotent replay, or a client's action call): see `query::gate_check`.
     pub gate_only: bool,
+    /// The whole policy of a function the scene has no handler for (a Node action), for a gate-only
+    /// call (`access::standalone_policy`).
+    pub policy: Option<Value>,
 }
 
 pub fn build<S: SceneCode + ?Sized>(
@@ -1091,6 +1112,7 @@ pub fn build_checked<S: SceneCode + ?Sized>(
         "identity": identity,
         "access": check.expected,
         "gate": check.gate_only,
+        "policy": check.policy,
     });
     let (js, env) = scenes.code();
     let env_text = env.as_ref().map_or(EMPTY_ENV, |e| e.js_literal.as_str());

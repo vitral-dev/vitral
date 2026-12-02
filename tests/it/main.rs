@@ -21,6 +21,7 @@ mod support;
 
 mod access;
 mod access_check;
+mod action_dispatch;
 mod access_drift;
 mod access_lint;
 mod access_repo;

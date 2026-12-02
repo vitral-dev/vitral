@@ -676,7 +676,7 @@ pub fn register_in(
         .map(|raw| crate::access::parse(raw).map_err(|err| format!("{name}: {err}")))
         .transpose()?;
     if let Some(access) = &access {
-        crate::access::validate(&name, access, kind, internal, http, &args)?;
+        crate::access::validate(&name, access, internal, http, &args)?;
     }
     let mut reg = registry
         .lock()
@@ -710,6 +710,7 @@ pub fn register_in(
             internal,
             http,
             access,
+            tier: registry::Tier::Strict,
         },
     );
     Ok(())

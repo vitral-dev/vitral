@@ -115,7 +115,7 @@ describe("Reporter", () => {
     report.attempt("x");
     expect(err.text().split(CLEAR)).toHaveLength(2);
     // Lint warnings of a successful attempt are replaced too.
-    report.warning("scenes/a.ts:1: action \"x\": use internalAction");
+    report.warning("scenes/a.ts:1: action \"x\": missing access");
     report.success("deployed def");
     report.attempt("x");
     expect(err.text().split(CLEAR)).toHaveLength(3);

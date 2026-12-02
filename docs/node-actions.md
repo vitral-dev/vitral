@@ -1,9 +1,13 @@
 # Node actions
 
-**Experimental, and not enabled yet.** The pieces below exist in the engine, but nothing calls them:
-`"use node"` files are not recognized by deploy, by the CLI or by action dispatch. With `VITRAL_NODE`
-unset, which is the default, the engine never starts Node and nothing changes for an existing
-deployment.
+**Experimental, and development only.** A file that starts with `"use node"` is bundled by the CLI
+into a Node module, deployed with `POST /admin/deploy` and run by the engine on a Node worker. It
+needs `VITRAL_NODE=spawn-unsafe`, so today it is a local-development feature. With `VITRAL_NODE`
+unset, which is the default, the engine never starts Node, nothing changes for an existing
+deployment, and a deploy that carries a Node module is refused (see [Deploying](#deploying)).
+
+Not there yet: the egress proxy, the `sidecar` mode, the web tier (`"use web"`) and a retry-free
+(at-most-once) policy for scheduled Node actions.
 
 ## What `"use node"` is for
 
@@ -12,9 +16,74 @@ A file whose first statement is `"use node"` holds actions that run in a separat
 `node:net`, `node:crypto`, `node:stream`, `http`, a real `fetch`. The code is bundled into one ES module
 on the developer's machine; the engine never runs `npm install`.
 
-Such an action is `{ handler, args?, access? }` like any other: `handler(ctx, args)` with
-`ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`. There is no `ctx.fetch`. Node's own `fetch`
-and `http` are the network.
+Such an action is an **export** of the file: `export const sendMail = { args, access, returns?, handler }`.
+The export name is the action's name, as a client and `ctx.scheduler.runAt` call it. `handler(ctx,
+args)` has `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`. There is no `ctx.fetch` and no
+`ctx.auth`. Node's own `fetch` and `http` are the network.
+
+```ts
+"use node";
+import nodemailer from "nodemailer";
+
+export const sendMail = {
+  args: { tenantId: { t: "string" }, to: { t: "string" } },
+  access: "member",
+  returns: { t: "object", fields: { sent: { t: "boolean" } } },
+  handler: async (ctx, args) => {
+    // …
+    return { sent: true };
+  },
+};
+```
+
+`args` and `returns` are validators in the JSON form the strict `v.*` builders produce
+(`{ t: "string" }`, `{ t: "optional", inner: … }`), and `access` is any of the modes of
+[access](operations/access.md) except `{ custom }`: the handler has no `ctx.auth` to check the caller
+with. An export that is not an object with a `handler` function is not an action. Each action is
+exported by name from exactly one `"use node"` file: `export default`, and a name two files both
+export, fail the bundle (`vitral deploy`) instead of leaving the action out.
+
+## Deploying
+
+A file is a Node file if its **first statement** is the directive `"use node"` (comments may come
+before it). `vitral deploy` and `vitral dev` bundle those files apart from the rest:
+
+- One ES module for `platform: "node"`, with npm packages bundled in and the `node:*` built-ins
+  left external. The module's exports are the actions. Up to 4 MiB.
+- The other files are the strict script, as before. A strict file cannot import a `"use node"`
+  file: the CLI refuses it with the importing file and line. Call such an action by name with
+  `ctx.runAction`, or schedule it.
+
+The deploy body carries the module on the app unit, `{"name": "app", "js": "…", "node": {"js": "<module>"}}`
+(see [admin](operations/admin.md#post-admindeploy)). The engine loads the module in a worker to read
+what it exports, registers each export as a public `action` (it is listed with `runtime: "node"`
+in `GET /admin/functions`, and `api.d.ts` has it like any action) and stores the module once, by its
+SHA-256, in `node_artifacts`. The stored bundle keeps the exports, so an engine restarted without Node
+still boots, and only a call to a Node action fails. A name that a scene already uses, an invalid
+declaration, or `{ custom }` access makes the deploy `invalid_bundle`.
+
+This works in push mode only (`VITRAL_SCENES_SOURCE=push`, development): an engine that loads
+`SCENES_DIR` concatenates the `.ts` files as they are and cannot carry a Node module.
+
+With Node off (`VITRAL_NODE` unset, or `sidecar`, which is not implemented), a deploy or a
+`/admin/codegen` dry run that carries a module is refused: **409** `node_runtime_unavailable`, and
+nothing changes.
+
+## Calling
+
+A Node action runs where its caller asks, through the one dispatcher (`actions::dispatch`):
+
+- `POST /api/action` runs it synchronously as the caller, after the `access` gate and the
+  arguments check, and validates the result against `returns`. See [HTTP API](architecture.md#http-api).
+  The call is stored nowhere and not retried.
+- `ctx.scheduler.runAt` with an `idempotencyKey` and `cronJobs()` run it as a job, as `system`, with
+  no durable steps: its `ctx.runMutation` calls commit directly. **A Node job runs once**: a failure
+  is final (the job is `failed`, never queued again), and one found `running` after a crash is
+  marked `failed` too, because it may already have acted outside the engine. A strict action keeps
+  its journal and retries.
+
+With Node off, a call answers 503 `node_runtime_unavailable` (a job records the same text as its
+error); the log says what the operator can do. A `"use web"` action would answer "not supported yet": that tier does not exist.
 
 ## Modes
 
@@ -24,7 +93,7 @@ error.
 | `VITRAL_NODE` | Meaning |
 |---|---|
 | unset (or empty) | No Node. The engine starts either way. |
-| `sidecar` | The production form: a separate runner program connects to the engine, in its own container or under its own OS user. Parsed today; using it returns "not implemented yet". |
+| `sidecar` | The production form: a separate runner program connects to the engine, in its own container or under its own OS user. Parsed today; it is not implemented, so the engine runs as if Node were off (and says so). |
 | `spawn-unsafe` | The engine starts `node` itself, as child processes. **Local development only.** It uses the first `node` on the engine's `PATH`, or the absolute path in `VITRAL_NODE_BIN`. |
 
 Why `spawn-unsafe` is unsafe: the child runs under the engine's own OS user. Node code can read
@@ -67,7 +136,7 @@ otherwise.
 | Direction | Frame | Purpose |
 |---|---|---|
 | engine → worker | `load {artifact, hash}` | The bundled module's source. The worker writes it to a private temp dir (mode `0700`), imports it by file URL and removes the file. One per worker. |
-| | `analyze` | Answered with the action exports: `[{name, access}]`. |
+| | `analyze` | Answered with the action exports: `[{name, access, args, returns}]`, each as plain JSON (`args` defaults to `{}`, the rest to `null`). |
 | | `invoke {id, name, args, env}` | Calls `handler(ctx, args)`. `env` is the app's variables: they are `process.env` for this call, replacing everything, and are emptied after it. |
 | | `reply {seq, ok, value or error}` | The answer to a `call`. |
 | worker → engine | `ready` | Once, at start. The worker refuses to start on Node older than 22. |
@@ -98,15 +167,17 @@ id with it. Callbacks still being served when the result arrives are dropped wit
 
 ## How it plugs in
 
-`actions::run_node` is the one entry point for a Node action; nothing calls it yet. It takes the
-pool (`NodePool`, built by the caller from `NodeConfig`), the unit's bundled module (its hash and
-source), the unit's env version and variables, and the same inputs `actions::run` takes. The
-registry and deploy do not know about Node actions yet, so nothing selects this path.
+`actions::dispatch` looks the function up in the registry and, for a Node action, calls
+`actions::run_node`. It takes the pool (`NodePool`, which the engine builds once from `NodeConfig` at
+startup, only when `VITRAL_NODE` is set), the live module (its hash and source), the app's variables
+and their version, and the same inputs `actions::run` takes. `NodePool::analyze` is what a deploy
+uses to read a module's exports: it runs the module's top level on a worker of its own that is not
+kept for calls.
 
 **Pool.** At most `VITRAL_NODE_WORKERS` processes, started on demand. A call that finds every
 worker busy waits for one until its deadline and then fails with `server busy`. The deadline also
 covers starting and loading a worker and the call itself, and is the same limit as a strict
-action's (120 seconds, or 30 for an `httpAction`).
+action's (120 seconds, or 30 for a client's call and for an `httpAction`).
 
 **Warm reuse and recycling.** A worker is keyed by the artifact hash and the env version of the
 unit. A call takes an idle worker with the same key. Otherwise it starts one, first stopping idle

@@ -359,10 +359,13 @@ declare function mutation<S extends ArgsMap>(
   def: { args: S; access?: Access; returns?: Validator<unknown>; handler: (ctx: MutationCtx, args: ArgsMapOf<S>) => Promise<unknown> | unknown },
 ): void;
 
-/** @deprecated Use `internalAction`: a public `action` cannot be called from outside and does not load under `enforce`. */
+/**
+ * An action a client can call (`POST /api/action`) after its `access` gate, and that a mutation can
+ * schedule. Use `internalAction` for one only jobs and crons run.
+ */
 declare function action<S extends ArgsMap>(
   name: string,
-  def: { args: S; returns?: Validator<unknown>; handler: (ctx: ActionCtx, args: ArgsMapOf<S>) => Promise<unknown> | unknown },
+  def: { args: S; access?: Access; returns?: Validator<unknown>; handler: (ctx: ActionCtx, args: ArgsMapOf<S>) => Promise<unknown> | unknown },
 ): void;
 
 /** Like `query`, but no client (HTTP or WebSocket) can call it. */

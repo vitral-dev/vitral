@@ -83,7 +83,7 @@ impl Kind {
         match self {
             Self::Rate(Rate::Queries) => "queries per second",
             Self::Rate(Rate::Mutations) => "mutations per second",
-            Self::Rate(Rate::Actions) => "httpActions per second",
+            Self::Rate(Rate::Actions) => "action calls per second",
             Self::Rate(Rate::Jobs) => "jobs scheduled per second",
             Self::Rate(Rate::Fetch) => "fetch per second",
             Self::Subscriptions => "concurrent subscriptions",

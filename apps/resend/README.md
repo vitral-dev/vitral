@@ -251,8 +251,8 @@ function logs.
 - No batch send, no attachments, no `scheduled_at`, no templates.
 - No domains, audiences or contacts API, and no inbound email or delivery webhooks: `ok: true` means
   Resend accepted the email, not that it was delivered.
-- No way to call an action from a client: there is no `useAction` and `POST /api/action` is refused.
-  Only your own mutations and crons schedule it.
+- No way to call the action from a client: it is an `internalAction`, so `POST /api/action` answers
+  404 for it, and there is no `useAction`. Only your own mutations and crons schedule it.
 - No secret in options, no other host, no logging of requests.
 
 ## Layout

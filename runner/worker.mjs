@@ -23,7 +23,7 @@
 // Worker -> engine
 //   {type:"ready", node, protocol}     once, at start.
 //   {type:"loaded", ok, error?}        answer to `load`.
-//   {type:"analysis", ok, actions:[{name, access}], error?}
+//   {type:"analysis", ok, actions:[{name, access, args, returns}], error?}
 //   {type:"log", id, level, message}   level is the console method: log, info, warn, error, debug.
 //   {type:"call", id, seq, op, payload:{name, args}}
 //                                      op is "query", "mutation" or "action". `id` is the id of the
@@ -218,11 +218,26 @@ async function load(msg) {
   }
 }
 
+// A copy through JSON, so a declaration is data (a getter or a function in it would not survive).
+function plain(value) {
+  const text = JSON.stringify(value);
+  return text === undefined ? null : JSON.parse(text);
+}
+
 function analyze() {
   try {
     const actions = [];
     for (const [name, value] of Object.entries(loaded)) {
-      if (isAction(value)) actions.push({ name, access: value.access ?? null });
+      // The declaration goes to the engine as plain JSON, the form a strict `action(...)` registers:
+      // `args` and `returns` are validators ({t: "string"} ...), `access` is the declared access.
+      if (isAction(value)) {
+        actions.push({
+          name,
+          access: plain(value.access ?? null),
+          args: plain(value.args ?? {}),
+          returns: plain(value.returns ?? null),
+        });
+      }
     }
     send({ type: "analysis", ok: true, actions });
   } catch (error) {

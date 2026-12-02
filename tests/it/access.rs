@@ -252,12 +252,15 @@ action("ping", { args: {}, handler: async () => {} });
 query("ready", { args: {}, access: "user", handler: async () => 5 });
 "#;
     let err = start_scene(src, Mode::Enforce).await.err().expect("should have failed");
-    assert!(err.contains("ping") && err.contains("internalAction"), "{err}");
+    assert!(err.contains("ping") && err.contains("access"), "{err}");
     let (server, _dir) = start_scene(src, Mode::Warn).await.unwrap();
     server.shutdown().await;
-    // With internalAction, neither a warning nor an error.
+    // With internalAction, or with a declared access, neither a warning nor an error.
     let ok_src = src.replace("action(\"ping\"", "internalAction(\"ping\"");
     let (server, _dir) = start_scene(&ok_src, Mode::Enforce).await.unwrap();
+    server.shutdown().await;
+    let with_access = src.replace("action(\"ping\", { args: {}", "action(\"ping\", { args: {}, access: \"user\"");
+    let (server, _dir) = start_scene(&with_access, Mode::Enforce).await.unwrap();
     server.shutdown().await;
 }
 
@@ -271,7 +274,6 @@ async fn invalid_access_is_error_in_both_modes() {
         ("reason has no letters", r#"query("f", { args: {}, access: { custom: "!!! ... ---" }, handler: async () => 1 });"#),
         ("too many keys", r#"query("f", { args: {}, access: { public: "reason too long", custom: "reason too long" }, handler: async () => 1 });"#),
         ("internal with access", r#"internalMutation("f", { args: {}, access: "user", handler: async () => 1 });"#),
-        ("action with access", r#"action("f", { args: {}, access: "user", handler: async () => 1 });"#),
         ("internalAction with access", r#"internalAction("f", { args: {}, access: "user", handler: async () => 1 });"#),
         ("member with optional tenant", r#"query("f", { args: { tenantId: v.optional(v.string()) }, access: "member", handler: async () => 1 });"#),
         ("member without tenant", r#"query("f", { args: {}, access: "admin", handler: async () => 1 });"#),
@@ -303,6 +305,7 @@ query("a", { args: { tenantId: v.string() }, access: "member", handler: async ()
 query("b", { args: { tenantId: v.string() }, access: { role: ["admin", "owner"] }, handler: async () => 1 });
 query("c", { args: { tenantId: v.string() }, access: { member: { table: "team", userField: "uid", role: "editor" } }, handler: async () => 1 });
 query("d", { args: {}, access: { custom: "the guard lives in the handler" }, handler: async () => 1 });
+action("e", { args: {}, access: "user", handler: async () => 1 });
 httpAction({ path: "/f", method: "POST", access: { public: "signed webhook" }, handler: async () => ({ status: 200 }) });
 "#;
     for mode in [Mode::Warn, Mode::Enforce] {

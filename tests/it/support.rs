@@ -91,18 +91,13 @@ pub fn stripped(text: &str) -> String {
     out
 }
 
-/// Names mentioned in the `enforce` error: `- name (kind) does not declare access…` and
-/// `- name is a public action…`.
+/// Names mentioned in the `enforce` error: `- name (kind) does not declare access…`.
 pub fn names_in_error(err: &str) -> BTreeSet<String> {
     err.lines()
         .filter_map(|line| line.strip_prefix("  - "))
         .map(|line| {
-            if let Some(at) = line.find(" is a public action") {
-                line[..at].to_string()
-            } else {
-                let head = &line[..line.find(" does not declare access").unwrap_or_else(|| panic!("unexpected line: {line}"))];
-                head.rsplit_once(" (").unwrap().0.to_string()
-            }
+            let head = &line[..line.find(" does not declare access").unwrap_or_else(|| panic!("unexpected line: {line}"))];
+            head.rsplit_once(" (").unwrap().0.to_string()
         })
         .collect()
 }

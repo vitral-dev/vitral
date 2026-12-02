@@ -2,7 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import vm from "node:vm";
 
-import { BundleError, bundleScenes, formatBundleMessage, MAX_BUNDLE_BYTES, sceneEntries } from "../src/bundle.ts";
+import {
+  BundleError,
+  bundleScenes,
+  formatBundleMessage,
+  hasNodeDirective,
+  MAX_BUNDLE_BYTES,
+  sceneEntries,
+} from "../src/bundle.ts";
 import { NOTES, project } from "./helpers.ts";
 
 const cleanups: (() => void)[] = [];
@@ -162,5 +169,99 @@ mutation("addCard", { access: "member", args: {}, handler: async (): Promise<Car
     const bundle = await bundleScenes("scenes", repo);
     expect(bundle.js).not.toMatch(/^\s*(import|export)\b/m);
     for (const name of ["listTasks", "memberAdd"]) expect(bundle.js).toContain(`"${name}"`);
+    expect(bundle.node).toBeUndefined();
+  });
+});
+
+describe('"use node" files', () => {
+  const MAIL = `// Sends mail.
+"use node";
+import { basename } from "node:path";
+import { greet } from "dep";
+export const sendMail = { args: {}, access: "user", handler: async (_ctx: unknown, args: { to: string }) => greet(basename(args.to)) };
+`;
+  const DEP = {
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js" }),
+    "node_modules/dep/index.js": 'exports.greet = (name) => "hello " + name;\n',
+  };
+
+  test("the directive is the first statement; comments may come before it", () => {
+    for (const ok of ['"use node";', "'use node'", '"use node"\nexport const a = 1;', '// c\n/* d */\n  "use node";\n']) {
+      expect(hasNodeDirective(ok)).toBe(true);
+    }
+    for (const no of ["", 'const a = "use node";', 'export {};\n"use node";', '"use web";', '"use nodes";', "/* open"]) {
+      expect(hasNodeDirective(no)).toBe(false);
+    }
+  });
+
+  test("they are bundled apart, as an ES module for Node with the npm packages inside", async () => {
+    const root = tree({ "scenes/notes.ts": NOTES, "scenes/mail.ts": MAIL, ...DEP });
+    const bundle = await bundleScenes("scenes", root);
+    // The strict script is the other files alone: no import or export, nothing of the Node file.
+    expect(bundle.entries.map((file) => file.split("/").at(-1))).toEqual(["notes.ts"]);
+    expect(bundle.js).not.toContain("sendMail");
+    expect(evaluate(bundle.js).calls.length).toBeGreaterThan(0);
+    // The module exports the actions, keeps `node:*` external and has `dep` bundled in.
+    const node = bundle.node!;
+    expect(node.entries.map((file) => file.split("/").at(-1))).toEqual(["mail.ts"]);
+    expect(node.js).toMatch(/export\s*\{[^}]*sendMail/);
+    expect(node.js).toContain('from "node:path"');
+    expect(node.js).toContain("hello ");
+    expect(node.js).not.toMatch(/from "dep"/);
+    expect(node.bytes).toBe(Buffer.byteLength(node.js));
+    // Watch and lint see the project's files, not the packages.
+    expect(bundle.inputs.some((file) => file.endsWith("mail.ts"))).toBe(true);
+    expect(bundle.inputs.some((file) => file.includes("node_modules"))).toBe(false);
+  });
+
+  test("the module loads in Node and exports what was written", async () => {
+    const root = tree({ "scenes/mail.ts": MAIL, ...DEP });
+    const bundle = await bundleScenes("scenes", root);
+    const file = join(root, "mail.mjs");
+    await Bun.write(file, bundle.node!.js);
+    const mod = (await import(file)) as { sendMail: { handler: (ctx: unknown, args: { to: string }) => Promise<string> } };
+    expect(await mod.sendMail.handler({}, { to: "/a/b/ada" })).toBe("hello ada");
+  });
+
+  test("a file without the directive cannot import one: the error names the file and the line", async () => {
+    const root = tree({
+      "scenes/mail.ts": MAIL,
+      "scenes/notes.ts": `${NOTES}\n`,
+      "scenes/other.ts": `// uses the mailer\nimport { sendMail } from "./mail.ts";\nquery("q", { access: "user", args: {}, handler: async () => sendMail });\n`,
+      ...DEP,
+    });
+    const err = await expectBundleError(bundleScenes("scenes", root));
+    const [message] = err.messages;
+    expect(message!.file!.endsWith("other.ts")).toBe(true);
+    expect(message!.line).toBe(2);
+    expect(message!.text).toContain("use node");
+    expect(formatBundleMessage(message!)).toContain("other.ts:2:");
+  });
+
+  test("two Node files cannot export the same name, and none can export default", async () => {
+    const action = (text: string) => `"use node";\nexport const ${text} = { args: {}, access: "user", handler: async () => 1 };\n`;
+    const same = tree({ "scenes/a.ts": action("send"), "scenes/b.ts": action("send") });
+    const dup = await expectBundleError(bundleScenes("scenes", same));
+    expect(dup.messages[0]!.text).toContain('"send" is exported by both');
+    expect(dup.messages[0]!.text).toContain("a.ts");
+    expect(dup.messages[0]!.text).toContain("b.ts");
+    const dflt = tree({ "scenes/a.ts": `"use node";\nexport default { args: {}, access: "user", handler: async () => 1 };\n` });
+    const err = await expectBundleError(bundleScenes("scenes", dflt));
+    expect(err.messages[0]!.text).toContain("export default");
+    expect(err.messages[0]!.file!.endsWith("a.ts")).toBe(true);
+    // Different names in several files are fine.
+    const fine = tree({ "scenes/a.ts": action("send"), "scenes/b.ts": action("receive") });
+    expect((await bundleScenes("scenes", fine)).node!.entries).toHaveLength(2);
+  });
+
+  test("npm packages are still refused in the strict script, with or without a Node file", async () => {
+    // The import is used: esbuild drops an unused import from a TypeScript file before it resolves it.
+    const notes = `import { greet } from "dep";\nexport const hello = greet;\n${NOTES}`;
+    for (const files of [{ "scenes/notes.ts": notes, "scenes/mail.ts": MAIL }, { "scenes/notes.ts": notes }]) {
+      const root = tree({ ...files, ...DEP });
+      const err = await expectBundleError(bundleScenes("scenes", root));
+      expect(err.messages[0]!.text).toContain('cannot import "dep"');
+      expect(err.messages[0]!.file!.endsWith("notes.ts")).toBe(true);
+    }
   });
 });

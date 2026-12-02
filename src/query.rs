@@ -69,7 +69,10 @@ pub async fn run_keyed(
             return Err(CallFail::caller("is not a query"));
         }
         registry::validate_args(&func.args, args).map_err(CallFail::caller)?;
-        script::Check { expected: crate::access::expected_policy(func), gate_only: false }
+        script::Check {
+            expected: crate::access::expected_policy(func),
+            ..Default::default()
+        }
     };
     let mut unnumbered = 0u32;
     let mut attempt = 0u32;
@@ -204,9 +207,10 @@ async fn run_once(
     })
 }
 
-/// Only the gate of a public mutation, without its handler and with the current identity: the
-/// check an idempotent replay runs before returning the stored result
-/// (`Engine::prepare_idempotency`). It uses the same prelude and the same `members` read as a
+/// Only the gate of a public mutation or action, without its handler and with the current identity:
+/// the check an idempotent replay runs before returning the stored result
+/// (`Engine::prepare_idempotency`) and the one a client's action call runs before the action
+/// (`Engine::action_logged`). It uses the same prelude and the same `members` read as a
 /// normal call, in a read-only transaction that is always rolled back: it leaves no recorded
 /// reads, no commit tag and no writes (the ctx is a query's even though the function is a
 /// mutation). The arguments were already validated by `mutate::ensure_mutation`. A scene error
@@ -220,16 +224,39 @@ pub async fn gate_check(
     args: &Value,
     identity: Option<&Value>,
 ) -> Result<(), CallFail> {
-    let expected = {
-        let registry = registry
-            .lock()
-            .map_err(|_| CallFail::internal("registry lock poisoned"))?;
-        let func = registry
-            .get(name)
-            .ok_or_else(|| CallFail::not_registered(name))?;
-        crate::access::expected_policy(func)
+    let func = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?
+        .get(name)
+        .cloned()
+        .ok_or_else(|| CallFail::not_registered(name))?;
+    gate_check_func(
+        pool, isolates, scenes, registry, &func, name, args, identity,
+    )
+    .await
+}
+
+/// `gate_check` for a function the caller already read from the registry (`Engine::action_logged`
+/// gates and runs the same entry).
+pub async fn gate_check_func(
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<std::sync::Mutex<Registry>>,
+    func: &registry::Func,
+    name: &str,
+    args: &Value,
+    identity: Option<&Value>,
+) -> Result<(), CallFail> {
+    // A Node action has no handler in the scene to take its policy from.
+    let policy = (func.tier == registry::Tier::Node)
+        .then(|| crate::access::standalone_policy(func))
+        .flatten();
+    let check = script::Check {
+        expected: crate::access::expected_policy(func),
+        gate_only: true,
+        policy,
     };
-    let check = script::Check { expected, gate_only: true };
     let mut attempt = 0u32;
     loop {
         attempt += 1;

@@ -1,6 +1,6 @@
 //! `POST /api/query`, `/api/mutation`, and `/api/action`.
 //! The key or JWT is checked before the body is read. CORS only for JWTs from `allowedOrigins`.
-//! `/api/action` does not run: see the HTTP API section in `docs/architecture.md`.
+//! `/api/action` runs a public action synchronously: see the HTTP API section in `docs/architecture.md`.
 
 use std::sync::Arc;
 
@@ -16,9 +16,6 @@ use crate::apikeys::{self, AuthError};
 use crate::isolate::CallFail;
 use crate::limits::MAX_API_BODY_BYTES;
 use crate::subscribe::{Engine, Principal};
-
-/// The endpoint exists and answers 400. It neither schedules nor runs the action.
-pub const ACTION_HTTP_ERROR: &str = "an action can only be scheduled from a mutation with ctx.scheduler.runAt and idempotencyKey; /api/action does not run it";
 
 const UNAUTHORIZED_MESSAGE: &str = "invalid key";
 const TOKEN_INVALID_MESSAGE: &str = "invalid token";
@@ -151,10 +148,7 @@ async fn serve(engine: Arc<Engine>, request: Request, browser: bool) -> Response
         return error(StatusCode::BAD_REQUEST, "the body is not an object");
     };
 
-    if matches!(call, Call::Action) {
-        return error(StatusCode::BAD_REQUEST, ACTION_HTTP_ERROR);
-    }
-
+    // An action takes no `idempotencyKey`: it runs once, with nothing stored (see `Engine::action_logged`).
     let (path, args, key) = match call_fields(obj, matches!(call, Call::Mutation)) {
         Ok(fields) => fields,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
@@ -168,9 +162,21 @@ async fn serve(engine: Arc<Engine>, request: Request, browser: bool) -> Response
             (Ok(out), _) => success(out.result, Some(out.commit), out.logs, out.replayed),
             (Err(err), lines) => with_lines(engine_error(err), lines).await,
         },
-        Call::Action | Call::Unknown | Call::Method => {
-            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-        }
+        // The value is the handler's, with no commit: an action is not a transaction.
+        Call::Action => match engine.action_logged(&path, &args, &who).await {
+            (Ok(value), lines) => success(value, None, lines, false),
+            (Err(err), lines) => with_lines(action_error(err), lines).await,
+        },
+        Call::Unknown | Call::Method => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+/// `engine_error`, except that an action with no free isolate or worker is a retryable 503, as on
+/// an `httpAction` route (`http_routes::route_error`).
+fn action_error(err: CallFail) -> Response {
+    match err {
+        CallFail::Busy => error(StatusCode::SERVICE_UNAVAILABLE, crate::isolate::BUSY),
+        err => engine_error(err),
     }
 }
 
@@ -222,6 +228,8 @@ fn engine_error(err: CallFail) -> Response {
         CallFail::NotLoggedIn => error(StatusCode::UNAUTHORIZED, crate::isolate::NOT_LOGGED_IN),
         CallFail::Caller(message) => error(StatusCode::BAD_REQUEST, &message),
         CallFail::Limited(limited) => limited_response(&limited),
+        // What this engine lacks and what to set; there is nothing secret in it.
+        CallFail::Unavailable(message) => error(StatusCode::SERVICE_UNAVAILABLE, &message),
         CallFail::Internal(_) | CallFail::Busy | CallFail::Reread | CallFail::Unnumbered => {
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }

@@ -242,6 +242,12 @@ export interface DeployUnit {
   js: string;
   manifest?: Record<string, unknown>;
   options?: Record<string, unknown>;
+  /**
+   * The app unit's `"use node"` module (an ES module, bundled for Node). The engine asks a Node worker
+   * what it exports; a deploy that carries one is refused with `node_runtime_unavailable` on an
+   * engine without Node.
+   */
+  node?: { js: string };
 }
 
 /**
@@ -250,8 +256,13 @@ export interface DeployUnit {
  * bundled scenes) is last. Without components it is `{"units":[{"name":"app","js":…}]}`. The
  * engine refuses the old `{ js }` body.
  */
-export function deployBody(js: string, components: readonly DeployUnit[] = []): { units: DeployUnit[] } {
-  return { units: [...components, { name: APP_UNIT, js }] };
+export function deployBody(
+  js: string,
+  components: readonly DeployUnit[] = [],
+  node?: string,
+): { units: DeployUnit[] } {
+  const app: DeployUnit = node === undefined ? { name: APP_UNIT, js } : { name: APP_UNIT, js, node: { js: node } };
+  return { units: [...components, app] };
 }
 
 /** A successful `POST /admin/deploy` or `POST /admin/codegen`. */
@@ -340,17 +351,22 @@ export class EngineClient {
   ) {}
 
   /** `POST /admin/deploy`: validate, reconcile, store and swap the units (components, then the app). */
-  deploy(js: string, components: readonly DeployUnit[] = []): Promise<EngineResult> {
-    return this.post("/admin/deploy", js, components);
+  deploy(js: string, components: readonly DeployUnit[] = [], node?: string): Promise<EngineResult> {
+    return this.post("/admin/deploy", js, components, node);
   }
 
   /** `POST /admin/codegen`: validate the units and return their types without applying them. */
-  codegen(js: string, components: readonly DeployUnit[] = []): Promise<EngineResult> {
-    return this.post("/admin/codegen", js, components);
+  codegen(js: string, components: readonly DeployUnit[] = [], node?: string): Promise<EngineResult> {
+    return this.post("/admin/codegen", js, components, node);
   }
 
-  private async post(route: string, js: string, components: readonly DeployUnit[]): Promise<EngineResult> {
-    const body = JSON.stringify(deployBody(js, components));
+  private async post(
+    route: string,
+    js: string,
+    components: readonly DeployUnit[],
+    node?: string,
+  ): Promise<EngineResult> {
+    const body = JSON.stringify(deployBody(js, components, node));
     let res: HttpResponse;
     try {
       res = await this.transport({ url: `${this.baseUrl}${route}`, headers: requestHeaders(this.token, body), body });

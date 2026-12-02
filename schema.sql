@@ -817,6 +817,15 @@ create table if not exists scene_bundles (
 );
 alter table scene_bundles add column if not exists units jsonb;
 
+-- `"use node"` modules (src/deploy.rs: `NodeUnit`), stored once by the SHA-256 of their source. A
+-- bundle's `units` refers to one by `node.hash`; a module no remaining bundle refers to is deleted
+-- when the history is pruned.
+create table if not exists node_artifacts (
+  sha256 text primary key,
+  source text not null,
+  created_at timestamptz not null default now()
+);
+
 -- Installed components (src/components.rs): one row per component unit of the latest stored
 -- bundle, written in the same transaction as its `scene_bundles` row. A component that leaves the
 -- bundle loses its row. `installed_at` is the first deploy that had it, and `updated_at` moves

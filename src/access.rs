@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::registry::{Func, Kind, Registry, V};
+use crate::registry::{Func, Registry, V};
 
 /// Error of an idempotent replay of a `{ custom }` mutation: its only rule is in the handler and
 /// the replay does not run it, so there is nothing to check the caller against and the stored result is not delivered. The
@@ -31,7 +31,11 @@ use crate::registry::{Func, Kind, Registry, V};
 /// text to mark it `maybeApplied`: if you change one, change the other.
 pub const REPLAY_CUSTOM: &str = "replay not available: custom access";
 
-/// What happens to a public function (`query`, `mutation`, `httpAction`) without `access`.
+/// The error of a call to a public function that declares no `access` where that is refused
+/// (a client's action call, and any call under `VITRAL_ACCESS=enforce`; the prelude throws the same text).
+pub const NOT_DECLARED: &str = "access not declared";
+
+/// What happens to a public function (`query`, `mutation`, `action`, `httpAction`) without `access`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// A warning at startup; the function runs as before.
@@ -192,10 +196,10 @@ impl Access {
 }
 
 /// The policy the engine expects the prelude to apply when calling `func` from outside: `None` for
-/// what has no gate (internal, action). A public query, mutation, or route (`httpAction`) without
+/// what has no gate (internal functions). A public function or route (`httpAction`) without
 /// `access` is `{ mode: "none" }`.
 pub fn expected_policy(func: &Func) -> Option<Value> {
-    let gated = func.http || (!func.internal && matches!(func.kind, Kind::Query | Kind::Mutation));
+    let gated = func.http || !func.internal;
     if !gated {
         return None;
     }
@@ -203,6 +207,19 @@ pub fn expected_policy(func: &Func) -> Option<Value> {
         Some(access) => access.policy_json(),
         None => serde_json::json!({ "mode": "none" }),
     })
+}
+
+/// The whole policy the prelude's gate applies to a function that has no handler in the scene (a
+/// Node action): `expected_policy` plus what `__policyOf` derives from the arguments. Absent fields
+/// are left out, not `null`: the gate tests `role !== undefined`, and `__policyOf` leaves them
+/// undefined.
+pub fn standalone_policy(func: &Func) -> Option<Value> {
+    let mut policy = expected_policy(func)?;
+    if let Some(fields) = policy.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    policy["hasTenant"] = Value::Bool(func.args.contains_key("tenantId"));
+    Some(policy)
 }
 
 const SHAPES: &str = "\"member\", \"admin\", \"self\", \"user\", \"server\", \"project\", \
@@ -295,7 +312,6 @@ pub fn parse(raw: &Value) -> Result<Access, String> {
 pub fn validate(
     name: &str,
     access: &Access,
-    kind: Kind,
     internal: bool,
     http: bool,
     args: &BTreeMap<String, V>,
@@ -319,11 +335,6 @@ pub fn validate(
             "{name}: an internal function has no gate; remove access (the declaration would give a false sense of security)"
         ));
     }
-    if kind == Kind::Action {
-        return Err(format!(
-            "{name}: a public action cannot be called from outside and does not take access; change it to internalAction"
-        ));
-    }
     if access.needs_tenant() && !matches!(args.get("tenantId"), Some(V::String)) {
         return Err(format!(
             "{name}: access {:?} requires a mandatory `tenantId: v.string()` in args (the tenant comes from there)",
@@ -338,14 +349,11 @@ pub fn validate(
 pub struct Report {
     /// Public function without `access`: (name, class, whether it takes `tenantId`).
     pub missing: Vec<(String, &'static str, bool)>,
-    /// Public `action` (it is not called from outside: it should be `internalAction`).
-    pub public_actions: Vec<String>,
     /// How many functions declare each mode.
     pub by_mode: BTreeMap<&'static str, usize>,
     /// `public` and `custom` with their reason: (name, mode, reason).
     pub open: Vec<(String, &'static str, String)>,
-    /// One row per public function (and per public `action`), in name order: what
-    /// `vitral access check` lists.
+    /// One row per public function, in name order: what `vitral access check` lists.
     pub rows: Vec<Row>,
 }
 
@@ -355,7 +363,7 @@ pub struct Row {
     pub name: String,
     /// `query`, `mutation`, `httpAction` or `action`.
     pub kind: &'static str,
-    /// The declared mode; `None` is `MISSING`: no `access`, or a public `action`.
+    /// The declared mode; `None` is `MISSING`: no `access`.
     pub mode: Option<&'static str>,
     /// The reason (`public`, `custom`), the roles, or the suggestion of what to write if it is missing.
     pub detail: String,
@@ -369,16 +377,6 @@ pub fn report(registry: &Registry) -> Report {
     let mut out = Report::default();
     for (name, func) in registry.funcs() {
         if func.internal && !func.http {
-            continue;
-        }
-        if !func.http && func.kind == Kind::Action {
-            out.public_actions.push(name.clone());
-            out.rows.push(Row {
-                name: name.clone(),
-                kind: "action",
-                mode: None,
-                detail: "internalAction (a public action cannot be called from outside)".into(),
-            });
             continue;
         }
         let has_tenant = func.args.contains_key("tenantId");
@@ -420,9 +418,6 @@ impl Report {
         for (name, kind, has_tenant) in &self.missing {
             lines.push(format!("{name} ({kind}) does not declare access: {}", missing_hint(kind, *has_tenant)));
         }
-        for name in &self.public_actions {
-            lines.push(format!("{name} is a public action; change it to internalAction (it cannot be called from outside)"));
-        }
         lines
     }
 }
@@ -444,11 +439,10 @@ pub fn apply(report: &Report, mode: Mode) -> Result<(), String> {
     if !report.by_mode.is_empty() || !problems.is_empty() {
         let modes: Vec<String> = report.by_mode.iter().map(|(m, n)| format!("{m}={n}")).collect();
         eprintln!(
-            "vitral: access ({}): {}{}{}",
+            "vitral: access ({}): {}{}",
             mode.as_str(),
             if modes.is_empty() { "no function declares access".to_string() } else { modes.join(" ") },
             if report.missing.is_empty() { String::new() } else { format!(" · without access={}", report.missing.len()) },
-            if report.public_actions.is_empty() { String::new() } else { format!(" · public actions={}", report.public_actions.len()) },
         );
     }
     for (name, mode, reason) in &report.open {
@@ -458,10 +452,9 @@ pub fn apply(report: &Report, mode: Mode) -> Result<(), String> {
 }
 
 impl Report {
-    /// Is there anything `vitral access check --strict` would reject? A function without `access` or a public
-    /// `action`.
+    /// Is there anything `vitral access check --strict` would reject? A function without `access`.
     pub fn has_problems(&self) -> bool {
-        !self.missing.is_empty() || !self.public_actions.is_empty()
+        !self.missing.is_empty()
     }
 
     /// The `vitral access check` listing: one line per public function,
@@ -480,18 +473,16 @@ impl Report {
         }
         let modes: Vec<String> = self.by_mode.iter().map(|(m, n)| format!("{m}={n}")).collect();
         out.push_str(&format!(
-            "summary: {} public functions · {} · without access={} · public actions={}\n",
+            "summary: {} public functions · {} · without access={}\n",
             self.rows.len(),
             if modes.is_empty() { "no mode declared".to_string() } else { modes.join(" ") },
             self.missing.len(),
-            self.public_actions.len(),
         ));
         if github {
             for row in self.rows.iter().filter(|row| row.mode.is_none()) {
-                let what = if row.kind == "action" { "is a public action" } else { "does not declare access" };
                 out.push_str(&format!(
                     "::warning title=access::{}\n",
-                    github_escape(&format!("{} {what}: {}", one_line(&row.name), one_line(&row.detail)))
+                    github_escape(&format!("{} does not declare access: {}", one_line(&row.name), one_line(&row.detail)))
                 ));
             }
         }
@@ -556,7 +547,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::registry::parse_args_schema;
+    use crate::registry::{Kind, parse_args_schema};
+
+    fn node_func(access: Access) -> Func {
+        let mut args = BTreeMap::new();
+        args.insert("tenantId".to_string(), V::String);
+        Func {
+            kind: Kind::Action,
+            args,
+            returns: None,
+            internal: false,
+            http: false,
+            access: Some(access),
+            tier: crate::registry::Tier::Node,
+        }
+    }
+
+    #[test]
+    fn standalone_policy_has_no_null_fields() {
+        for access in [
+            Access::Member(MemberOpts::default()),
+            Access::Member(MemberOpts { role: Some(vec!["editor".into()]), ..MemberOpts::default() }),
+            Access::Admin,
+            Access::Role(vec!["editor".into()]),
+            Access::SelfTenant,
+            Access::User,
+            Access::Server,
+            Access::Project,
+        ] {
+            let policy = standalone_policy(&node_func(access.clone())).unwrap();
+            let fields = policy.as_object().unwrap();
+            assert!(fields.values().all(|v| !v.is_null()), "{access:?}: {policy}");
+            assert_eq!(fields["hasTenant"], json!(true));
+        }
+        // No `role` key at all: the prelude's gate reads an absent role as "any member".
+        let member = standalone_policy(&node_func(Access::Member(MemberOpts::default()))).unwrap();
+        assert_eq!(member, json!({"mode": "member", "hasTenant": true}));
+    }
 
     #[test]
     fn mode_is_parsed_from_text() {
@@ -632,7 +659,8 @@ mod tests {
 
     #[test]
     fn validate_applies_load_rules() {
-        let ok = |a: Access, kind, internal, http, args: &BTreeMap<String, V>| validate("f", &a, kind, internal, http, args);
+        // The kind does not matter: a public query, mutation or action follows the same rules.
+        let ok = |a: Access, _kind: Kind, internal, http, args: &BTreeMap<String, V>| validate("f", &a, internal, http, args);
         // Tenant modes require a mandatory `tenantId: v.string()`.
         let strict = parse_args_schema(&json!({ "tenantId": {"t": "string"} })).unwrap();
         assert!(ok(Access::Admin, Kind::Query, false, false, &strict).is_ok());
@@ -644,9 +672,11 @@ mod tests {
         // Modes that do not read a tenant are valid without one.
         assert!(ok(Access::User, Kind::Query, false, false, &BTreeMap::new()).is_ok());
         assert!(ok(Access::Public("reason too long".into()), Kind::Query, false, false, &optional).is_ok());
-        // An internal function and a public action do not carry access.
+        // An internal function does not carry access; a public action does, like a mutation.
         assert!(ok(Access::User, Kind::Mutation, true, false, &strict).is_err());
-        assert!(ok(Access::User, Kind::Action, false, false, &strict).is_err());
+        assert!(ok(Access::User, Kind::Action, true, false, &strict).is_err());
+        assert!(ok(Access::User, Kind::Action, false, false, &strict).is_ok());
+        assert!(ok(Access::Admin, Kind::Action, false, false, &BTreeMap::new()).is_err());
         // httpAction: only public, user and project; `server` has no tenant and suggests `project`.
         let err = ok(Access::Server, Kind::Action, true, true, &BTreeMap::new()).unwrap_err();
         assert!(err.contains("project"), "{err}");

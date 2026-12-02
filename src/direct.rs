@@ -601,6 +601,7 @@ mod guard_tests {
                 user_field: Some("uid".into()),
                 role: Some(vec!["admin".into()]),
             })),
+            tier: crate::registry::Tier::Strict,
         }
     }
 
@@ -658,6 +659,7 @@ mod guard_tests {
                 internal: false,
                 http: false,
                 access: Some(Access::User),
+                tier: crate::registry::Tier::Strict,
             },
         );
         assert!(guard_table(&session, "team", &[DirectOp::Delete { id: "x".into(), expected_version: None }]).is_ok());

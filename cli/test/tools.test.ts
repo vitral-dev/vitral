@@ -235,7 +235,7 @@ describe("functions and run", () => {
 
   test("run refuses actions, internal functions and unknown names without calling /api", async () => {
     for (const [name, pattern] of [
-      ["sendMail", /is an action.*POST \/api\/action answers 400/],
+      ["sendMail", /is an action.*this tool does not call actions/],
       ["cleanup", /is internal/],
       ["http:/hook", /is http/],
       ["missing", /no function named "missing"/],

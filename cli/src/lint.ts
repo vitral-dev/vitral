@@ -4,10 +4,8 @@
  * (in push mode the engine never sees the source files). Findings are warnings only.
  *
  * It flags, at file level:
- * - a public `query`, `mutation` or `httpAction` whose definition object has no `access` key
+ * - a public `query`, `mutation`, `action` or `httpAction` whose definition object has no `access` key
  *   ("missing access": what `VITRAL_ACCESS=enforce` rejects at load);
- * - a public `action` ("use internalAction": it cannot be called from outside and does not load
- *   in `enforce`);
  * - a `query` or `mutation` with `access: { custom: … }` whose inline `args` declares `tenantId`
  *   and whose definition never calls `requireMember` (nor an access helper of the same file),
  *   unless it carries `// vitral:public — reason`;
@@ -869,12 +867,6 @@ export function lintSource(file: string, source: string): Finding[] {
     const name = kind === "httpAction" ? httpName(sc, source, open, close) : defName(source, code, open);
     const line = lineOf(source, start);
     const finding = (message: string): Finding => ({ file, line, kind, name, message });
-    if (kind === "action") {
-      findings.push(
-        finding("public action: it cannot be called from outside and does not load in enforce; use internalAction"),
-      );
-      continue;
-    }
     const declared = declaredAccess(sc, source, open, close);
     if (declared === "missing") {
       findings.push(finding(missingMessage(kind, declaresTenantId(sc, source, open, close))));
