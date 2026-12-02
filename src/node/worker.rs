@@ -49,6 +49,8 @@ pub enum NodeError {
     Timeout,
     /// The process ended, or was already dead.
     Exited,
+    /// Every worker was busy until the deadline, so the call never started.
+    Busy,
     /// The worker broke the protocol. The process was killed.
     Protocol(String),
     Frame(FrameError),
@@ -63,6 +65,7 @@ impl std::fmt::Display for NodeError {
             NodeError::Handler(m) => f.write_str(m),
             NodeError::Timeout => f.write_str("the node action timed out"),
             NodeError::Exited => f.write_str("the node worker is not running"),
+            NodeError::Busy => f.write_str(crate::isolate::BUSY),
             NodeError::Protocol(m) => write!(f, "node worker protocol error: {m}"),
             NodeError::Frame(e) => write!(f, "node worker {e}"),
         }
@@ -409,7 +412,18 @@ impl NodeWorker {
         self.inv.served()
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     pub async fn kill(&mut self) {
+        self.kill_now();
+        let _ = self.child.wait().await;
+    }
+
+    /// `kill` without waiting for the exit, for a caller that cannot await (a `Drop`). The runtime
+    /// reaps the process afterwards (`kill_on_drop`).
+    pub fn kill_now(&mut self) {
         self.dead = true;
         self.inv.mark_recycle();
         self.inv.end();
@@ -419,7 +433,6 @@ impl NodeWorker {
             unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
         }
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
         self.reader.abort();
     }
 
@@ -528,6 +541,16 @@ impl NodeWorker {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A worker that is let go (a dropped call, an evicted idle worker, the pool itself) takes its
+/// process group with it, not just the process `kill_on_drop` would end.
+impl Drop for NodeWorker {
+    fn drop(&mut self) {
+        if !self.dead {
+            self.kill_now();
         }
     }
 }

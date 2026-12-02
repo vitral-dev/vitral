@@ -96,6 +96,51 @@ not the deployment's own code.
 On a deadline the engine kills the process and returns a timeout error; the worker is gone and the
 id with it. Callbacks still being served when the result arrives are dropped with their replies.
 
+## How it plugs in
+
+`actions::run_node` is the one entry point for a Node action; nothing calls it yet. It takes the
+pool (`NodePool`, built by the caller from `NodeConfig`), the unit's bundled module (its hash and
+source), the unit's env version and variables, and the same inputs `actions::run` takes. The
+registry and deploy do not know about Node actions yet, so nothing selects this path.
+
+**Pool.** At most `VITRAL_NODE_WORKERS` processes, started on demand. A call that finds every
+worker busy waits for one until its deadline and then fails with `server busy`. The deadline also
+covers starting and loading a worker and the call itself, and is the same limit as a strict
+action's (120 seconds, or 30 for an `httpAction`).
+
+**Warm reuse and recycling.** A worker is keyed by the artifact hash and the env version of the
+unit. A call takes an idle worker with the same key. Otherwise it starts one, first stopping idle
+workers of other artifacts (least recently used first) if the pool is full. A worker goes back to
+idle only if it finished cleanly, and is replaced when:
+
+- it timed out, died, or broke the protocol;
+- it left work behind, or was sent a stale callback (see above);
+- it has served 500 invocations;
+- the unit's env version moved on while it ran, or a call with a newer version arrived.
+
+If the caller drops the call (a closed connection, a cancelled job), the worker is killed with its
+process group, not returned to the pool. An error thrown by the action does not retire the worker.
+
+**Callbacks.** `ctx.runMutation` runs as in a strict action: step `n` of the invocation has the
+key `<idempotencyKey>:<n>`, a step that already ran returns its stored result, and a new one waits
+for the tenant's mutation permit. The step number is taken when the engine first handles the
+callback, before anything is awaited, and callbacks are handled in the order the worker sent them.
+So the numbers follow the order in which the action made its calls (including under
+`Promise.all`), not the order they finish in, and a retry that makes the same calls in the same
+order finds the same effects. An action that makes its calls in a data-dependent order breaks
+that, as it does in a strict action.
+
+**What works today.** `ctx.runMutation` and `console.*` (levels `debug`, `log`, `info`, `warn` and
+`error`; any other level is logged as `log`; lines are cut and capped like those of a strict
+action). `ctx.runQuery` and `ctx.runAction` fail with "not supported in node actions yet": an action
+does not use the database, in any tier, and a Node action does not get more than that.
+
+**Errors.** An error thrown by the action is the caller's, like a strict action's. A timeout reads
+`timed out`. Failing to start or load Node is an internal error, so the client sees "internal
+error" and the details go to the log. `server busy` keeps its class, as a retryable 503 on a route,
+when the pool had no slot in time or when a mutation answered `server busy` and the action let it
+through unchanged.
+
 ## Secrets
 
 `sidecar` is the target design and is not implemented yet; its column says what it will guarantee.
