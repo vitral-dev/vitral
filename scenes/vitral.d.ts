@@ -479,8 +479,10 @@ declare const console: {
 };
 
 /** The component's install options, inlined by the developer CLI when the scene is bundled as a
- * component (`cli/README.md`, Components, `__VITRAL_OPTIONS__`). Unset (the identifier is
- * undefined) when the scene is loaded from `SCENES_DIR` or copied in. Read-only. */
+ * component (`cli/README.md`, Components, `__VITRAL_OPTIONS__`). Always defined in a component
+ * bundle (`{}` with no options). Not defined at all in app scenes, `SCENES_DIR` or a copied scene:
+ * a direct reference throws ReferenceError, so test it with
+ * `typeof __VITRAL_OPTIONS__ !== "undefined"` first. Read-only. */
 declare const __VITRAL_OPTIONS__: Readonly<Record<string, unknown>> | undefined;
 
 interface CronJobs {
