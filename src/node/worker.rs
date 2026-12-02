@@ -111,8 +111,10 @@ impl Op {
 /// The engine side of an invocation: where `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`
 /// and the logs of the live invocation go. Node has no `ctx.fetch`: its SDKs use the real fetch.
 ///
-/// Calls may be concurrent (`Promise.all`); each is its own future and is dropped, unanswered, when
-/// the invocation ends first.
+/// Calls may be concurrent (`Promise.all`, up to `MAX_IN_FLIGHT` at a time); each is its own future
+/// and is dropped, unanswered, when the invocation ends first. `call` itself runs when the call
+/// frame is read, in the order the frames arrived, and only the future it returns is awaited later:
+/// whatever `call` does before returning (a mutation's step number) follows the action's call order.
 pub trait NodeHost: Send + Sync {
     fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     /// A line of the live invocation. `level` is the console method that produced it.
@@ -128,6 +130,11 @@ pub struct NodeWorker {
     loaded: bool,
     dead: bool,
 }
+
+/// Callbacks of one invocation the engine answers at the same time. A well-behaved action makes a
+/// handful at once (`Promise.all`); more would only hold memory while they wait for the tenant's
+/// permits.
+const MAX_IN_FLIGHT: usize = 16;
 
 /// A callback being served: the worker's `seq` and the host's answer.
 type Served<'a> = BoxFuture<'a, (Option<u64>, Result<Value, String>)>;
@@ -333,7 +340,10 @@ impl NodeWorker {
             return Err(NodeError::Protocol("invoke before load".into()));
         }
         // Whatever an earlier invocation left in the pipe is stale by now.
-        self.refuse_stale().await;
+        if timeout_at(deadline, self.refuse_stale()).await.is_err() {
+            self.kill().await;
+            return Err(NodeError::Timeout);
+        }
         if self.dead {
             return Err(NodeError::Exited);
         }
@@ -363,32 +373,31 @@ impl NodeWorker {
         out
     }
 
-    /// Reads whatever the worker sent while no invocation was live and refuses all of it: callbacks
-    /// get an error reply, everything is counted, and the worker is marked for recycling. Call it
+    /// Looks at what the worker sent while no invocation was live and refuses it: a callback gets
+    /// an error reply, the frame is counted, and the worker is marked for recycling. Call it
     /// between invocations; `invoke` does it first.
+    ///
+    /// It stops after the first such frame. That already marks the worker for recycling, and a
+    /// worker that keeps calling in a loop would otherwise be answered without end, and a reply
+    /// can block once its stdin is full.
     pub async fn refuse_stale(&mut self) {
-        loop {
-            match self.frames.try_recv() {
-                Ok(Ok(frame)) => {
-                    let id = frame["id"].as_str().unwrap_or("");
-                    let _ = self.inv.accept(id);
-                    if frame["type"] == "call" {
-                        let reply = reply_frame(
-                            frame["seq"].as_u64(),
-                            Err("the invocation is over".into()),
-                        );
-                        if write_frame(&mut self.stdin, &reply).await.is_err() {
-                            self.dead = true;
-                        }
+        match self.frames.try_recv() {
+            Ok(Ok(frame)) => {
+                let id = frame["id"].as_str().unwrap_or("");
+                let _ = self.inv.accept(id);
+                if frame["type"] == "call" {
+                    let reply =
+                        reply_frame(frame["seq"].as_u64(), Err("the invocation is over".into()));
+                    if write_frame(&mut self.stdin, &reply).await.is_err() {
+                        self.dead = true;
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.dead = true;
-                    self.inv.mark_recycle();
-                    return;
-                }
-                Err(mpsc::error::TryRecvError::Empty) => return,
             }
+            Ok(Err(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.dead = true;
+                self.inv.mark_recycle();
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {}
         }
     }
 
@@ -481,7 +490,10 @@ impl NodeWorker {
         let mut in_flight: FuturesUnordered<Served<'_>> = FuturesUnordered::new();
         loop {
             tokio::select! {
-                got = frames.recv() => {
+                // While `MAX_IN_FLIGHT` callbacks are unanswered no frame is read (a result or a
+                // log line waits behind them), so an action cannot pile up callbacks and their
+                // arguments in the engine.
+                got = frames.recv(), if in_flight.len() < MAX_IN_FLIGHT => {
                     let frame = match got {
                         None => return Err(NodeError::Exited),
                         Some(Err(e)) => return Err(e.into()),
@@ -505,7 +517,11 @@ impl NodeWorker {
                             match (Op::parse(frame["op"].as_str().unwrap_or("")), payload["name"].as_str()) {
                                 (Some(op), Some(name)) if seq.is_some() => {
                                     let (name, args) = (name.to_string(), payload["args"].clone());
-                                    in_flight.push(Box::pin(async move { (seq, host.call(op, name, args).await) }));
+                                    // The host is called now, while the frame is being handled: what
+                                    // it numbers (a mutation's step) follows the order of the frames,
+                                    // whatever order the futures are polled or finish in.
+                                    let answer = host.call(op, name, args);
+                                    in_flight.push(Box::pin(async move { (seq, answer.await) }));
                                 }
                                 _ => {
                                     let reply = reply_frame(seq, Err("malformed callback".into()));
@@ -549,9 +565,9 @@ impl NodeWorker {
 /// process group with it, not just the process `kill_on_drop` would end.
 impl Drop for NodeWorker {
     fn drop(&mut self) {
-        if !self.dead {
-            self.kill_now();
-        }
+        // Also when `dead` is set: that can come from a failed write, with the process group
+        // still running. Killing a reaped child is a no-op (`id()` is `None`).
+        self.kill_now();
     }
 }
 
@@ -583,6 +599,7 @@ fn log_stderr(line: &[u8], truncated: bool) {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     /// The real-process tests need `node`; without it they say so and pass.
     fn have_node() -> bool {
@@ -825,6 +842,109 @@ mod tests {
             "Node actions use the real fetch, not ctx.fetch"
         );
         assert_eq!(host.calls.lock().unwrap().len(), 5);
+        assert!(!w.should_recycle());
+    }
+
+    /// A host that numbers each call in `call` itself, as a mutation's step is, and answers with
+    /// the number. Number 0 is answered only after every other call has been, so the order the
+    /// futures finish in is the reverse of the order they were made in.
+    #[derive(Default)]
+    struct Numbering {
+        next: AtomicUsize,
+        answered: AtomicUsize,
+        /// `(step, the `i` the action sent)`, in the order `call` ran.
+        seen: Mutex<Vec<(usize, u64)>>,
+        total: usize,
+    }
+
+    impl NodeHost for Numbering {
+        fn call(&self, _: Op, _: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+            let step = self.next.fetch_add(1, AtomicOrdering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((step, args["i"].as_u64().unwrap()));
+            Box::pin(async move {
+                while step == 0 && self.answered.load(AtomicOrdering::SeqCst) < self.total - 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if step != 0 {
+                    // Later ones finish in reverse order, too.
+                    tokio::time::sleep(Duration::from_millis(5 * (self.total - step) as u64)).await;
+                }
+                self.answered.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(json!(step))
+            })
+        }
+        fn log(&self, _: &str, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn call_order_numbers_the_callbacks_whatever_order_they_finish_in() {
+        if !have_node() {
+            return;
+        }
+        let total = 12;
+        let host = Numbering {
+            total,
+            ..Default::default()
+        };
+        let mut w = worker_with(
+            r#"export const many = { handler: (ctx, a) =>
+                 Promise.all(Array.from({ length: a.n }, (_, i) => ctx.runMutation("m", { i }))) };"#,
+        )
+        .await;
+        let out = w
+            .invoke("many", &json!({"n": total}), &NO_ENV, soon(20_000), &host)
+            .await
+            .unwrap();
+        // The i-th call the action made got step i, and the host saw them in that order.
+        let expected: Vec<u64> = (0..total as u64).collect();
+        assert_eq!(out, json!(expected));
+        let seen = host.seen.lock().unwrap().clone();
+        assert_eq!(seen, (0..total).map(|i| (i, i as u64)).collect::<Vec<_>>());
+        assert!(!w.should_recycle());
+    }
+
+    /// Counts the callbacks being answered at once.
+    #[derive(Default)]
+    struct Counting {
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl NodeHost for Counting {
+        fn call(&self, _: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            let now = self.now.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.most.fetch_max(now, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.now.fetch_sub(1, AtomicOrdering::SeqCst);
+                Ok(Value::Null)
+            })
+        }
+        fn log(&self, _: &str, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn at_most_sixteen_callbacks_are_in_flight_and_all_are_answered() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const burst = { handler: async (ctx) => {
+                 const all = await Promise.all(Array.from({ length: 40 }, () => ctx.runMutation("m", {})));
+                 return all.length;
+               } };"#,
+        )
+        .await;
+        let host = Counting::default();
+        let out = w
+            .invoke("burst", &json!({}), &NO_ENV, soon(20_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(out, json!(40));
+        assert_eq!(host.most.load(AtomicOrdering::SeqCst), MAX_IN_FLIGHT);
         assert!(!w.should_recycle());
     }
 

@@ -33,7 +33,7 @@ const MAX_TRACKED_HASHES: usize = 1024;
 struct Idle {
     worker: NodeWorker,
     hash: String,
-    env_version: u64,
+    env_version: i64,
 }
 
 #[derive(Default)]
@@ -43,11 +43,11 @@ struct State {
     /// Calls holding a slot (each has, or is starting, a worker).
     active: usize,
     /// The highest env version seen per artifact hash.
-    latest: HashMap<String, u64>,
+    latest: HashMap<String, i64>,
 }
 
 impl State {
-    fn note_version(&mut self, hash: &str, env_version: u64) {
+    fn note_version(&mut self, hash: &str, env_version: i64) {
         if self.latest.len() >= MAX_TRACKED_HASHES && !self.latest.contains_key(hash) {
             self.latest.clear();
         }
@@ -55,7 +55,7 @@ impl State {
         *seen = (*seen).max(env_version);
     }
 
-    fn is_stale(&self, hash: &str, env_version: u64) -> bool {
+    fn is_stale(&self, hash: &str, env_version: i64) -> bool {
         self.latest
             .get(hash)
             .is_some_and(|&seen| seen > env_version)
@@ -63,7 +63,7 @@ impl State {
 
     /// The most recently used idle worker for this key. Idle workers of an older env version of
     /// the same artifact can never be reused again: they are returned to be killed.
-    fn take_idle(&mut self, hash: &str, env_version: u64) -> (Option<NodeWorker>, Vec<NodeWorker>) {
+    fn take_idle(&mut self, hash: &str, env_version: i64) -> (Option<NodeWorker>, Vec<NodeWorker>) {
         let mut dead = Vec::new();
         let mut i = 0;
         while i < self.idle.len() {
@@ -111,7 +111,7 @@ struct Lease {
     state: Arc<Mutex<State>>,
     worker: Option<NodeWorker>,
     hash: String,
-    env_version: u64,
+    env_version: i64,
     keep: bool,
     /// Released after the state is updated (fields drop after `Drop::drop` runs), so a waiter that
     /// wakes up sees the idle worker.
@@ -123,7 +123,7 @@ impl Lease {
         state: &Arc<Mutex<State>>,
         permit: OwnedSemaphorePermit,
         unit: &Artifact,
-        env_version: u64,
+        env_version: i64,
     ) -> Self {
         lock(state).active += 1;
         Lease {
@@ -190,12 +190,12 @@ impl NodePool {
     }
 
     /// Runs action `name` of `unit` on a warm worker, or on a new one. `deadline` covers the wait
-    /// for a slot, starting and loading a worker, and the call itself: if every worker is busy
-    /// until then the answer is `NodeError::Busy`.
+    /// for a slot, starting and loading a worker, and the call itself: if the call has not started
+    /// by then (every worker busy, or the worker still starting) the answer is `NodeError::Busy`.
     pub async fn run(
         &self,
         unit: &Artifact,
-        env_version: u64,
+        env_version: i64,
         name: &str,
         args: &Value,
         env: &BTreeMap<String, String>,
@@ -235,8 +235,12 @@ impl NodePool {
             // From here the lease owns it, so a dropped future still kills it.
             lease.worker = Some(worker);
             let worker = lease.worker.as_mut().expect("just set");
-            // The process may have died while idle, or sent something nobody asked for.
-            worker.refuse_stale().await;
+            // The process may have died while idle, or sent something nobody asked for. Answering
+            // can block on a worker that does not read its stdin, so it is bounded too: the lease
+            // still owns the worker, which is killed when the call gives up.
+            timeout_at(deadline, worker.refuse_stale())
+                .await
+                .map_err(|_| NodeError::Busy)?;
             if !worker.should_recycle() {
                 return Ok(());
             }
@@ -244,15 +248,17 @@ impl NodePool {
         }
         let evicted = lock(&self.state).evict(self.cfg.workers);
         evicted.into_iter().for_each(drop);
+        // The call did not start by its deadline (slow slot, slow start): the same answer as no
+        // slot in time, not the action's own timeout.
         let worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg))
             .await
-            .map_err(|_| NodeError::Timeout)??;
+            .map_err(|_| NodeError::Busy)??;
         self.spawned.fetch_add(1, Ordering::Relaxed);
         lease.worker = Some(worker);
         let worker = lease.worker.as_mut().expect("just set");
         timeout_at(deadline, worker.load(&unit.source, &unit.hash))
             .await
-            .map_err(|_| NodeError::Timeout)??;
+            .map_err(|_| NodeError::Busy)??;
         Ok(())
     }
 }
@@ -324,7 +330,7 @@ mod tests {
     async fn call(
         pool: &NodePool,
         unit: &Artifact,
-        env_version: u64,
+        env_version: i64,
         name: &str,
         args: Value,
     ) -> Result<Value, NodeError> {
@@ -340,7 +346,7 @@ mod tests {
         .await
     }
 
-    async fn pid(pool: &NodePool, unit: &Artifact, env_version: u64) -> u64 {
+    async fn pid(pool: &NodePool, unit: &Artifact, env_version: i64) -> u64 {
         call(pool, unit, env_version, "pid", json!({}))
             .await
             .expect("pid")
@@ -459,6 +465,8 @@ mod tests {
         }
         let pool = pool(1);
         let u = unit("h1", PID);
+        // Warm the worker first, so the 1.5 s below is not spent on a cold start and a load.
+        pid(&pool, &u, 1).await;
         let host = Quiet::default();
         let cancelled = tokio::time::timeout(
             Duration::from_millis(1500),
@@ -551,15 +559,23 @@ mod tests {
             call(&pool, &u, 1, "sleep", json!({"ms": 100})),
             call(&pool, &u, 1, "sleep", json!({"ms": 100})),
         );
+        // One call alone sets the scale (its sleep plus this runner's overhead); two overlapping
+        // calls take about that long, two serialized ones about twice as long.
+        let started = std::time::Instant::now();
+        call(&pool, &u, 1, "sleep", json!({"ms": 600}))
+            .await
+            .unwrap();
+        let single = started.elapsed();
         let started = std::time::Instant::now();
         let (a, b) = tokio::join!(
             call(&pool, &u, 1, "sleep", json!({"ms": 600})),
             call(&pool, &u, 1, "sleep", json!({"ms": 600})),
         );
         assert_ne!(a.unwrap(), b.unwrap());
+        let pair = started.elapsed();
         assert!(
-            started.elapsed() < Duration::from_millis(1100),
-            "the calls did not overlap"
+            pair < single.mul_f64(1.6),
+            "the calls did not overlap: {pair:?} for two, {single:?} for one"
         );
         assert!(pool.idle() <= 2);
     }

@@ -11,14 +11,18 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
+use super::frame::FrameError;
 use super::worker::{NodeError, NodeHost, Op};
 use crate::isolate::{BUSY, CallFail, TIMED_OUT};
-use crate::logs::{Level, Sink};
+use crate::logs::{Level, MAX_LINE_BYTES, Sink};
 
 /// Runs mutation step `n` of the invocation. `actions::run_node` supplies it, so the step key,
 /// the replayed effect and the tenant's permits are the ones `actions::run` uses.
 pub type MutationStep<'a> =
     Box<dyn Fn(i64, String, Value) -> BoxFuture<'a, Result<Value, String>> + Send + Sync + 'a>;
+
+/// How much of a log line is handed to the sink, which cuts it to `MAX_LINE_BYTES`.
+const LOG_KEEP_BYTES: usize = 4 * MAX_LINE_BYTES;
 
 pub struct ActionHost<'a> {
     mutation: MutationStep<'a>,
@@ -58,6 +62,8 @@ fn classify(err: NodeError, host_busy: bool) -> CallFail {
         // As in the strict tier: the action failed, and that is the caller's.
         NodeError::Handler(message) => CallFail::caller(message),
         NodeError::Timeout => CallFail::caller(TIMED_OUT),
+        // The arguments the caller sent do not fit in a frame to the worker.
+        NodeError::Frame(e @ FrameError::TooLarge(_)) => CallFail::caller(e.to_string()),
         // The runtime, not the action: the caller sees "internal error".
         other => CallFail::internal(other.to_string()),
     }
@@ -67,11 +73,11 @@ impl NodeHost for ActionHost<'_> {
     fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         match op {
             Op::Mutation => {
-                // The step number is taken here, before anything is awaited. The worker polls a
-                // callback's future for the first time in the order the frames arrived, and
-                // `call` runs in that first poll, so numbers follow the order the action made its
-                // calls in (also under `Promise.all`), whichever call finishes first. A retry that
-                // makes the same calls in the same order gets the same keys.
+                // The step number is taken here, before anything is awaited. `serve` calls this
+                // when it reads the call frame, in the order the frames arrived (it does not wait
+                // for the returned future to be polled), so numbers follow the order the action
+                // made its calls in (also under `Promise.all`), whichever call finishes first. A
+                // retry that makes the same calls in the same order gets the same keys.
                 let n = self.step.fetch_add(1, Ordering::SeqCst);
                 let run = (self.mutation)(n, name, args);
                 Box::pin(async move {
@@ -89,11 +95,17 @@ impl NodeHost for ActionHost<'_> {
 
     fn log(&self, level: &str, message: &str) {
         let Some(sink) = &self.logs else { return };
-        // The sink cuts a line at its size limit and drops what exceeds the call's caps. An
-        // unknown level is a plain log line.
+        // The sink cuts a line at its size limit, after masking the variables' values in all of
+        // it. A line can be megabytes long, so keep a few times the limit: enough around the cut
+        // for a value that straddles it to be masked. The sink also drops what exceeds the call's
+        // caps. An unknown level is a plain log line.
+        let mut end = message.len().min(LOG_KEEP_BYTES);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
         sink.push(
             Level::parse(level).unwrap_or(Level::Log),
-            message.to_string(),
+            message[..end].to_string(),
         );
     }
 }
@@ -166,6 +178,8 @@ mod tests {
         h.log("warn", "careful");
         h.log("trace", "unknown levels are plain log lines");
         h.log("log", &"x".repeat(crate::logs::MAX_LINE_BYTES * 2));
+        // Far over what is kept, and made of multi-byte characters so the cut has to find a boundary.
+        h.log("log", &"ñ".repeat(LOG_KEEP_BYTES));
         let lines = sink.take();
         assert_eq!(lines[0].level, Level::Warn);
         assert_eq!(lines[1].level, Level::Log);
@@ -173,6 +187,8 @@ mod tests {
         // Cut at the limit, plus the one-character ellipsis.
         assert!(lines[2].text.len() <= crate::logs::MAX_LINE_BYTES + '…'.len_utf8());
         assert!(lines[2].text.ends_with('…'));
+        assert!(lines[3].text.len() <= crate::logs::MAX_LINE_BYTES + '…'.len_utf8());
+        assert!(lines[3].text.starts_with('ñ') && lines[3].text.ends_with('…'));
     }
 
     #[test]
@@ -313,6 +329,11 @@ mod tests {
         ] {
             assert!(classify(engine, false).is_engine());
         }
+        // Arguments too large for a frame are the caller's, not the runtime's.
+        assert!(matches!(
+            classify(NodeError::Frame(FrameError::TooLarge(1 << 30)), false),
+            CallFail::Caller(m) if m.contains("exceeds")
+        ));
         assert!(CallFail::Busy.is_engine());
         assert!(!classify(NodeError::Timeout, false).is_engine());
     }

@@ -149,9 +149,15 @@ pub async fn run(
     }
 }
 
-/// Runs a `"use node"` action on a Node worker (`node::pool`), with the same step keys, permits
-/// and failure classes as `run`. `unit` and `env_version` say which module and which version of
-/// the app's variables (`env`) the worker must hold.
+/// Runs a `"use node"` action on a Node worker (`node::pool`), with the same step keys and
+/// permits as `run`. `unit` and `env_version` say which module and which version of the app's
+/// variables (`env`) the worker must hold.
+///
+/// Failure classes are those of `run`, except that `server busy` is kept as `Busy` when the pool
+/// had no slot in time or when a callback answered it and the action let it through unchanged
+/// (`run` reports the latter as the caller's failure).
+///
+/// The caller must enforce the function's `access` before calling this: nothing here checks it.
 ///
 /// Only `ctx.runMutation` is served. `runQuery` and `runAction` answer "not supported yet": an
 /// action does not use the database. A mutation is step `n` with key `<idempotencyKey>:<n>`,
@@ -159,7 +165,7 @@ pub async fn run(
 pub async fn run_node(
     node: &crate::node::pool::NodePool,
     unit: &crate::node::pool::Artifact,
-    env_version: u64,
+    env_version: i64,
     env: &std::collections::BTreeMap<String, String>,
     pool: &PgPool,
     isolates: &Pool,

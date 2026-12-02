@@ -123,12 +123,16 @@ process group, not returned to the pool. An error thrown by the action does not 
 
 **Callbacks.** `ctx.runMutation` runs as in a strict action: step `n` of the invocation has the
 key `<idempotencyKey>:<n>`, a step that already ran returns its stored result, and a new one waits
-for the tenant's mutation permit. The step number is taken when the engine first handles the
-callback, before anything is awaited, and callbacks are handled in the order the worker sent them.
-So the numbers follow the order in which the action made its calls (including under
+for the tenant's mutation permit. The step number is taken when the engine reads the call
+frame, before anything is awaited, and frames are read in the order the worker sent them. So the
+numbers follow the order in which the action made its calls (including under
 `Promise.all`), not the order they finish in, and a retry that makes the same calls in the same
 order finds the same effects. An action that makes its calls in a data-dependent order breaks
 that, as it does in a strict action.
+
+At most 16 callbacks of an invocation are answered at a time. While 16 are pending the engine reads
+nothing else from the worker (a result or a log line waits behind them), so an action cannot pile
+up callbacks and their arguments in the engine.
 
 **What works today.** `ctx.runMutation` and `console.*` (levels `debug`, `log`, `info`, `warn` and
 `error`; any other level is logged as `log`; lines are cut and capped like those of a strict
@@ -137,9 +141,10 @@ does not use the database, in any tier, and a Node action does not get more than
 
 **Errors.** An error thrown by the action is the caller's, like a strict action's. A timeout reads
 `timed out`. Failing to start or load Node is an internal error, so the client sees "internal
-error" and the details go to the log. `server busy` keeps its class, as a retryable 503 on a route,
-when the pool had no slot in time or when a mutation answered `server busy` and the action let it
-through unchanged.
+error" and the details go to the log. Arguments too large to send to the worker are the caller's
+error. `server busy` keeps its class, as a retryable 503 on a route, when the pool had no slot in
+time, when the deadline passed before the worker was started and loaded, or when a mutation
+answered `server busy` and the action let it through unchanged.
 
 ## Secrets
 
