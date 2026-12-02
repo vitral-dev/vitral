@@ -102,6 +102,18 @@ flowchart LR
   Vitral -->|re-run query and push| App
 ```
 
+Live queries re-run only when a Vitral mutation commits. A worker or import job that writes
+directly to your tables with raw SQL will not show up for subscribed clients until a later
+mutation. To have those writes appear live, call a mutation over the HTTP API:
+
+```bash
+curl -s https://api.example.com/api/mutation \
+  -H "Authorization: Bearer $VITRAL_KEY" -H "Content-Type: application/json" \
+  -d '{"path":"addTask","args":{"tenantId":"t1","title":"Imported task"},"format":"json"}'
+```
+
+The full request form is in [HTTP API](docs/architecture.md#http-api).
+
 ## Compared to Postgres, Redis and Socket.io
 
 The usual real-time stack is your database, plus Redis (or another pub/sub), plus a WebSocket
