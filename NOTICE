@@ -4,10 +4,10 @@ Copyright 2026 Jorge Diaz
 This product is licensed under the GNU Affero General Public License v3.0
 only (see LICENSE), except the packages below.
 
-The client packages and the Stripe app are licensed under the MIT License, each
-with its own LICENSE file: client/ (@vitral-dev/client), client/auth (@vitral-dev/auth),
-client/orgs (@vitral-dev/orgs), ui/auth-ui (@vitral-dev/auth-ui), cli/ (@vitral-dev/cli)
-and apps/stripe (@vitral-dev/stripe).
+The client packages, the Stripe app and the OpenAI app are licensed under the MIT License,
+each with its own LICENSE file: client/ (@vitral-dev/client), client/auth (@vitral-dev/auth),
+client/orgs (@vitral-dev/orgs), ui/auth-ui (@vitral-dev/auth-ui), cli/ (@vitral-dev/cli),
+apps/stripe (@vitral-dev/stripe) and apps/openai (@vitral-dev/openai).
 The scene typings and copy-in templates under scenes/ and templates/ are also
 licensed under the MIT License (see scenes/LICENSE, templates/dev/LICENSE and
 templates/scenes-repo/LICENSE).

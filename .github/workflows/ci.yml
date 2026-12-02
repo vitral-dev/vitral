@@ -140,6 +140,11 @@ jobs:
       - name: Stripe app (bun test)
         working-directory: apps/stripe
         run: bun test
+      # The OpenAI app (apps/openai): installed and deployed the same way, with a fake
+      # OPENAI_API_KEY in the engine's environment; no action runs, so nothing leaves the runner.
+      - name: OpenAI app (bun test)
+        working-directory: apps/openai
+        run: bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -206,6 +211,15 @@ jobs:
         working-directory: apps/stripe
         run: |
           bun test test/stripe.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
+      # The OpenAI app without an engine: its server code is bundled by the CLI's bundler and
+      # driven with a mocked fetch (no network, no key), then its types: the package's
+      # (tsconfig.json) and the actions, lib/ and README example against scenes/vitral.d.ts.
+      - name: OpenAI app (unit tests, tsc)
+        working-directory: apps/openai
+        run: |
+          bun test test/openai.test.ts
           bunx -p typescript@5.9.3 tsc -p tsconfig.json
           bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
       # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts

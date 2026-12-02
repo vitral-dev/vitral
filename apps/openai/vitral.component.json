@@ -1,0 +1,26 @@
+{
+  "name": "openai",
+  "package": "@vitral-dev/openai",
+  "version": "0.0.0",
+  "schemaVersion": 1,
+  "mode": "library",
+  "engine": { "requires": ["components-v1"] },
+  "env": [{ "name": "OPENAI_API_KEY", "secret": true }],
+  "hooks": [
+    {
+      "name": "onResult",
+      "kind": "internalMutation",
+      "optional": true,
+      "args": {
+        "requestId": "string",
+        "operation": "string",
+        "ok": "boolean",
+        "result": "any?",
+        "error": "any?"
+      }
+    }
+  ],
+  "tables": {},
+  "legacyNames": [],
+  "conflicts": []
+}

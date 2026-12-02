@@ -24,6 +24,7 @@ cargo test
 (cd client && bun test)   # needs cli/ installed first
 (cd components/members && bun test)   # after the cli install; starts target/debug/vitral
 (cd apps/stripe && bun test)          # same; no call to Stripe
+(cd apps/openai && bun test)          # the OpenAI app; same; no network and no real key
 ```
 
 The tests in `tests/` are the contract. A change in behaviour comes with a test that fails
