@@ -238,13 +238,30 @@ export const sendMail = { args: {}, access: "user", handler: async (_ctx: unknow
     expect(formatBundleMessage(message!)).toContain("other.ts:2:");
   });
 
-  test("npm packages are still refused in the strict script", async () => {
-    const root = tree({
-      "scenes/notes.ts": `import { npmThing } from "dep";\n${NOTES}`,
-      "scenes/mail.ts": MAIL,
-      ...DEP,
-    });
-    const err = await expectBundleError(bundleScenes("scenes", root));
-    expect(err.messages[0]!.text).toContain('cannot import "dep"');
+  test("two Node files cannot export the same name, and none can export default", async () => {
+    const action = (text: string) => `"use node";\nexport const ${text} = { args: {}, access: "user", handler: async () => 1 };\n`;
+    const same = tree({ "scenes/a.ts": action("send"), "scenes/b.ts": action("send") });
+    const dup = await expectBundleError(bundleScenes("scenes", same));
+    expect(dup.messages[0]!.text).toContain('"send" is exported by both');
+    expect(dup.messages[0]!.text).toContain("a.ts");
+    expect(dup.messages[0]!.text).toContain("b.ts");
+    const dflt = tree({ "scenes/a.ts": `"use node";\nexport default { args: {}, access: "user", handler: async () => 1 };\n` });
+    const err = await expectBundleError(bundleScenes("scenes", dflt));
+    expect(err.messages[0]!.text).toContain("export default");
+    expect(err.messages[0]!.file!.endsWith("a.ts")).toBe(true);
+    // Different names in several files are fine.
+    const fine = tree({ "scenes/a.ts": action("send"), "scenes/b.ts": action("receive") });
+    expect((await bundleScenes("scenes", fine)).node!.entries).toHaveLength(2);
+  });
+
+  test("npm packages are still refused in the strict script, with or without a Node file", async () => {
+    // The import is used: esbuild drops an unused import from a TypeScript file before it resolves it.
+    const notes = `import { greet } from "dep";\nexport const hello = greet;\n${NOTES}`;
+    for (const files of [{ "scenes/notes.ts": notes, "scenes/mail.ts": MAIL }, { "scenes/notes.ts": notes }]) {
+      const root = tree({ ...files, ...DEP });
+      const err = await expectBundleError(bundleScenes("scenes", root));
+      expect(err.messages[0]!.text).toContain('cannot import "dep"');
+      expect(err.messages[0]!.file!.endsWith("notes.ts")).toBe(true);
+    }
   });
 });

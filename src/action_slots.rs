@@ -36,9 +36,15 @@ impl ClientSlots {
     /// off). The environment can set each cap (`VITRAL_ACTION_CLIENT_CONCURRENCY`,
     /// `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`, `VITRAL_ACTION_TENANT_CONCURRENCY`).
     pub fn sized(isolates: usize, node_workers: usize) -> Self {
-        let global = crate::limits::env_usize("VITRAL_ACTION_CLIENT_CONCURRENCY", (isolates / 2).max(1)).max(1);
-        let node = crate::limits::env_usize("VITRAL_ACTION_CLIENT_NODE_CONCURRENCY", (node_workers / 2).max(1)).max(1);
-        let per_tenant = crate::limits::env_usize("VITRAL_ACTION_TENANT_CONCURRENCY", (global / 4).max(1)).max(1);
+        use crate::limits::env_usize;
+        let global = env_usize("VITRAL_ACTION_CLIENT_CONCURRENCY", (isolates / 2).max(1)).max(1);
+        let node = env_usize(
+            "VITRAL_ACTION_CLIENT_NODE_CONCURRENCY",
+            (node_workers / 2).max(1),
+        )
+        .max(1);
+        let per_tenant =
+            env_usize("VITRAL_ACTION_TENANT_CONCURRENCY", (global / 4).max(1)).max(1);
         Self::new(global, node, per_tenant)
     }
 
@@ -55,7 +61,10 @@ impl ClientSlots {
     /// Node action) the Node workers have none free. Nothing waits: a client retries.
     pub fn enter(&self, tenant: &str, tier: Tier) -> Result<ClientPermit, CallFail> {
         let own = {
-            let mut tenants = self.tenants.lock().map_err(|_| CallFail::internal("slots lock poisoned"))?;
+            let mut tenants = self
+                .tenants
+                .lock()
+                .map_err(|_| CallFail::internal("slots lock poisoned"))?;
             if tenants.len() >= PRUNE_AT {
                 tenants.retain(|_, sem| Arc::strong_count(sem) > 1);
             }
@@ -64,13 +73,18 @@ impl ClientSlots {
                 .or_insert_with(|| Arc::new(Semaphore::new(self.per_tenant)))
                 .clone()
         };
-        let _tenant = own.try_acquire_owned().map_err(|_| CallFail::Busy)?;
-        let _global = self.global.clone().try_acquire_owned().map_err(|_| CallFail::Busy)?;
+        let busy = |_| CallFail::Busy;
+        let _tenant = own.try_acquire_owned().map_err(busy)?;
+        let _global = self.global.clone().try_acquire_owned().map_err(busy)?;
         let _node = match tier {
-            Tier::Node => Some(self.node.clone().try_acquire_owned().map_err(|_| CallFail::Busy)?),
+            Tier::Node => Some(self.node.clone().try_acquire_owned().map_err(busy)?),
             _ => None,
         };
-        Ok(ClientPermit { _global, _node, _tenant })
+        Ok(ClientPermit {
+            _global,
+            _node,
+            _tenant,
+        })
     }
 }
 
@@ -78,12 +92,16 @@ impl ClientSlots {
 mod tests {
     use super::*;
 
+    fn is_busy(out: Result<ClientPermit, CallFail>) -> bool {
+        matches!(out, Err(CallFail::Busy))
+    }
+
     #[test]
     fn the_global_cap_refuses_and_frees_on_drop() {
         let slots = ClientSlots::new(2, 2, 2);
         let a = slots.enter("t1", Tier::Strict).ok().unwrap();
         let _b = slots.enter("t2", Tier::Strict).ok().unwrap();
-        assert!(matches!(slots.enter("t3", Tier::Strict), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t3", Tier::Strict)));
         drop(a);
         assert!(slots.enter("t3", Tier::Strict).is_ok());
     }
@@ -93,21 +111,23 @@ mod tests {
         let slots = ClientSlots::new(4, 4, 2);
         let _a = slots.enter("t1", Tier::Strict).ok().unwrap();
         let _b = slots.enter("t1", Tier::Strict).ok().unwrap();
-        assert!(matches!(slots.enter("t1", Tier::Strict), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t1", Tier::Strict)));
         // Another tenant still has room, and a refused call kept nothing.
         let _c = slots.enter("t2", Tier::Strict).ok().unwrap();
         let _d = slots.enter("t2", Tier::Strict).ok().unwrap();
-        assert!(matches!(slots.enter("t3", Tier::Strict), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t3", Tier::Strict)));
     }
 
     #[test]
     fn node_calls_have_their_own_cap_and_leave_strict_ones_alone() {
         let slots = ClientSlots::new(8, 1, 8);
         let _node = slots.enter("t1", Tier::Node).ok().unwrap();
-        assert!(matches!(slots.enter("t1", Tier::Node), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t1", Tier::Node)));
         // The refused Node call gave its global slot back.
-        let held: Vec<_> = (0..7).map(|_| slots.enter("t1", Tier::Strict).ok().unwrap()).collect();
-        assert!(matches!(slots.enter("t1", Tier::Strict), Err(CallFail::Busy)));
+        let held: Vec<_> = (0..7)
+            .map(|_| slots.enter("t1", Tier::Strict).ok().unwrap())
+            .collect();
+        assert!(is_busy(slots.enter("t1", Tier::Strict)));
         drop(held);
     }
 
@@ -115,8 +135,8 @@ mod tests {
     fn a_refused_call_holds_no_slot() {
         let slots = ClientSlots::new(1, 1, 1);
         let held = slots.enter("t1", Tier::Strict).ok().unwrap();
-        assert!(matches!(slots.enter("t1", Tier::Strict), Err(CallFail::Busy)));
-        assert!(matches!(slots.enter("t2", Tier::Strict), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t1", Tier::Strict)));
+        assert!(is_busy(slots.enter("t2", Tier::Strict)));
         drop(held);
         assert!(slots.enter("t2", Tier::Strict).is_ok());
     }

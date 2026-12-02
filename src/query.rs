@@ -230,7 +230,10 @@ pub async fn gate_check(
         .get(name)
         .cloned()
         .ok_or_else(|| CallFail::not_registered(name))?;
-    gate_check_func(pool, isolates, scenes, registry, &func, name, args, identity).await
+    gate_check_func(
+        pool, isolates, scenes, registry, &func, name, args, identity,
+    )
+    .await
 }
 
 /// `gate_check` for a function the caller already read from the registry (`Engine::action_logged`

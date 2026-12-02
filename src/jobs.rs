@@ -683,3 +683,32 @@ pub fn spawn(
 }
 
 const JOB_CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Func;
+
+    fn action(tier: Tier) -> Func {
+        Func {
+            kind: Kind::Action,
+            args: Default::default(),
+            returns: None,
+            internal: false,
+            http: false,
+            access: None,
+            tier,
+        }
+    }
+
+    #[test]
+    fn only_node_actions_run_once() {
+        let mut registry = Registry::default();
+        registry.insert("strict".into(), action(Tier::Strict));
+        registry.insert("node".into(), action(Tier::Node));
+        let registry = Arc::new(std::sync::Mutex::new(registry));
+        // `finish_action` makes a failure of these final, and `recover_stale` fails them instead
+        // of queueing them again.
+        assert_eq!(node_actions(&registry), vec!["node".to_string()]);
+    }
+}

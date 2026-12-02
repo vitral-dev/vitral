@@ -274,6 +274,55 @@ async function bundleFiles(
 }
 
 /**
+ * The module's entry is `export * from` each `"use node"` file. A name two files both export is
+ * ambiguous under ES rules and is silently left out of the module, so the action would vanish from
+ * the deploy; `export default` is not an action name either. Both are errors here, naming the files.
+ * The exports come from esbuild's metafile, one entry per file (npm packages external: only the
+ * project's own files matter for the names).
+ */
+async function checkNodeExports(entries: string[], cwd: string): Promise<void> {
+  const esbuild = await import("esbuild");
+  const result = await esbuild.build({
+    entryPoints: entries,
+    outdir: join(cwd, "<vitral-node-check>"),
+    absWorkingDir: cwd,
+    bundle: true,
+    packages: "external",
+    write: false,
+    metafile: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    logLevel: "silent",
+  });
+  const owner = new Map<string, string>();
+  const problems: BundleMessage[] = [];
+  for (const output of Object.values(result.metafile.outputs)) {
+    const file = output.entryPoint ?? "";
+    for (const name of output.exports) {
+      if (name === "default") {
+        problems.push({
+          text: `${file} has "export default": a "use node" file exports each action by name (export const sendMail = ...)`,
+          file,
+        });
+        continue;
+      }
+      const first = owner.get(name);
+      if (first === undefined) owner.set(name, file);
+      else {
+        problems.push({
+          text: `"${name}" is exported by both ${first} and ${file}: an action name must be exported by one "use node" file`,
+          file,
+        });
+      }
+    }
+  }
+  if (problems.length > 0) {
+    throw new BundleError(`"use node" bundling failed with ${problems.length} error(s)`, problems);
+  }
+}
+
+/**
  * Bundles the `"use node"` files into one ES module for Node: every npm package is bundled in and
  * the `node:*` built-ins stay external. The module's exports are the actions. Throws `BundleError`.
  */
@@ -334,6 +383,7 @@ export async function bundleScenes(scenesDir: string, cwd: string = process.cwd(
   const strict = await bundleFiles(strictEntries, dir, cwd, "", undefined, [noNodeImports(cwd)]);
   if (nodeEntries.length === 0) return strict;
   const { node, inputs } = await bundleNode(nodeEntries, dir, cwd);
+  await checkNodeExports(nodeEntries, cwd);
   return { ...strict, inputs: [...new Set([...strict.inputs, ...inputs])], node };
 }
 

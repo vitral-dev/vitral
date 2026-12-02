@@ -39,7 +39,9 @@ export const sendMail = {
 `args` and `returns` are validators in the JSON form the strict `v.*` builders produce
 (`{ t: "string" }`, `{ t: "optional", inner: … }`), and `access` is any of the modes of
 [access](operations/access.md) except `{ custom }`: the handler has no `ctx.auth` to check the caller
-with. An export that is not an object with a `handler` function is not an action.
+with. An export that is not an object with a `handler` function is not an action. Each action is
+exported by name from exactly one `"use node"` file: `export default`, and a name two files both
+export, fail the bundle (`vitral deploy`) instead of leaving the action out.
 
 ## Deploying
 
