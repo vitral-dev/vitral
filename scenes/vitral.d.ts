@@ -303,6 +303,25 @@ interface ActionCtx {
 }
 
 /**
+ * What the handler of a `"use node"` action receives (`docs/node-actions.md`). Everything runs as
+ * whoever called the action, under that caller's tenant limits:
+ * - `runQuery`: a query. A public one passes its own `access` gate for the caller; an
+ *   `internalQuery` is callable. A strict action has no `runQuery`.
+ * - `runMutation`: a mutation, the same way. It commits at once; a Node action runs once and keeps no journal.
+ * - `runAction`: another action, strict or Node, after the target's gate. It nests up to 4 levels
+ *   and answers `server busy` when no Node worker is free for it.
+ * - `auth`: who is calling, as in a strict action. There is no `requireMember` and no `ctx.fetch`:
+ *   check membership by calling a query that does, and use Node's own `fetch`.
+ * Results and errors cross as JSON: a query's error is its `Error` message.
+ */
+interface NodeActionCtx {
+  auth: Auth;
+  runQuery(name: string, args?: Record<string, unknown>): Promise<unknown>;
+  runMutation(name: string, args?: Record<string, unknown>): Promise<unknown>;
+  runAction(name: string, args?: Record<string, unknown>): Promise<unknown>;
+}
+
+/**
  * Who may call a public `query` or `mutation`; the engine checks this after validating the
  * arguments and before the handler (`docs/operations/access.md`). `T` is `args.tenantId`: the
  * tenant modes (`member`, `admin`, `self`, `{ role }`, `{ member }`) require `tenantId: v.string()`.

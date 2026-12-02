@@ -15,7 +15,8 @@
 // in a Node.js process, so the files that carry the directive are bundled apart, for `platform: "node"`
 // as one ES module (`Bundle.node`): npm packages are bundled in and `node:*` stays external. A strict
 // file cannot import a `"use node"` file (calls across tiers go through the engine by name): that is
-// an error with the importing file and line.
+// an error with the importing file and line. The same holds for a component's server entry, which
+// can neither be a `"use node"` file nor import one: the Node module belongs to the app unit.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
@@ -402,5 +403,13 @@ export async function bundleEntry(
 ): Promise<Bundle> {
   const file = resolve(cwd, entry);
   if (!existsSync(file) || !statSync(file).isFile()) throw new BundleError(`${label}entry file not found: ${file}`);
-  return bundleFiles([file], dirname(file), cwd, label, { [OPTIONS_GLOBAL]: optionsJson });
+  // A component's script is strict code. Node actions ride on the app unit (`bundleScenes`), so a
+  // component's entry that carries the directive would be bundled as strict code and its actions would
+  // never run in Node: refuse it, and refuse its importing one, with the file named.
+  if (isNodeFile(file)) {
+    const where = relative(cwd, file);
+    const text = `${where} starts with "use node": a component cannot carry Node actions yet. Put them in the app's scenes directory.`;
+    throw new BundleError(`${label}${text}`, [{ text, file: where, line: 1 }]);
+  }
+  return bundleFiles([file], dirname(file), cwd, label, { [OPTIONS_GLOBAL]: optionsJson }, [noNodeImports(cwd)]);
 }

@@ -1784,11 +1784,429 @@ async fn a_node_module_that_does_not_load_or_clashes_is_refused_without_changes(
     let (status, out) = post_admin(&server, "deploy", &node_body(clash)).await;
     assert_eq!((status, out["code"].as_str()), (400, Some("invalid_bundle")), "{out}");
     assert!(out["error"].as_str().unwrap().contains("listNotes"), "{out}");
-    // `custom` has no way to check the caller in a Node action.
-    let custom = r#"export const mine = { args: {}, access: { custom: "the handler checks it" }, handler: async () => 1 };"#;
-    let (status, out) = post_admin(&server, "deploy", &node_body(custom)).await;
-    assert_eq!(status, 400, "{out}");
-    assert!(out["error"].as_str().unwrap().contains("custom"), "{out}");
     assert!(stored_bundles(&server).await.is_empty());
+    server.shutdown().await;
+}
+
+// ---- ctx of a "use node" action: runQuery, runMutation, runAction, auth ----
+
+/// The scene side: members, a `things` table, a strict action and an internal one for Node to call.
+const CTX_APP: &str = r#"
+defineTable("things", { name: v.string() });
+
+mutation("addThing", {
+  access: "member",
+  args: { tenantId: v.string(), name: v.string() },
+  handler: async (ctx, args) => {
+    await ctx.db.insert("things", { id: ctx.newId(), tenantId: args.tenantId, name: args.name });
+    return args.name;
+  },
+});
+
+query("listThings", {
+  access: "member",
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    const rows = await ctx.db.query("things").where({ tenantId: args.tenantId }).collect();
+    return rows.map((row) => row.name).sort();
+  },
+});
+
+internalQuery("countThings", {
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => (await ctx.db.query("things").where({ tenantId: args.tenantId }).collect()).length,
+});
+
+action("strictEcho", {
+  access: "member",
+  args: { tenantId: v.string(), text: v.string() },
+  handler: async (ctx, args) => ({ echo: args.text, kind: ctx.auth.kind }),
+});
+
+internalAction("hiddenEcho", {
+  args: { text: v.string() },
+  handler: async (ctx, args) => `hidden ${args.text}`,
+});
+"#;
+
+const CTX_MODULE: &str = r#"
+const tenantArgs = { tenantId: { t: "string" } };
+
+// A query, a mutation, the strict action, an internal query and an internal action, as the caller.
+export const flow = {
+  args: { tenantId: { t: "string" }, name: { t: "string" } },
+  access: "member",
+  handler: async (ctx, args) => {
+    const added = await ctx.runMutation("addThing", { tenantId: args.tenantId, name: args.name });
+    const listed = await ctx.runQuery("listThings", { tenantId: args.tenantId });
+    const count = await ctx.runQuery("countThings", { tenantId: args.tenantId });
+    const echoed = await ctx.runAction("strictEcho", { tenantId: args.tenantId, text: args.name });
+    const hidden = await ctx.runAction("hiddenEcho", { text: args.name });
+    const me = await ctx.auth.getUserIdentity();
+    return { added, listed, count, echoed, hidden, kind: ctx.auth.kind, who: me && me.tokenIdentifier, server: ctx.auth.serverKey() };
+  },
+};
+
+// The target's own gate decides, for the caller: tenant `other` is not the caller's.
+export const peek = {
+  args: { tenantId: { t: "string" }, other: { t: "string" } },
+  access: "member",
+  handler: async (ctx, args) => {
+    const out = {};
+    for (const [key, call] of [
+      ["query", () => ctx.runQuery("listThings", { tenantId: args.other })],
+      ["mutation", () => ctx.runMutation("addThing", { tenantId: args.other, name: "x" })],
+      ["action", () => ctx.runAction("strictEcho", { tenantId: args.other, text: "x" })],
+    ]) {
+      try { out[key] = await call(); } catch (e) { out[key] = "error: " + e.message; }
+    }
+    return out;
+  },
+};
+
+export const whoAmI = {
+  args: {},
+  access: "user",
+  handler: async (ctx) => ({ kind: ctx.auth.kind, id: (await ctx.auth.getUserIdentity())?.tokenIdentifier ?? null }),
+};
+
+// A nested Node action goes through its own gate ("user": a key scoped to a tenant is not a user).
+export const viaNested = {
+  args: tenantArgs,
+  access: "server",
+  handler: async (ctx) => {
+    try { return await ctx.runAction("whoAmI", {}); } catch (e) { return { error: e.message }; }
+  },
+};
+
+// What the engine refuses arrives as a message.
+export const misuse = {
+  args: {},
+  access: "project",
+  handler: async (ctx) => {
+    const out = {};
+    for (const [key, call] of [
+      ["missingQuery", () => ctx.runQuery("nope", {})],
+      ["queryOfAMutation", () => ctx.runQuery("addThing", { tenantId: "A", name: "x" })],
+      ["actionOfAQuery", () => ctx.runAction("listThings", { tenantId: "A" })],
+      ["badArgs", () => ctx.runQuery("listThings", { tenantId: 7 })],
+      ["missingAction", () => ctx.runAction("nope", {})],
+    ]) {
+      try { out[key] = await call(); } catch (e) { out[key] = e.message; }
+    }
+    return out;
+  },
+};
+
+// Seen from a job: system, no identity, and the internal query is there.
+export const jobFlow = {
+  args: tenantArgs,
+  access: "project",
+  handler: async (ctx, args) => {
+    if (ctx.auth.kind !== "system" || (await ctx.auth.getUserIdentity()) !== null) throw new Error("not system");
+    const before = await ctx.runQuery("countThings", { tenantId: args.tenantId });
+    await ctx.runMutation("addThing", { tenantId: args.tenantId, name: "from-job" });
+    return before;
+  },
+};
+
+export const deep = {
+  args: { n: { t: "number" } },
+  access: "project",
+  handler: (ctx, args) => ctx.runAction("deep", { n: args.n + 1 }),
+};
+"#;
+
+/// `node_runtime` with `workers` worker processes.
+fn node_runtime_with(workers: usize) -> Option<vitral::node::runtime::NodeRuntime> {
+    use vitral::node::config::{Egress, Mode, NodeConfig};
+    if vitral::node::resolve::resolve_node_from_env(None).is_err() {
+        eprintln!("skipping: `node` is not on PATH");
+        return None;
+    }
+    Some(vitral::node::runtime::NodeRuntime::from_config(
+        &NodeConfig {
+            mode: Mode::SpawnUnsafe,
+            workers,
+            egress: Egress::Guarded,
+            node_bin: None,
+        },
+    ))
+}
+
+fn ctx_body() -> Value {
+    json!({ "units": [{ "name": "app", "js": format!("{MEMBERS_APP}\n{CTX_APP}"), "node": { "js": CTX_MODULE } }] })
+}
+
+fn issuer_user(sub: &str) -> Principal {
+    use vitral::auth::Identity;
+    Principal::User(Identity {
+        value: json!({ "tokenIdentifier": format!("https://issuer.test|{sub}"), "subject": sub, "issuer": "https://issuer.test" }),
+        exp: u64::MAX / 2,
+        sid: None,
+    })
+}
+
+#[tokio::test]
+async fn a_node_action_reaches_queries_mutations_actions_and_auth_as_its_caller() {
+    init();
+    let Some(node) = node_runtime_with(3) else {
+        return;
+    };
+    let dir = TempDir::new("node-ctx");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &ctx_body()).await;
+    assert_eq!(status, 200, "{out}");
+
+    let project = Principal::Server(None);
+    let doc = json!({ "id": "A:ana", "tenantId": "A", "userId": "https://issuer.test|ana", "role": "member" });
+    let (out, _) = server
+        .engine
+        .mutation_logged("seedMember", &json!({ "doc": doc }), &project, None)
+        .await;
+    assert!(out.is_ok());
+    let call = |name: &'static str, who: Principal, args: Value| {
+        let engine = server.engine.clone();
+        async move {
+            let (out, _) = engine.action_logged(name, &args, &who).await;
+            out.map_err(|e| e.into_message())
+        }
+    };
+    let ana = || issuer_user("ana");
+
+    // A member: the mutation, the query, an internal query, the strict action, an internal action
+    // and `ctx.auth` all see ana.
+    let out = call("flow", ana(), json!({ "tenantId": "A", "name": "pen" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "added": "pen",
+            "listed": ["pen"],
+            "count": 1,
+            "echoed": { "echo": "pen", "kind": "user" },
+            "hidden": "hidden pen",
+            "kind": "user",
+            "who": "https://issuer.test|ana",
+            "server": null,
+        })
+    );
+    // The same action as a key scoped to the tenant: a server, not a user.
+    let out = call(
+        "flow",
+        Principal::Server(Some("A".into())),
+        json!({ "tenantId": "A", "name": "ink" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["listed"], json!(["ink", "pen"]));
+    assert_eq!(
+        (&out["kind"], &out["who"], &out["server"]),
+        (&json!("server"), &Value::Null, &json!({ "tenantId": "A" }))
+    );
+    assert_eq!(out["echoed"]["kind"], "server");
+    // The project-wide key.
+    let out = call(
+        "flow",
+        project.clone(),
+        json!({ "tenantId": "A", "name": "cap" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["server"], json!({ "tenantId": null }));
+    // A user who is not a member never gets the handler, so nothing was added for them.
+    let err = call(
+        "flow",
+        issuer_user("eve"),
+        json!({ "tenantId": "A", "name": "stolen" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "no access to this tenant");
+    let (listed, _) = server
+        .engine
+        .query_logged("listThings", &json!({ "tenantId": "A" }), &project)
+        .await;
+    assert_eq!(
+        listed.map_err(|e| e.into_message()).unwrap().result,
+        json!(["cap", "ink", "pen"])
+    );
+
+    // The gate of each target runs for the caller: tenant B is not ana's, and not the A key's.
+    for who in [ana(), Principal::Server(Some("A".into()))] {
+        let out = call("peek", who, json!({ "tenantId": "A", "other": "B" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "query": "error: no access to this tenant",
+                "mutation": "error: no access to this tenant",
+                "action": "error: no access to this tenant",
+            })
+        );
+    }
+    // ... and the project key is allowed in B.
+    let out = call(
+        "peek",
+        project.clone(),
+        json!({ "tenantId": "A", "other": "B" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["query"], json!([]));
+    assert_eq!(out["action"], json!({ "echo": "x", "kind": "server" }));
+
+    // A nested Node action goes through its own gate: "user" admits the project key, not a scoped one.
+    let out = call(
+        "viaNested",
+        Principal::Server(Some("A".into())),
+        json!({ "tenantId": "A" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, json!({ "error": "no access" }));
+    let out = call("viaNested", project.clone(), json!({ "tenantId": "A" }))
+        .await
+        .unwrap();
+    assert_eq!(out, json!({ "kind": "server", "id": null }));
+    assert_eq!(
+        call("whoAmI", ana(), json!({})).await.unwrap(),
+        json!({ "kind": "user", "id": "https://issuer.test|ana" })
+    );
+
+    // What the engine refuses comes back as a message for the handler to deal with.
+    let out = call("misuse", project.clone(), json!({})).await.unwrap();
+    assert_eq!(out["missingQuery"], "function not registered: nope");
+    assert_eq!(out["missingAction"], "function not registered: nope");
+    assert_eq!(out["queryOfAMutation"], "is not a query");
+    assert_eq!(out["actionOfAQuery"], "it is not an action");
+    assert!(
+        out["badArgs"].as_str().unwrap().contains("tenantId"),
+        "{out}"
+    );
+    // Internal functions do not exist for a client, only for an action.
+    for name in ["countThings", "hiddenEcho"] {
+        let err = call(
+            name,
+            project.clone(),
+            json!({ "tenantId": "A", "text": "x" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, format!("function not registered: {name}"));
+    }
+
+    // A job runs the action as `system`: no identity, and the internal query and the mutation work.
+    sqlx::query(
+        "INSERT INTO jobs (id, name, args, idempotency_key, run_at, status, attempts) \
+         VALUES ($1, 'jobFlow', '{\"tenantId\":\"A\"}'::jsonb, 'job:ctx', now(), 'pending', 0)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .execute(server.pool())
+    .await
+    .unwrap();
+    server.tick_job().await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE name = 'jobFlow'")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "done");
+    let (listed, _) = server
+        .engine
+        .query_logged("listThings", &json!({ "tenantId": "A" }), &project)
+        .await;
+    assert_eq!(
+        listed.map_err(|e| e.into_message()).unwrap().result,
+        json!(["cap", "from-job", "ink", "pen"])
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn nested_node_actions_stop_at_the_depth_limit_and_a_full_pool_is_server_busy() {
+    init();
+    let project = Principal::Server(None);
+    // Workers for every level at once: only the depth decides.
+    let dir = TempDir::new("node-depth");
+    let Some(node) = node_runtime_with(8) else {
+        return;
+    };
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &ctx_body()).await;
+    assert_eq!(status, 200, "{out}");
+    let (out, _) = server
+        .engine
+        .action_logged("deep", &json!({ "n": 0 }), &project)
+        .await;
+    let err = out.unwrap_err();
+    assert!(
+        !err.is_engine(),
+        "the chain is the action's error, not the engine's"
+    );
+    assert!(
+        err.message().contains("levels deep at most"),
+        "{}",
+        err.message()
+    );
+    server.shutdown().await;
+
+    // Two workers: the third level has none free and does not wait for one.
+    let dir = TempDir::new("node-busy");
+    let Some(node) = node_runtime_with(2) else {
+        return;
+    };
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &ctx_body()).await;
+    assert_eq!(status, 200, "{out}");
+    let started = std::time::Instant::now();
+    let (out, _) = server
+        .engine
+        .action_logged("deep", &json!({ "n": 0 }), &project)
+        .await;
+    let err = out.unwrap_err();
+    assert_eq!(err.message(), "server busy");
+    assert!(err.is_engine());
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "it must not wait for the 30 s limit"
+    );
+    server.shutdown().await;
+}
+
+/// `{ custom }` is accepted for a Node action, as for a strict one: the handler checks the caller.
+#[tokio::test]
+async fn a_node_action_with_custom_access_checks_the_caller_itself() {
+    init();
+    let Some(node) = node_runtime() else { return };
+    let dir = TempDir::new("node-custom");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let module = r#"
+export const mine = {
+  args: {},
+  access: { custom: "the handler checks the caller" },
+  handler: async (ctx) => {
+    const me = await ctx.auth.getUserIdentity();
+    if (me === null) throw new Error("sign in first");
+    return me.subject;
+  },
+};
+"#;
+    let (status, out) = post_admin(&server, "deploy", &node_body(module)).await;
+    assert_eq!(status, 200, "{out}");
+    let (out, _) = server
+        .engine
+        .action_logged("mine", &json!({}), &issuer_user("ana"))
+        .await;
+    assert_eq!(out.map_err(|e| e.into_message()).unwrap(), json!("ana"));
+    let (out, _) = server
+        .engine
+        .action_logged("mine", &json!({}), &Principal::Server(None))
+        .await;
+    assert_eq!(
+        out.map_err(|e| e.into_message()).unwrap_err(),
+        "sign in first"
+    );
     server.shutdown().await;
 }

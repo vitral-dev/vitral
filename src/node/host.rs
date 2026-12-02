@@ -1,15 +1,17 @@
-//! The engine's side of a Node invocation: what `ctx.runMutation`, `ctx.runQuery`, `ctx.runAction`
-//! and `console.*` in a Node action turn into. `actions::run_node` builds one per call.
+//! The engine's side of a Node invocation: what `ctx.runMutation`, `ctx.runQuery`, `ctx.runAction`,
+//! `ctx.auth` and `console.*` in a Node action turn into. `actions::run_node` builds one per call.
 //!
-//! Only `runMutation` and `log` do anything today. A strict action does not read the database
-//! either (`an action does not use the database`), and a Node action gets no more than that: the
-//! other two ops answer "not supported yet" instead of opening a new capability.
+//! The host is the invocation context. It holds who is calling (the identity the engine got with
+//! the call; none of it goes into the worker's environment) and the functions that reach the
+//! engine as that caller. The worker only asks over the callback channel, and the worker channel
+//! hands the host a frame only if it carries the live invocation id (`invocation`), so a callback
+//! that outlives its invocation finds neither the caller nor anything to run.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use futures_util::future::BoxFuture;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::frame::FrameError;
 use super::worker::{NodeError, NodeHost, Op};
@@ -21,8 +23,29 @@ use crate::logs::{Level, Sink};
 pub type MutationStep<'a> =
     Box<dyn Fn(i64, String, Value) -> BoxFuture<'a, Result<Value, String>> + Send + Sync + 'a>;
 
+/// Runs a query or an action called by name with its arguments. It has no step number: only
+/// mutations are journaled, and a Node action runs once.
+pub type Call<'a> =
+    Box<dyn Fn(String, Value) -> BoxFuture<'a, Result<Value, String>> + Send + Sync + 'a>;
+
+/// What an invocation reaches in the engine, as its caller. `actions::run_node` builds it.
+pub struct Calls<'a> {
+    pub mutation: MutationStep<'a>,
+    pub query: Call<'a>,
+    pub action: Call<'a>,
+}
+
+/// How many actions deep `ctx.runAction` can go: the call a client or a job makes is level 0, and
+/// an action at this level cannot call another. A Node action holds a worker while it waits for
+/// the action it called, so an unbounded chain would use up the pool.
+pub const MAX_ACTION_DEPTH: u8 = 4;
+
 pub struct ActionHost<'a> {
-    mutation: MutationStep<'a>,
+    calls: Calls<'a>,
+    /// What `ctx.auth` shows (`caller_state`), fixed when the invocation starts.
+    caller: Value,
+    /// How many actions deep this invocation is (0 = called by a client or a job).
+    depth: u8,
     /// The next step number. Steps are the idempotency keys of an invocation (`<key>:<n>`), so a
     /// retry that makes the same calls in the same order finds the same effects.
     step: AtomicI64,
@@ -33,10 +56,19 @@ pub struct ActionHost<'a> {
 }
 
 impl<'a> ActionHost<'a> {
-    /// `logs` is the call's log sink (`logs::current()`); without one, lines are dropped.
-    pub fn new(mutation: MutationStep<'a>, logs: Option<Arc<Sink>>) -> Self {
+    /// `identity` is the caller as the engine has it (`None` for a job, a cron or a migration).
+    /// `depth` is how many actions deep the invocation is. `logs` is the call's log sink
+    /// (`logs::current()`); without one, lines are dropped.
+    pub fn new(
+        calls: Calls<'a>,
+        identity: Option<&Value>,
+        depth: u8,
+        logs: Option<Arc<Sink>>,
+    ) -> Self {
         ActionHost {
-            mutation,
+            calls,
+            caller: caller_state(identity),
+            depth,
             step: AtomicI64::new(0),
             logs,
             saw_busy: AtomicBool::new(false),
@@ -48,6 +80,39 @@ impl<'a> ActionHost<'a> {
     /// call returned `server busy` and the action let it through unchanged.
     pub fn call_fail(&self, err: NodeError) -> CallFail {
         classify(err, self.saw_busy.load(Ordering::SeqCst))
+    }
+
+    /// Runs a host call and notes a `server busy` answer.
+    fn track(
+        &self,
+        run: BoxFuture<'a, Result<Value, String>>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let res = run.await;
+            if res.as_ref().is_err_and(|m| m == BUSY) {
+                self.saw_busy.store(true, Ordering::SeqCst);
+            }
+            res
+        })
+    }
+}
+
+/// What `ctx.auth` reads, in the shape the strict prelude derives (`__callerState`). `kind` is
+/// `user` (a JWT), `server` (a `vtk_` key), `anonymous` (an `httpAction` with no credential) or
+/// `system` (a job, a cron, a migration). `identity` is the user's claims, else `null`. `server` is
+/// `{tenantId}` for a server key (`null` = a project-wide key), else `null`.
+pub fn caller_state(identity: Option<&Value>) -> Value {
+    let marker = |key: &str| identity.and_then(|i| i.get(key));
+    if let Some(key) = marker("$serverKey") {
+        let tenant = key.get("tenantId").cloned().unwrap_or(Value::Null);
+        return json!({"kind": "server", "identity": null, "server": {"tenantId": tenant}});
+    }
+    if marker("$anonymous").is_some() {
+        return json!({"kind": "anonymous", "identity": null, "server": null});
+    }
+    match identity {
+        None | Some(Value::Null) => json!({"kind": "system", "identity": null, "server": null}),
+        Some(user) => json!({"kind": "user", "identity": user, "server": null}),
     }
 }
 
@@ -76,17 +141,20 @@ impl NodeHost for ActionHost<'_> {
                 // made its calls in (also under `Promise.all`), whichever call finishes first. A
                 // retry that makes the same calls in the same order gets the same keys.
                 let n = self.step.fetch_add(1, Ordering::SeqCst);
-                let run = (self.mutation)(n, name, args);
-                Box::pin(async move {
-                    let res = run.await;
-                    if res.as_ref().is_err_and(|m| m == BUSY) {
-                        self.saw_busy.store(true, Ordering::SeqCst);
-                    }
-                    res
-                })
+                self.track((self.calls.mutation)(n, name, args))
             }
-            Op::Query => Box::pin(async { Err(not_supported("runQuery")) }),
-            Op::Action => Box::pin(async { Err(not_supported("runAction")) }),
+            // Queries and actions take no step: nothing of them is stored, so nothing is replayed.
+            Op::Query => self.track((self.calls.query)(name, args)),
+            Op::Action if self.depth >= MAX_ACTION_DEPTH => Box::pin(async {
+                Err(format!(
+                    "ctx.runAction: actions can call other actions {MAX_ACTION_DEPTH} levels deep at most"
+                ))
+            }),
+            Op::Action => self.track((self.calls.action)(name, args)),
+            Op::Auth => {
+                let caller = self.caller.clone();
+                Box::pin(async move { Ok(caller) })
+            }
         }
     }
 
@@ -103,30 +171,62 @@ impl NodeHost for ActionHost<'_> {
     }
 }
 
-fn not_supported(call: &str) -> String {
-    format!("ctx.{call} is not supported in node actions yet")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
 
-    /// A host whose mutation steps are recorded and answered by `answer`.
+    /// What a test host was asked: the op, the step (mutations only), the name and the arguments.
+    type Seen = Mutex<Vec<(Op, Option<i64>, String, Value)>>;
+
+    /// The mutation steps among `seen`, as `(step, name)`.
+    fn steps(seen: &Seen) -> Vec<(i64, String)> {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter_map(|(_, step, name, _)| step.map(|n| (n, name.clone())))
+            .collect()
+    }
+
+    /// A host that records what it is asked and answers each query, mutation and action by name
+    /// with `answer`. `identity` and `depth` are those of the invocation.
+    fn host_at<'a>(
+        seen: &'a Seen,
+        answer: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'a,
+        identity: Option<&Value>,
+        depth: u8,
+        logs: Option<Arc<Sink>>,
+    ) -> ActionHost<'a> {
+        let answer = Arc::new(answer);
+        let call = |op: Op| -> Call<'a> {
+            let answer = answer.clone();
+            Box::new(move |name, args| {
+                seen.lock().unwrap().push((op, None, name.clone(), args));
+                let res = answer(&name);
+                Box::pin(async move { res })
+            })
+        };
+        let mutation_answer = answer.clone();
+        let calls = Calls {
+            mutation: Box::new(move |n, name, args| {
+                seen.lock()
+                    .unwrap()
+                    .push((Op::Mutation, Some(n), name.clone(), args));
+                let res = mutation_answer(&name);
+                Box::pin(async move { res })
+            }),
+            query: call(Op::Query),
+            action: call(Op::Action),
+        };
+        ActionHost::new(calls, identity, depth, logs)
+    }
+
     fn host<'a>(
-        seen: &'a Mutex<Vec<(i64, String)>>,
+        seen: &'a Seen,
         answer: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'a,
         logs: Option<Arc<Sink>>,
     ) -> ActionHost<'a> {
-        ActionHost::new(
-            Box::new(move |n, name, _args| {
-                seen.lock().unwrap().push((n, name.clone()));
-                let res = answer(&name);
-                Box::pin(async move { res })
-            }),
-            logs,
-        )
+        host_at(seen, answer, None, 0, logs)
     }
 
     #[tokio::test]
@@ -140,9 +240,8 @@ mod tests {
         assert_eq!(third.await.unwrap(), "c");
         assert_eq!(second.await.unwrap(), "b");
         assert_eq!(first.await.unwrap(), "a");
-        let steps: Vec<_> = seen.lock().unwrap().clone();
         assert_eq!(
-            steps,
+            steps(&seen),
             vec![
                 (0, "a".to_string()),
                 (1, "b".to_string()),
@@ -152,15 +251,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queries_and_actions_are_not_supported_and_use_no_step() {
+    async fn queries_and_actions_reach_the_engine_by_name_and_take_no_step() {
         let seen = Mutex::new(Vec::new());
-        let h = host(&seen, |_| Ok(Value::Null), None);
-        let q = h.call(Op::Query, "q".into(), json!({})).await.unwrap_err();
-        assert_eq!(q, "ctx.runQuery is not supported in node actions yet");
-        let a = h.call(Op::Action, "a".into(), json!({})).await.unwrap_err();
-        assert_eq!(a, "ctx.runAction is not supported in node actions yet");
+        let h = host(&seen, |name| Ok(json!(name)), None);
+        h.call(Op::Mutation, "m0".into(), json!({})).await.unwrap();
+        let q = h
+            .call(Op::Query, "q".into(), json!({"n": 1}))
+            .await
+            .unwrap();
+        let a = h
+            .call(Op::Action, "a".into(), json!({"n": 2}))
+            .await
+            .unwrap();
+        h.call(Op::Mutation, "m1".into(), json!({})).await.unwrap();
+        assert_eq!((q, a), (json!("q"), json!("a")));
+        // The query and the action in between did not use up a step number.
+        assert_eq!(
+            steps(&seen),
+            vec![(0, "m0".to_string()), (1, "m1".to_string())]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            (seen[1].0, seen[1].2.as_str(), &seen[1].3),
+            (Op::Query, "q", &json!({"n": 1}))
+        );
+        assert_eq!(
+            (seen[2].0, seen[2].2.as_str(), &seen[2].3),
+            (Op::Action, "a", &json!({"n": 2}))
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_is_answered_by_the_host_from_the_identity_and_reaches_nothing_else() {
+        let seen = Mutex::new(Vec::new());
+        let user = json!({"tokenIdentifier": "t|u1", "subject": "u1"});
+        let h = host_at(&seen, |_| Ok(Value::Null), Some(&user), 0, None);
+        let who = h.call(Op::Auth, String::new(), Value::Null).await.unwrap();
+        assert_eq!(
+            who,
+            json!({"kind": "user", "identity": user, "server": null})
+        );
+        // The same, every time, and no step or engine call was made for it.
+        assert_eq!(
+            h.call(Op::Auth, String::new(), Value::Null).await.unwrap(),
+            who
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_caller_has_the_kind_the_strict_prelude_derives() {
+        let user = json!({"tokenIdentifier": "t|u1"});
+        let cases = [
+            (
+                None,
+                json!({"kind": "system", "identity": null, "server": null}),
+            ),
+            (
+                Some(Value::Null),
+                json!({"kind": "system", "identity": null, "server": null}),
+            ),
+            (
+                Some(user.clone()),
+                json!({"kind": "user", "identity": user, "server": null}),
+            ),
+            (
+                Some(json!({"$serverKey": {"tenantId": "acme"}})),
+                json!({"kind": "server", "identity": null, "server": {"tenantId": "acme"}}),
+            ),
+            // A project-wide key has no tenant.
+            (
+                Some(json!({"$serverKey": {"tenantId": null}})),
+                json!({"kind": "server", "identity": null, "server": {"tenantId": null}}),
+            ),
+            (
+                Some(json!({"$serverKey": {}})),
+                json!({"kind": "server", "identity": null, "server": {"tenantId": null}}),
+            ),
+            (
+                Some(json!({"$anonymous": true})),
+                json!({"kind": "anonymous", "identity": null, "server": null}),
+            ),
+        ];
+        for (identity, want) in cases {
+            assert_eq!(caller_state(identity.as_ref()), want, "{identity:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_action_stops_at_the_depth_limit_without_calling_the_engine() {
+        let seen = Mutex::new(Vec::new());
+        let calls_made = |depth: u8| {
+            let seen = &seen;
+            async move {
+                let h = host_at(seen, |_| Ok(json!("ran")), None, depth, None);
+                h.call(Op::Action, "a".into(), json!({})).await
+            }
+        };
+        // A call from a client or a job (level 0) can go as far as the limit allows.
+        for depth in 0..MAX_ACTION_DEPTH {
+            assert_eq!(calls_made(depth).await.unwrap(), "ran", "depth {depth}");
+        }
+        let err = calls_made(MAX_ACTION_DEPTH).await.unwrap_err();
+        assert!(err.contains("levels deep at most"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            MAX_ACTION_DEPTH as usize,
+            "the refused one never ran"
+        );
+        // Queries and mutations are not nested actions: the limit is only for `runAction`.
+        let h = host_at(&seen, |_| Ok(Value::Null), None, MAX_ACTION_DEPTH, None);
+        h.call(Op::Query, "q".into(), json!({})).await.unwrap();
         h.call(Op::Mutation, "m".into(), json!({})).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![(0, "m".to_string())]);
     }
 
     #[test]
@@ -261,6 +463,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_query_or_action_is_tracked_like_a_busy_mutation() {
+        for op in [Op::Query, Op::Action] {
+            let seen = Mutex::new(Vec::new());
+            let h = host(&seen, |_| Err(BUSY.to_string()), None);
+            assert!(matches!(
+                h.call_fail(NodeError::Handler(BUSY.into())),
+                CallFail::Caller(_)
+            ));
+            assert_eq!(h.call(op, "x".into(), json!({})).await.unwrap_err(), BUSY);
+            assert!(
+                matches!(h.call_fail(NodeError::Handler(BUSY.into())), CallFail::Busy),
+                "{op:?}"
+            );
+        }
+        // Another failure of a query does not make a later "server busy" the engine's.
+        let seen = Mutex::new(Vec::new());
+        let h = host(&seen, |_| Err("no access".into()), None);
+        let _ = h.call(Op::Query, "x".into(), json!({})).await;
+        assert!(matches!(
+            h.call_fail(NodeError::Handler(BUSY.into())),
+            CallFail::Caller(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_node_action_calls_the_host_through_the_pool() {
         use crate::node::config::{Egress, Mode, NodeConfig};
         use crate::node::pool::{Artifact, NodePool};
@@ -284,16 +511,29 @@ mod tests {
                     return [a, b];
                 } };
                 export const busy = { handler: (ctx) => ctx.runMutation("busy", {}) };
-                export const query = { handler: (ctx) => ctx.runQuery("q", {}) };
+                export const busyQuery = { handler: (ctx) => ctx.runQuery("busy", {}) };
+                export const mixed = { handler: async (ctx) => {
+                    const q = await ctx.runQuery("q", { n: 1 });
+                    const m = await ctx.runMutation("m", {});
+                    const a = await ctx.runAction("a", { n: 2 });
+                    return [q, m, a];
+                } };
+                export const whoami = { handler: async (ctx) => ({
+                    kind: ctx.auth.kind,
+                    identity: await ctx.auth.getUserIdentity(),
+                    server: ctx.auth.serverKey(),
+                    frozen: Object.isFrozen(ctx.auth),
+                }) };
             "#
             .into(),
         };
-        let run = |name: &'static str, sink: Option<Arc<Sink>>| {
+        let user = json!({"tokenIdentifier": "t|u1", "email": "a@example.com"});
+        let run_as = |name: &'static str, identity: Option<Value>, sink: Option<Arc<Sink>>| {
             let pool = &pool;
             let unit = &unit;
             async move {
                 let seen = Mutex::new(Vec::new());
-                let h = host(
+                let h = host_at(
                     &seen,
                     |n| {
                         if n == "busy" {
@@ -302,6 +542,8 @@ mod tests {
                             Ok(json!(n))
                         }
                     },
+                    identity.as_ref(),
+                    0,
                     sink,
                 );
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -309,12 +551,19 @@ mod tests {
                     .run(unit, 1, name, &json!({}), &Default::default(), deadline, &h)
                     .await
                     .map_err(|e| h.call_fail(e));
-                let steps = seen.lock().unwrap().clone();
-                (out, steps)
+                let steps = steps(&seen);
+                let all: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| (s.0, s.2.clone(), s.3.clone()))
+                    .collect();
+                (out, steps, all)
             }
         };
+        let run = |name: &'static str, sink: Option<Arc<Sink>>| run_as(name, None, sink);
         let sink = Arc::new(Sink::default());
-        let (out, steps) = run("two", Some(sink.clone())).await;
+        let (out, steps, _) = run("two", Some(sink.clone())).await;
         assert_eq!(out.ok(), Some(json!(["first", "second"])));
         assert_eq!(
             steps,
@@ -326,11 +575,49 @@ mod tests {
             (Level::Warn, "starting")
         );
 
-        let (out, _) = run("busy", None).await;
+        let (out, _, _) = run("busy", None).await;
         assert!(matches!(out, Err(CallFail::Busy)));
-        let (out, steps) = run("query", None).await;
-        assert!(matches!(out, Err(CallFail::Caller(m)) if m.contains("runQuery is not supported")));
+        // A query that answers "server busy" is tracked too.
+        let (out, steps, _) = run("busyQuery", None).await;
+        assert!(matches!(out, Err(CallFail::Busy)));
         assert!(steps.is_empty());
+
+        // Query, mutation and action reach the host by name with their arguments; only the
+        // mutation has a step.
+        let (out, steps, all) = run("mixed", None).await;
+        assert_eq!(out.ok(), Some(json!(["q", "m", "a"])));
+        assert_eq!(steps, vec![(0, "m".to_string())]);
+        assert_eq!(
+            all,
+            vec![
+                (Op::Query, "q".to_string(), json!({"n": 1})),
+                (Op::Mutation, "m".to_string(), json!({})),
+                (Op::Action, "a".to_string(), json!({"n": 2})),
+            ]
+        );
+
+        // ctx.auth: what the host holds for the invocation, for each kind of caller.
+        let who = |out: Result<Value, CallFail>| out.ok().expect("whoami ran");
+        let (out, _, all) = run_as("whoami", Some(user.clone()), None).await;
+        assert_eq!(
+            who(out),
+            json!({"kind": "user", "identity": user, "server": null, "frozen": true})
+        );
+        assert!(all.is_empty(), "auth is not a query, mutation or action");
+        let (out, _, _) = run_as("whoami", None, None).await;
+        assert_eq!(
+            who(out),
+            json!({"kind": "system", "identity": null, "server": null, "frozen": true})
+        );
+        let key = json!({"$serverKey": {"tenantId": "acme"}});
+        let (out, _, _) = run_as("whoami", Some(key), None).await;
+        assert_eq!(
+            who(out),
+            json!({"kind": "server", "identity": null, "server": {"tenantId": "acme"}, "frozen": true})
+        );
+        let anon = json!({"$anonymous": true});
+        let (out, _, _) = run_as("whoami", Some(anon), None).await;
+        assert_eq!(who(out)["kind"], "anonymous");
         assert_eq!(pool.spawned(), 1, "the worker stayed warm across the calls");
     }
 

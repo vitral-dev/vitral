@@ -30,6 +30,11 @@
 //                                      invocation whose ctx made the call. A ctx that outlives its
 //                                      invocation (an unawaited promise, a timer) still sends its
 //                                      own, now stale, id; the engine is the one that refuses it.
+//   {type:"call", id, seq, op:"auth", payload:{}}
+//                                      who is calling. Sent once, before the handler runs, and
+//                                      answered with {kind, identity, server}: `ctx.auth` is built
+//                                      from that. The identity lives in the engine, which holds it
+//                                      for the invocation; it is not in the worker's environment.
 //   {type:"result", id, ok, value | error:{message}, pending}
 //                                      `pending` is true when the invocation left work behind:
 //                                      active handles or timers beyond the worker's own, callbacks
@@ -39,7 +44,8 @@
 // An action is an export shaped { handler, args?, access? }: `handler(ctx, args)` is a function,
 // `args` describes the arguments and `access` the access policy. The engine reads both from the
 // analysis; the worker does not validate arguments. The ctx has runQuery, runMutation and
-// runAction (each `(name, args) => Promise`) and no fetch: SDKs use Node's own fetch and http.
+// runAction (each `(name, args) => Promise`), `auth` (as a strict action's: getUserIdentity(),
+// kind, serverKey()) and no fetch: SDKs use Node's own fetch and http.
 //
 // With the engine's guarded egress the worker starts with HTTP_PROXY/HTTPS_PROXY and
 // NODE_USE_ENV_PROXY=1, so fetch, http and https go through the engine's proxy. It does not stop a
@@ -185,16 +191,12 @@ function errorMessage(error) {
   }
 }
 
-function call(id, op, name, args) {
+function callOp(id, op, payload) {
   return new Promise((resolve, reject) => {
-    if (typeof name !== "string" || name === "") {
-      reject(new TypeError(`ctx.run${op[0].toUpperCase()}${op.slice(1)}: the function name must be a string`));
-      return;
-    }
     const seq = ++lastSeq;
     calls.set(seq, { resolve, reject });
     try {
-      send({ type: "call", id, seq, op, payload: { name, args: args === undefined ? {} : args } });
+      send({ type: "call", id, seq, op, payload });
     } catch (error) {
       calls.delete(seq);
       reject(error);
@@ -202,11 +204,34 @@ function call(id, op, name, args) {
   });
 }
 
-function makeCtx(id) {
+function call(id, op, name, args) {
+  if (typeof name !== "string" || name === "") {
+    return Promise.reject(new TypeError(`ctx.run${op[0].toUpperCase()}${op.slice(1)}: the function name must be a string`));
+  }
+  return callOp(id, op, { name, args: args === undefined ? {} : args });
+}
+
+// The caller, as the engine answered `auth`: {kind, identity, server}. Same surface as a strict
+// action's `ctx.auth`; `getUserIdentity` hands out a copy, as there. Frozen, so an action cannot
+// change what a later call on this ctx sees.
+function makeAuth(who) {
+  const copy = (value) => (value === null ? null : JSON.parse(JSON.stringify(value)));
+  return Object.freeze({
+    getUserIdentity: () => Promise.resolve(copy(who.identity)),
+    get kind() {
+      return who.kind;
+    },
+    // null, or { tenantId } (null = a project-wide key).
+    serverKey: () => (who.server === null ? null : { tenantId: who.server.tenantId }),
+  });
+}
+
+function makeCtx(id, who) {
   return Object.freeze({
     runQuery: (name, args) => call(id, "query", name, args),
     runMutation: (name, args) => call(id, "mutation", name, args),
     runAction: (name, args) => call(id, "action", name, args),
+    auth: makeAuth(who),
   });
 }
 
@@ -289,7 +314,9 @@ async function invoke(msg) {
   let error;
   try {
     if (!isAction(action)) throw new Error(`no action named ${JSON.stringify(msg.name)}`);
-    value = await action.handler(makeCtx(msg.id), msg.args ?? {});
+    // Asked up front, not on first use: `kind` and `serverKey()` are synchronous, as in a strict action.
+    const who = await callOp(msg.id, "auth", {});
+    value = await action.handler(makeCtx(msg.id, who), msg.args ?? {});
     ok = true;
   } catch (e) {
     error = { message: errorMessage(e) };
