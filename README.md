@@ -78,8 +78,8 @@ Each release publishes a signed engine image (linux/amd64 only for now) to GitHu
 
 ```bash
 docker pull ghcr.io/vitral-dev/vitral:0.1.0
-docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # pin the digest in production
-cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+docker pull ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151   # pin the digest in production
+cosign verify ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 \
   --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```

@@ -59,7 +59,7 @@ Each release tag (`v0.1.0`) publishes the engine image to GitHub Container Regis
 
 ```bash
 docker pull ghcr.io/vitral-dev/vitral:0.1.0
-docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # the same image, pinned by its digest
+docker pull ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151   # the same image, pinned by its digest
 ```
 
 A tag can be moved; a digest cannot. **In production, pin the digest.** The digest of each release is
@@ -71,7 +71,7 @@ publish workflow's GitHub identity, so there is nothing to download or trust but
 need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x or later:
 
 ```bash
-cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+cosign verify ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 \
   --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -81,7 +81,7 @@ The build provenance, which says which commit and workflow built the image, is a
 `gh auth login` first):
 
 ```bash
-gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:<digest> --repo vitral-dev/vitral \
+gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 --repo vitral-dev/vitral \
   --signer-workflow vitral-dev/vitral/.github/workflows/publish-image.yml
 ```
 
@@ -102,7 +102,7 @@ docker run -d --name vitral \
   -v "$PWD/scenes:/app/scenes:ro" \
   -v vitral-files:/data/files \
   -v vitral-backups:/data/backups \
-  ghcr.io/vitral-dev/vitral@sha256:<digest>
+  ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151
 curl -fsS http://127.0.0.1:8787/health
 ```
 
@@ -114,7 +114,7 @@ the console come from the checkout and the engine from the image:
 
 ```bash
 cp deploy/.env.example deploy/.env   # and fill in the secrets
-export VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest>
+export VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env build console   # Bun only, no Rust
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-build
 ```
