@@ -32,6 +32,14 @@
 //! too, so the watchdog keeps terminating it after the deadline and every cleanup round checks
 //! that neither the deadline nor the heap cap was hit.
 //!
+//! At most one web runtime is alive per OS thread, and `Web::new` fails with a `WebError` when a
+//! second is requested. `deno_crypto` keeps the brand symbols of its keys in per-thread state that
+//! belongs to whichever isolate registered last; a second runtime on the thread would overwrite
+//! the first one's (and a dropped one leaves handles into a disposed isolate), which aborts the
+//! process on the next key. The glue registers its isolate's symbols before user code runs and
+//! removes the statics that could mint keys otherwise (see `web_glue.js`); this rule covers the
+//! rest. `WebIsolate::load` drops its old runtime before it creates the new one.
+//!
 //! WebCrypto work that user code sizes (PBKDF2 iterations, RSA modulus, XOF output, derived key
 //! length) runs on a blocking pool and cannot be cancelled, so the glue caps it and rejects
 //! Argon2 (see `web_glue.js`).
@@ -40,6 +48,7 @@
 //! the invocation id and the log sink. Ops that act on behalf of an invocation (the `console`
 //! sink today, `fetch` and `ctx.*` later) go through `live_invocation`, which fails when none is.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -314,6 +323,30 @@ struct Phase {
     clean: bool,
 }
 
+thread_local! {
+    /// Whether a `Web` is alive on this thread (see the module docs).
+    static WEB_ALIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds this thread's single web-runtime slot; declared after the runtime in `Web`, so the slot
+/// is released only once the runtime is gone.
+struct ThreadSlot;
+
+impl ThreadSlot {
+    fn take() -> Result<Self, WebError> {
+        if WEB_ALIVE.replace(true) {
+            return Err(WebError::Load("another web runtime is alive on this thread".into()));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        WEB_ALIVE.set(false);
+    }
+}
+
 /// The runtime of one key.
 struct Web {
     rt: JsRuntime,
@@ -322,6 +355,7 @@ struct Web {
     oom: Arc<AtomicBool>,
     /// Resources that belong to the loaded module, not to an invocation.
     baseline: HashSet<u32>,
+    _slot: ThreadSlot,
 }
 
 const TAKE_CTL: &str = r#"(() => {
@@ -353,6 +387,7 @@ const LOCK_DOWN_JS: &str = r#"(() => {
 
 impl Web {
     fn new(heap_bytes: usize) -> Result<Self, WebError> {
+        let slot = ThreadSlot::take()?;
         let mut rt = JsRuntime::new(RuntimeOptions {
             extensions: vec![
                 deno_webidl::deno_webidl::init(),
@@ -374,7 +409,7 @@ impl Web {
             .map_err(|e| WebError::Load(e.to_string()))?;
         rt.execute_script("vitral-lockdown.js", LOCK_DOWN_JS)
             .map_err(|e| WebError::Load(e.to_string()))?;
-        let mut web = Web { rt, ctl, oom, baseline: HashSet::new() };
+        let mut web = Web { rt, ctl, oom, baseline: HashSet::new(), _slot: slot };
         web.baseline = web.resources();
         Ok(web)
     }
@@ -1004,7 +1039,8 @@ mod tests {
         let out = iso.invoke("hog", "null", 20 * SECOND).await;
         assert_eq!(out.result, Err(WebError::OutOfMemory));
         assert!(!iso.is_reusable());
-        // The process is fine and a new isolate works.
+        // The process is fine and a new isolate works (once this one has released the thread).
+        drop(iso);
         let mut next = loaded("export const ok = () => 1;").await;
         assert_eq!(next.invoke("ok", "null", SECOND).await.result.as_deref(), Ok("1"));
     }
@@ -1176,6 +1212,92 @@ mod tests {
             out,
             json!([true, "TimeoutError", "The operation was aborted due to timeout", ["TypeError", "TypeError", "TypeError"]])
         );
+    }
+
+    #[tokio::test]
+    async fn abort_signal_timeout_with_a_huge_delay_does_not_fire_at_once() {
+        // The timer's own conversion wraps 2**31 to a negative delay and 2**32 + 5 to 5 ms.
+        let mut iso = loaded(
+            r#"
+            export async function f() {
+              const signals = [2 ** 31, 2 ** 31 - 1, 2 ** 32 + 5, Number.MAX_SAFE_INTEGER]
+                .map((ms) => AbortSignal.timeout(ms));
+              await new Promise((r) => setTimeout(r, 100));
+              return signals.map((s) => s.aborted);
+            }
+            "#,
+        )
+        .await;
+        assert_eq!(run(&mut iso, "f", Value::Null).await, json!([false, false, false, false]));
+        assert!(iso.is_reusable());
+    }
+
+    #[tokio::test]
+    async fn crypto_internals_are_gone_and_survive_a_reload() {
+        let mut iso = WebIsolate::new(WebLimits::default());
+        let first = "export const f = () => crypto.subtle.digest('SHA-256', new Uint8Array(4)).then((d) => d.byteLength);";
+        iso.load("a", 1, first, &BTreeMap::new()).await.unwrap();
+        assert_eq!(run(&mut iso, "f", Value::Null).await, 32);
+        // A second artifact on the same isolate: its runtime replaces the first one's on this
+        // thread. Its top level must not be able to mint keys through the internal statics.
+        iso.load(
+            "b",
+            1,
+            r#"
+            const statics = {
+              Crypto: ["registerSymbols", "create"],
+              SubtleCrypto: ["create"],
+              CryptoKey: ["importSync", "exportNodeMaterial", "fromCloneData"],
+            };
+            const seen = Object.entries(statics).flatMap(([cls, names]) =>
+              names.map((n) => cls + "." + n + ": " + typeof globalThis[cls][n]));
+            const imported = typeof CryptoKey.importSync;
+            const key = await crypto.subtle.generateKey(
+              { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+            // A clone no longer becomes a key (it used to be rebuilt by `fromCloneData`).
+            const cloned = (() => {
+              try { return structuredClone(key) instanceof CryptoKey; } catch { return false; }
+            })();
+            export const f = () => [seen, imported, key.type, cloned];
+            "#,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let out = run(&mut iso, "f", Value::Null).await;
+        assert_eq!(
+            out,
+            json!([
+                [
+                    "Crypto.registerSymbols: undefined",
+                    "Crypto.create: undefined",
+                    "SubtleCrypto.create: undefined",
+                    "CryptoKey.importSync: undefined",
+                    "CryptoKey.exportNodeMaterial: undefined",
+                    "CryptoKey.fromCloneData: undefined",
+                ],
+                "undefined",
+                "secret",
+                false
+            ])
+        );
+        assert!(iso.is_reusable());
+    }
+
+    #[tokio::test]
+    async fn only_one_web_runtime_is_alive_per_thread() {
+        let first = loaded("export const x = 1;").await;
+        let mut second = WebIsolate::new(WebLimits::default());
+        let err = second.load("h", 1, "export const x = () => 2;", &BTreeMap::new()).await.unwrap_err();
+        assert!(matches!(&err, WebError::Load(m) if m.contains("another web runtime")), "{err:?}");
+        assert!(!second.is_reusable());
+        // Dropping the first one frees the thread.
+        drop(first);
+        second.load("h", 1, "export const x = () => 2;", &BTreeMap::new()).await.unwrap();
+        assert_eq!(run(&mut second, "x", Value::Null).await, 2);
+        // A load that replaces the runtime of the same isolate is not "a second one".
+        second.load("h", 2, "export const x = () => 3;", &BTreeMap::new()).await.unwrap();
+        assert_eq!(run(&mut second, "x", Value::Null).await, 3);
     }
 
     #[tokio::test]

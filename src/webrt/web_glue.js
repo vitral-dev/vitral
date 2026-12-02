@@ -40,6 +40,7 @@ const {
   ArrayPrototypeSlice,
   ArrayPrototypeJoin,
   ArrayPrototypeFilter,
+  MathMin,
   StringPrototypeIncludes,
   StringPrototypeSlice,
   SafeArrayIterator,
@@ -296,15 +297,33 @@ function capCryptoWork(proto) {
   });
 }
 
+// deno_crypto keeps the brand symbols of its keys in per-thread state that `crypto.subtle`'s first
+// read registers for the current isolate, and the classes it exports carry static methods that
+// mint keys (or hand out the bytes of non-extractable ones) without going through that read.
+// Left in reach of user code those statics would build keys with another isolate's symbols, or
+// with none, and abort the process. So the symbols are registered here, before any user code
+// runs, and the statics are deleted afterwards.
+const INTERNAL_STATICS = {
+  Crypto: ["registerSymbols", "create"],
+  SubtleCrypto: ["create"],
+  CryptoKey: ["importSync", "exportNodeMaterial", "fromCloneData"],
+};
+
 let cryptoModule;
 function loadCrypto() {
   if (cryptoModule === undefined) {
     const loaded = loadExtScript(CRYPTO);
     capCryptoWork(loaded.SubtleCrypto.prototype);
     cryptoModule = loaded;
+    // Mints the singletons, which registers this isolate's symbols.
+    loaded.crypto.subtle;
+    for (const cls of ObjectKeys(INTERNAL_STATICS)) {
+      for (const method of INTERNAL_STATICS[cls]) delete loaded[cls][method];
+    }
   }
   return cryptoModule;
 }
+loadCrypto();
 
 // ---- timers: tracked, so an invocation's leftovers can be cancelled -----------------------
 //
@@ -366,6 +385,9 @@ defineGlobalProperties(globalThis, props);
         enforceRange: true,
       });
       const controller = new AbortController();
+      // The timer converts its delay to a signed 32-bit integer, which would wrap a huge value
+      // around to "now"; every deadline is far shorter than this anyway.
+      millis = MathMin(millis, 2 ** 31 - 1);
       const id = timers.setTimeout(() => {
         SetPrototypeDelete(liveTimers, id);
         ReflectApply(abort, controller, [

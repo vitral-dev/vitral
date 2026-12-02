@@ -392,7 +392,14 @@ wiring into deploy and the HTTP/WebSocket action path come in later changes.
 - **Bounded WebCrypto.** Key derivation and key generation run on a blocking thread pool where they cannot
   be cancelled, so the parameters that set their cost are capped before `deno_crypto` sees them: PBKDF2
   iterations (100,000), RSA modulus size (4096 bits), derived and generated MAC key length (4096 bits),
-  XOF digest output (1 Mbit). Argon2 is not available.
+  XOF digest output (1 Mbit). Argon2 is not available. `deriveBits` and `deriveKey` output is capped at
+  4096 bits, which is below what HKDF-SHA-512 allows (130,560 bits).
+- **Crypto internals and threads.** `deno_crypto` keeps the brand symbols of its keys in per-thread state, so
+  at most one web runtime may be alive per OS thread: creating a second one on a thread fails with an error
+  (the old runtime of an isolate is dropped before its replacement is created). The bootstrap registers the
+  isolate's symbols before any user code runs and deletes the internal static methods of `Crypto`,
+  `SubtleCrypto` and `CryptoKey` (`importSync`, `exportNodeMaterial`, `fromCloneData`, ...), so
+  `structuredClone` of a `CryptoKey` does not produce a key.
 
 ### Other endpoints
 
