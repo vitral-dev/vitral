@@ -1018,3 +1018,26 @@ describe("optional arguments that arrive as null mean 'not given'", () => {
     expect(await verify(ctx, { payload: body, signature: sig(nowSecs - 301), toleranceSecs: null })).toMatchObject({ ok: false, error: { code: "outside_tolerance" } });
   });
 });
+
+describe("a 2xx over the engine's size limit", () => {
+  test("is reported at once as unexpected_response, on every attempt, not retried", async () => {
+    const loaded = await load({ hooks: { onResult: HOOK } });
+    loaded.env.STRIPE_SECRET_KEY = KEY;
+    const handler = loaded.actions.get("stripe:createCustomer")!.handler;
+    for (const attempt of [0, 1, LAST_ATTEMPT]) {
+      // What the engine's fetch throws for a 2xx body over its limit.
+      const { ctx, hookCalls } = actionCtx({ throws: "fetch response (status 200) exceeds the limit of 1048576 bytes" });
+      ctx.attempt = attempt;
+      expect(await handler(ctx, { requestId: "r" })).toEqual({ ok: false });
+      expect(hookCalls[0]!.args.error).toEqual({
+        status: 200,
+        type: "vitral_app",
+        code: "unexpected_response",
+        message: "Stripe answered HTTP 200 with a body over the engine's size limit",
+      });
+    }
+    // Any other fetch error is still a network failure that throws.
+    const other = actionCtx({ throws: "fetch response is strange" });
+    await expect(handler(other.ctx, { requestId: "r" })).rejects.toThrow("request failed");
+  });
+});

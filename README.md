@@ -124,7 +124,8 @@ In this repo:
 - [docs/configuration.md](docs/configuration.md): environment variables
 - [docs/cli.md](docs/cli.md): the engine's operations CLI (`vitral keys`, `vitral logs`, …)
 - [cli/README.md](cli/README.md): the developer CLI (`vitral dev`, `vitral deploy`, `vitral codegen`)
-  and installable components (`vitral.config.ts`; [members](components/members/README.md))
+  and installable components (`vitral.config.ts`; [members](components/members/README.md)) and apps
+  ([Stripe](apps/stripe/README.md))
 - [docs/roadmap.md](docs/roadmap.md): what is not there yet
 
 ## Community
@@ -144,6 +145,6 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 The engine, `ui/data-browser`, and `ui/console-core` are licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
 The client packages (`client/`, `client/auth/`, `client/orgs/`, `ui/auth-ui/`, `cli/`), the members
-component (`components/members/`), and the copy-in typings and templates under `scenes/` and
-`templates/` are licensed under the MIT License (see each folder's `LICENSE` and [NOTICE](NOTICE)).
+component (`components/members/`), the Stripe app (`apps/stripe/`), and the copy-in typings and
+templates under `scenes/` and `templates/` are licensed under the MIT License (see each folder's `LICENSE` and [NOTICE](NOTICE)).
 "Vitral" is a trademark of its owner; the license does not grant permission to use it.

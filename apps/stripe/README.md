@@ -63,7 +63,8 @@ route in it (including routes under `/http/stripe/`; use another path for your w
 Both are secrets. Set them on the engine, not in the options:
 
 ```sh
-printf %s "$STRIPE_SECRET_KEY" | vitral env set STRIPE_SECRET_KEY        # the engine's `vitral`: needs DATABASE_URL and VITRAL_MASTER_KEY
+# the engine's `vitral`: needs DATABASE_URL and VITRAL_MASTER_KEY
+printf %s "$STRIPE_SECRET_KEY" | vitral env set STRIPE_SECRET_KEY
 printf %s "$STRIPE_WEBHOOK_SECRET" | vitral env set STRIPE_WEBHOOK_SECRET
 # or VITRAL_ENV_STRIPE_SECRET_KEY / VITRAL_ENV_STRIPE_WEBHOOK_SECRET in the container
 ```
@@ -136,7 +137,8 @@ document works well) that comes back unchanged in the hook, so you can tell whic
 | `metadata` | `Record<string, string>?` | `metadata[<key>]` |
 
 `POST /v1/customers`. Result: `{ id, email }` (`email` is `null` if the customer has none). An
-empty string for `email`, `name` or `description`, or a metadata key that is empty or contains `[` or `]` (Stripe's nesting syntax), is `invalid_args`.
+empty string for `email`, `name` or `description`, or a metadata key that is empty or contains `[`
+or `]` (Stripe's nesting syntax), is `invalid_args`.
 With no field at all it still creates an empty customer, as Stripe does.
 
 ### `stripe:createCheckoutSession`
@@ -333,7 +335,7 @@ again.
 | 2xx | reports `ok: true` |
 | network failure, HTTP 429, HTTP 5xx | **throws**: the job retries with backoff (4 attempts in all); on the **last** attempt it reports `ok: false` with `code: "retries_exhausted"` instead (see below) |
 | any other status, 4xx included (a retry cannot fix it) | reports `ok: false`; does not throw. A **409** (Stripe's "a request with this idempotency key is still in progress") is reported like any other 4xx, not retried |
-| a 2xx whose body is not a Stripe object | reports `ok: false` with `code: "unexpected_response"` at once: the engine saved that step as finished, so a retry would only replay the same body |
+| a 2xx whose body is not a Stripe object, or is over 1 MiB | reports `ok: false` with `code: "unexpected_response"` at once: the engine saved that step as finished, so a retry would only replay the same body |
 | no key, or a bad argument | reports `ok: false` (`status: 0`); does not throw |
 
 - **Stripe is told to deduplicate.** The Stripe app sets no `Idempotency-Key`; the engine adds
@@ -389,7 +391,7 @@ body again to build `result`.
   action over 120 s fails, the per-tenant `fetch` rate applies
   ([docs/operations/limits.md](../../docs/operations/limits.md)). The engine's outbound guard
   refuses private and internal addresses and follows no redirect.
-- `toleranceSecs` and the webhook body: an `httpAction` body is limited to 1 MiB.
+- The webhook body: an `httpAction` body is limited to 1 MiB.
 - The Stripe API version is your account's default; the Stripe app pins none. It reads only the
   fields named above, which are long-standing parts of the API.
 - Metadata is sent as given. Stripe's own limits on it (number and length of keys and values)
@@ -407,7 +409,8 @@ Stripe app in a project today, put both where Node resolves them, in the project
 2. Link or copy `apps/stripe/` (or just the files its `package.json` lists under `files`) to
    `node_modules/@vitral-dev/stripe`.
 3. Add the lines from [Configuration](#configuration) to the project's `vitral.config.ts`, set the
-   environment variables, and run the CLI's `deploy` (`node node_modules/@vitral-dev/cli/dist/vitral.js deploy`)
+   environment variables, and run the CLI's `deploy`
+   (`node node_modules/@vitral-dev/cli/dist/vitral.js deploy`)
    against an engine in push mode.
 
 `test/stripe.integration.test.ts` does the same with a temporary project (copying the package's
@@ -415,7 +418,8 @@ files into `node_modules`) and deploys it to a real engine.
 
 ## Manifest
 
-`vitral.component.json` (the manifest file name the CLI requires): name (namespace) `stripe`, mode `library`, `schemaVersion` 1, no tables,
+`vitral.component.json` (the manifest file name the CLI requires): name (namespace) `stripe`, mode
+`library`, `schemaVersion` 1, no tables,
 two `env` entries (both `secret`, neither `required`) and the one optional hook `onResult`
 (`internalMutation`, arguments `requestId: string`, `operation: string`, `ok: boolean`,
 `result: any?`, `error: any?`), which the engine checks against the function you bind.

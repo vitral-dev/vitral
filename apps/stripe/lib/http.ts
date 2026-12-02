@@ -46,6 +46,21 @@ export async function call(ctx: ActionCtx, action: string, built: Built, key: st
   } catch (err) {
     // The engine's message names the URL, never the headers; scrub it anyway.
     const text = err instanceof Error ? err.message : String(err);
+    // A 2xx whose body is over the engine's limit is a fetch error, the same on every retry (the
+    // step is saved and replayed): report it at once, with the status, instead of retrying.
+    const tooLarge = /^fetch response \(status (\d{3})\) exceeds the limit/.exec(text);
+    if (tooLarge !== null) {
+      const status = Number(tooLarge[1]);
+      return {
+        ok: false,
+        error: {
+          status,
+          type: "vitral_app",
+          code: "unexpected_response",
+          message: `Stripe answered HTTP ${status} with a body over the engine's size limit`,
+        },
+      };
+    }
     return transient(ctx, action, 0, `request failed: ${scrub(text, secrets)}`);
   }
   if (res.status === 429 || res.status >= 500) {

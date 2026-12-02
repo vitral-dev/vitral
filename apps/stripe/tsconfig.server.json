@@ -1,8 +1,8 @@
 {
   // Type-checks server.ts, actions/ and lib/ against the globals the engine provides to scene code
-  // (scenes/vitral.d.ts) and the one the CLI adds to the app's code (__VITRAL_OPTIONS__). No DOM, no
-  // Node types: the global `fetch`, `URL`, `crypto` and timers do not exist in scene code, so using
-  // one is an error.
+  // (scenes/vitral.d.ts, which also declares __VITRAL_OPTIONS__, the install options the CLI inlines).
+  // No DOM, no Node types: the global `fetch`, `URL`, `crypto` and timers do not exist in scene code,
+  // so using one is an error.
   "compilerOptions": {
     "strict": true,
     "noEmit": true,
@@ -14,6 +14,6 @@
     "types": [],
     "skipLibCheck": false
   },
-  "files": ["../../scenes/vitral.d.ts", "../../cli/src/component-globals.d.ts", "server.ts"],
+  "files": ["../../scenes/vitral.d.ts", "server.ts"],
   "include": ["actions/**/*.ts", "lib/**/*.ts"]
 }

@@ -7,7 +7,7 @@
 //   actions/verify-webhook.ts           internalMutation stripe:verifyWebhook
 //   lib/*.ts                            what the actions share (form encoding, HTTP call, reporting)
 //
-// It type-checks against scenes/vitral.d.ts and cli/src/component-globals.d.ts (tsconfig.server.json).
+// It type-checks against scenes/vitral.d.ts (tsconfig.server.json).
 import "./actions/create-customer.ts";
 import "./actions/create-checkout-session.ts";
 import "./actions/verify-webhook.ts";
