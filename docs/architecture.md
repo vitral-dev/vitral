@@ -386,7 +386,13 @@ wiring into deploy and the HTTP/WebSocket action path come in later changes.
 - **Nothing outlives a call.** When a call ends, however it ends, every timer (`AbortSignal.timeout`
   included) is cleared, resources opened during it are closed, microtasks are drained and the event loop
   is polled; if anything is still pending, or the call timed out or hit the heap cap, the isolate is marked
-  not reusable and its owner discards it.
+  not reusable and its owner discards it. The cleanup runs under the same deadline: the watchdog keeps
+  terminating script after the deadline until the call is over, and each cleanup round checks the
+  deadline and the heap cap before running anything.
+- **Bounded WebCrypto.** Key derivation and key generation run on a blocking thread pool where they cannot
+  be cancelled, so the parameters that set their cost are capped before `deno_crypto` sees them: PBKDF2
+  iterations (100,000), RSA modulus size (4096 bits), derived and generated MAC key length (4096 bits),
+  XOF digest output (1 Mbit). Argon2 is not available.
 
 ### Other endpoints
 

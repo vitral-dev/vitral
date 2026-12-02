@@ -24,10 +24,17 @@
 //! - Timers and other async work are real, and are awaited until the handler's promise settles.
 //!
 //! Nothing outlives its invocation. When an invocation ends (success, throw or timeout) every
-//! pending timer is cleared (including the ones deno_web creates for `AbortSignal.timeout`),
-//! resources opened during it are closed, microtasks are drained, and the event loop is polled
-//! again; if anything is still pending the isolate is marked not reusable and its owner drops it.
-//! A timeout, a heap-limit hit or a failed load also make it not reusable.
+//! pending timer is cleared (`AbortSignal.timeout` is re-implemented on the same tracked timers:
+//! deno_web's own keeps a deno_core timer object where user code can reach it), resources opened
+//! during it are closed, microtasks are drained, and the event loop is polled again; if anything
+//! is still pending the isolate is marked not reusable and its owner drops it. A timeout, a
+//! heap-limit hit or a failed load also make it not reusable. The cleanup runs user JavaScript
+//! too, so the watchdog keeps terminating it after the deadline and every cleanup round checks
+//! that neither the deadline nor the heap cap was hit.
+//!
+//! WebCrypto work that user code sizes (PBKDF2 iterations, RSA modulus, XOF output, derived key
+//! length) runs on a blocking pool and cannot be cancelled, so the glue caps it and rejects
+//! Argon2 (see `web_glue.js`).
 //!
 //! While an invocation (or the load of the artifact) is live, `OpState` holds a `Live` record with
 //! the invocation id and the log sink. Ops that act on behalf of an invocation (the `console`
@@ -394,7 +401,7 @@ impl Web {
         };
         let stopped = matches!(result, Err(WebError::TimedOut)) || self.oom.load(Ordering::SeqCst);
         // Cleanup runs under the same watchdog: a `finally` or a microtask can loop forever too.
-        let settled = !stopped && !dog.fired() && self.settle(&sink).await;
+        let settled = !stopped && self.settle(&sink, &dog).await;
         let fired = dog.stop();
         let _ = self.rt.v8_isolate().cancel_terminate_execution();
         self.set_live(None);
@@ -470,8 +477,16 @@ impl Web {
     /// Undoes what the invocation left: cancels timers, closes new resources, drains microtasks and
     /// polls the event loop. Repeats while callbacks that ran meanwhile arm new work. True when
     /// nothing is pending any more.
-    async fn settle(&mut self, sink: &Sink) -> bool {
+    ///
+    /// Every round can run user JavaScript (a continuation of an op that completed meanwhile, a
+    /// microtask), so each starts and each failed poll ends with a check that the deadline and the
+    /// heap cap still hold; once one has been hit nothing else runs and the isolate is not clean.
+    async fn settle(&mut self, sink: &Sink, dog: &Watchdog) -> bool {
+        let stopped = |web: &Self| dog.fired() || web.oom.load(Ordering::SeqCst);
         for _ in 0..SETTLE_ROUNDS {
+            if stopped(self) {
+                return false;
+            }
             let _ = self.ctl("cancelTimers", &[]);
             self.close_new_resources();
             self.rt.v8_isolate().perform_microtask_checkpoint();
@@ -486,6 +501,9 @@ impl Web {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
+                    if stopped(self) {
+                        return false;
+                    }
                     sink.push(
                         Level::Error,
                         format!("unhandled error after the function returned: {}", crate::isolate::clean_js_error(&e.to_string())),
@@ -560,8 +578,12 @@ enum CtlArg<'a> {
     Object(&'a v8::Global<v8::Object>),
 }
 
-/// Terminates the script when the deadline passes (an idle wait is bounded separately, by the
-/// `tokio` timeout around the work: `terminate_execution` only acts on running JavaScript).
+/// How often the watchdog terminates the script again after the deadline.
+const REPEAT_TERMINATION: Duration = Duration::from_millis(5);
+
+/// Terminates the script when the deadline passes, and keeps doing so until it is stopped (an idle
+/// wait is bounded separately, by the `tokio` timeout around the work: `terminate_execution` only
+/// acts on running JavaScript).
 struct Watchdog {
     cancel: mpsc::Sender<()>,
     fired: Arc<AtomicBool>,
@@ -574,10 +596,20 @@ impl Watchdog {
         let fired = Arc::new(AtomicBool::new(false));
         let flag = fired.clone();
         let thread = std::thread::spawn(move || {
-            if rx.recv_timeout(deadline) == Err(mpsc::RecvTimeoutError::Timeout) {
-                // Set before terminating, so a script that sees the termination can tell why.
+            if rx.recv_timeout(deadline) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            // `terminate_execution` only lasts until the terminated JavaScript has unwound; code
+            // that runs afterwards (a continuation of an op that completed meanwhile, say) would
+            // run unbounded. So it is issued again until the phase is over, and no JavaScript
+            // can run past the deadline. The flag is set first, so a script that sees the
+            // termination can tell why.
+            loop {
                 flag.store(true, Ordering::SeqCst);
                 handle.terminate_execution();
+                if rx.recv_timeout(REPEAT_TERMINATION) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
             }
         });
         Self { cancel, fired, thread }
@@ -1092,6 +1124,188 @@ mod tests {
         let out = iso.invoke("peek", "null", 5 * SECOND).await;
         assert_eq!(out.result.as_deref(), Ok("0"));
         assert!(out.logs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn abort_signal_timeout_exposes_no_timer_object_and_cannot_be_taken_over() {
+        let mut iso = loaded(
+            r#"
+            export function exposure() {
+              const s = AbortSignal.timeout(1);
+              const exposed = Reflect.ownKeys(s).filter((k) => {
+                let v;
+                try { v = s[k]; } catch { return false; }
+                return v !== null && typeof v === "object" && "_timerId" in v;
+              });
+              // The takeover that works on deno_web's own implementation.
+              const key = Object.getOwnPropertySymbols(s).find((k) => typeof s[k]?._timerId === "number");
+              if (key) {
+                const t = s[key];
+                t._destroyed = true;
+                t._onTimeout = () => console.log("still here");
+                t._repeat = 1;
+              }
+              return { exposed: exposed.length, found: key !== undefined };
+            }
+            export async function peek() {
+              await new Promise((r) => setTimeout(r, 100));
+              return "quiet";
+            }
+            export async function viaSignal() {
+              const s = AbortSignal.timeout(20);
+              await new Promise((r) => s.addEventListener("abort", r));
+              const bad = [];
+              for (const args of [[], [-1], ["x"]]) {
+                try { AbortSignal.timeout(...args); bad.push("no error"); } catch (e) { bad.push(e.name); }
+              }
+              return [s.aborted, s.reason.name, s.reason.message, bad];
+            }
+            "#,
+        )
+        .await;
+        let out = run(&mut iso, "exposure", Value::Null).await;
+        assert_eq!(out, json!({"exposed": 0, "found": false}));
+        assert!(iso.is_reusable());
+        let out = iso.invoke("peek", "null", 5 * SECOND).await;
+        assert_eq!(out.result.as_deref(), Ok("\"quiet\""));
+        assert!(out.logs.is_empty(), "{:?}", texts(&out.logs));
+        assert!(iso.is_reusable());
+        // A promise that only settles through the signal's timer works (it used to stall).
+        let out = run(&mut iso, "viaSignal", Value::Null).await;
+        assert_eq!(
+            out,
+            json!([true, "TimeoutError", "The operation was aborted due to timeout", ["TypeError", "TypeError", "TypeError"]])
+        );
+    }
+
+    #[tokio::test]
+    async fn continuations_that_spin_after_the_deadline_are_terminated_too() {
+        // Many digests complete while the handler is still busy; once it returns, the cleanup
+        // delivers the completions and every continuation spins. The first one is stopped by the
+        // watchdog, the rest must not get to run unbounded.
+        let mut iso = loaded(
+            r#"export function f() {
+                 for (let i = 0; i < 200; i++) {
+                   crypto.subtle.digest("SHA-256", new Uint8Array(16)).then(() => { for (;;) {} });
+                 }
+                 const end = Date.now() + 100;
+                 while (Date.now() < end) {}
+                 return 1;
+               }"#,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let out = iso.invoke("f", "null", Duration::from_millis(300)).await;
+        assert_eq!(out.result, Err(WebError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(!iso.is_reusable());
+    }
+
+    #[tokio::test]
+    async fn webcrypto_work_is_capped() {
+        let mut iso = loaded(
+            r#"
+            const subtle = crypto.subtle;
+            const outcome = async (fn) => {
+              try { const v = await fn(); return v instanceof ArrayBuffer ? "ok:" + v.byteLength : "ok"; }
+              catch (e) { return e.name; }
+            };
+            const rsa = (modulusLength, publicExponent = new Uint8Array([1, 0, 1])) =>
+              ({ name: "RSA-OAEP", modulusLength, publicExponent, hash: "SHA-256" });
+            export async function caps() {
+              const out = {};
+              const salt = new Uint8Array(8);
+              const pbkdf2 = await subtle.importKey("raw", new Uint8Array(8), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+              const bits = (iterations, length = 256) =>
+                subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, pbkdf2, length);
+              out.pbkdf2 = [
+                await outcome(() => bits(1000)),
+                await outcome(() => bits(100000)),
+                await outcome(() => bits(100001)),
+                await outcome(() => bits(4e9)),
+                await outcome(() => bits(-1)),
+                await outcome(() => bits(2 ** 32 + 5)),
+                await outcome(() => bits(10, 4104)),
+                await outcome(() => bits(10, 4096)),
+              ];
+              out.pbkdf2Key = [
+                await outcome(() => subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 1e9 }, pbkdf2, { name: "AES-GCM", length: 256 }, true, ["encrypt"])),
+                await outcome(() => subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 10 }, pbkdf2, { name: "HMAC", hash: "SHA-256", length: 4e9 }, true, ["sign"])),
+                await outcome(() => subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 10 }, pbkdf2, { name: "AES-GCM", length: 256 }, true, ["encrypt"])),
+              ];
+              // Each member is read once: the checked value is the one deno_crypto gets.
+              let reads = 0;
+              const sneaky = { name: "PBKDF2", hash: "SHA-256", salt, get iterations() { return ++reads === 1 ? 1000 : 4e9; } };
+              out.getter = [await outcome(() => subtle.deriveBits(sneaky, pbkdf2, 256)), reads];
+              let namesRead = 0;
+              const sneakyName = { get name() { return ++namesRead === 1 ? "PBKDF2" : "Argon2id"; }, hash: "SHA-256", salt, iterations: 10 };
+              out.nameGetter = [await outcome(() => subtle.deriveBits(sneakyName, pbkdf2, 256)), namesRead];
+
+              const argon = await subtle.importKey("raw", new Uint8Array(8), "Argon2id", false, ["deriveBits", "deriveKey"]);
+              const params = (name) => ({ name, memory: 8, passes: 1, parallelism: 1, nonce: salt });
+              out.argon2 = [];
+              for (const name of ["Argon2id", "Argon2i", "Argon2d", "argon2id", "ARGON2D"]) {
+                out.argon2.push(await outcome(() => subtle.deriveBits(params(name), argon, 256)));
+              }
+              out.argon2.push(await outcome(() => subtle.deriveBits({ ...params("Argon2id"), memory: 4294967295 }, argon, 256)));
+              out.argon2.push(await outcome(() => subtle.deriveKey(params("Argon2id"), argon, { name: "AES-GCM", length: 256 }, true, ["encrypt"])));
+              out.argon2.push(await outcome(() => subtle.deriveBits("Argon2id", argon, 256)));
+
+              out.rsa = [
+                await outcome(() => subtle.generateKey(rsa(8192), true, ["encrypt", "decrypt"])),
+                await outcome(() => subtle.generateKey(rsa(4097), true, ["encrypt", "decrypt"])),
+                await outcome(() => subtle.generateKey(rsa(2 ** 32 + 512), true, ["encrypt", "decrypt"])),
+                await outcome(() => subtle.generateKey(rsa(-1), true, ["encrypt", "decrypt"])),
+                await outcome(() => subtle.generateKey({ ...rsa(8192), name: "rsa-pss" }, true, ["sign", "verify"])),
+                await outcome(() => subtle.generateKey(rsa(2048, new Uint8Array(100)), true, ["encrypt", "decrypt"])),
+              ];
+              let sizeReads = 0;
+              const key = await subtle.generateKey(
+                { name: "RSA-OAEP", get modulusLength() { return ++sizeReads === 1 ? 512 : 1e9; }, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+                true, ["encrypt", "decrypt"],
+              );
+              out.rsaSnapshot = [key.privateKey.algorithm.modulusLength, sizeReads];
+
+              out.mac = [
+                await outcome(() => subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 4097 }, true, ["sign"])),
+                await outcome(() => subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 4e9 }, true, ["sign"])),
+                await outcome(() => subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 256 }, true, ["sign"])),
+                await outcome(() => subtle.generateKey({ name: "KMAC128", length: 4e9 }, true, ["sign"])),
+                await outcome(() => subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"])),
+                await outcome(() => subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"])),
+              ];
+              out.xof = [
+                await outcome(() => subtle.digest({ name: "cSHAKE128", outputLength: 2 ** 21 }, new Uint8Array(1))),
+                await outcome(() => subtle.digest({ name: "cSHAKE128", outputLength: 4e9 }, new Uint8Array(1))),
+                await outcome(() => subtle.digest({ name: "cSHAKE128", outputLength: 256 }, new Uint8Array(1))),
+                await outcome(() => subtle.digest("SHA-256", new Uint8Array(1))),
+              ];
+              out.shape = [subtle.deriveBits.length, subtle.deriveKey.length, subtle.generateKey.length, subtle.digest.length,
+                Object.getPrototypeOf(subtle).deriveBits === subtle.deriveBits, crypto.subtle === subtle];
+              return out;
+            }
+            "#,
+        )
+        .await;
+        let out = iso.invoke("caps", "null", 60 * SECOND).await;
+        let out: Value = serde_json::from_str(&out.result.expect("caps ran")).unwrap();
+        assert_eq!(
+            out["pbkdf2"],
+            json!(["ok:32", "ok:32", "OperationError", "OperationError", "TypeError", "TypeError", "OperationError", "ok:512"])
+        );
+        assert_eq!(out["pbkdf2Key"], json!(["OperationError", "OperationError", "ok"]));
+        assert_eq!(out["getter"], json!(["ok:32", 1]));
+        assert_eq!(out["nameGetter"], json!(["ok:32", 1]));
+        assert_eq!(out["argon2"], json!(vec!["NotSupportedError"; 8]));
+        assert_eq!(
+            out["rsa"],
+            json!(["OperationError", "OperationError", "TypeError", "TypeError", "OperationError", "OperationError"])
+        );
+        assert_eq!(out["rsaSnapshot"], json!([512, 1]));
+        assert_eq!(out["mac"], json!(["OperationError", "OperationError", "ok", "OperationError", "ok", "ok"]));
+        assert_eq!(out["xof"], json!(["OperationError", "OperationError", "ok:32", "ok:32"]));
+        assert_eq!(out["shape"], json!([2, 5, 3, 2, true, true]));
+        assert!(iso.is_reusable());
     }
 
     /// Every op of the table, by name. A crate bump that adds one (a socket, a file, a process)
