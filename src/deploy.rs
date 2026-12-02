@@ -522,7 +522,12 @@ async fn hydrate_node(pool: &PgPool, mut units: Units) -> Result<Units, String> 
         .fetch_optional(pool)
         .await
         .map_err(|err| format!("node_artifacts: {err}"))?;
-    node.source = source.ok_or_else(|| format!("the stored node module {} is missing", node.hash))?;
+    let source = source.ok_or_else(|| format!("the stored node module {} is missing", node.hash))?;
+    // The row is keyed by this hash: code that does not hash to it must not run under its name.
+    if sha256_hex(&source) != node.hash {
+        return Err(format!("the stored node module {} does not match its hash", node.hash));
+    }
+    node.source = source;
     Ok(units)
 }
 
@@ -586,6 +591,8 @@ pub enum DeployError {
     /// The app unit carries a `"use node"` module and this engine runs without Node
     /// (`VITRAL_NODE`). Nothing changed. The text names what to set.
     NodeUnavailable(String),
+    /// The Node pool had no free worker in time to analyze the module. Nothing changed; try again.
+    NodeBusy(String),
     /// The JS of all units together exceeds `MAX_BUNDLE_BYTES`.
     TooLarge(usize),
     /// Evaluation, registration, `access` or cron validation failed. Nothing changed.
@@ -609,7 +616,8 @@ impl DeployError {
             Self::TooLarge(len) => {
                 format!("bundle too large: {len} bytes of JS across all units (limit {MAX_BUNDLE_BYTES})")
             }
-            Self::Invalid(err) | Self::Component(err) | Self::NodeUnavailable(err) => err.clone(),
+            Self::Invalid(err) | Self::Component(err) => err.clone(),
+            Self::NodeUnavailable(err) | Self::NodeBusy(err) => err.clone(),
             Self::Reconcile(err) => format!("reconcile failed: {err}"),
             Self::Store(err) => format!("could not store the bundle: {err}"),
         }
@@ -620,6 +628,7 @@ impl DeployError {
             Self::PushRequired => "push_mode_required",
             Self::InProgress => "deploy_in_progress",
             Self::NodeUnavailable(_) => crate::node::runtime::UNAVAILABLE_CODE,
+            Self::NodeBusy(_) => "node_runtime_busy",
             Self::TooLarge(_) => "bundle_too_large",
             Self::Invalid(_) => "invalid_bundle",
             Self::Component(_) => "component_load_error",
@@ -631,6 +640,7 @@ impl DeployError {
     fn status(&self) -> StatusCode {
         match self {
             Self::PushRequired | Self::InProgress | Self::NodeUnavailable(_) => StatusCode::CONFLICT,
+            Self::NodeBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Invalid(_) | Self::Component(_) | Self::Reconcile(_) => StatusCode::BAD_REQUEST,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -640,7 +650,10 @@ impl DeployError {
     /// A failed attempt worth showing in `GET /admin/functions`. A refused one (wrong mode,
     /// another deploy running) is not.
     fn is_attempt(&self) -> bool {
-        !matches!(self, Self::PushRequired | Self::InProgress | Self::NodeUnavailable(_))
+        !matches!(
+            self,
+            Self::PushRequired | Self::InProgress | Self::NodeUnavailable(_) | Self::NodeBusy(_)
+        )
     }
 }
 
@@ -1010,11 +1023,15 @@ mod tests {
     }
 
     #[test]
-    fn the_node_refusal_has_its_own_code_and_is_not_a_failed_attempt() {
+    fn the_node_refusals_have_their_own_codes_and_are_not_failed_attempts() {
         let err = DeployError::NodeUnavailable("node_runtime_unavailable: off".into());
         assert_eq!(err.code(), "node_runtime_unavailable");
         assert_eq!(err.status(), StatusCode::CONFLICT);
         assert!(!err.is_attempt());
+        let busy = DeployError::NodeBusy("server busy".into());
+        assert_eq!(busy.code(), "node_runtime_busy");
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!busy.is_attempt());
     }
 
     #[test]

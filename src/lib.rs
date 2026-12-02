@@ -1,5 +1,6 @@
 pub mod access;
 pub mod access_lint;
+pub mod action_slots;
 pub mod actions;
 pub mod admin;
 pub mod adminkeys;

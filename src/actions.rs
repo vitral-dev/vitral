@@ -43,7 +43,42 @@ pub async fn dispatch(
         .lock()
         .map_err(|_| CallFail::internal("registry lock poisoned"))?
         .get(name)
-        .map(|func| (func.tier, func.returns.clone()));
+        .cloned();
+    dispatch_func(
+        func.as_ref(),
+        pool,
+        isolates,
+        scenes,
+        registry,
+        kick,
+        name,
+        args,
+        attempt,
+        idempotency_key,
+        owner,
+        identity,
+    )
+    .await
+}
+
+/// `dispatch` for a function the caller already read from the registry. `/api/action` reads it
+/// once and uses that same entry to check access, gate and run, so a deploy in between cannot
+/// gate one version and run another.
+pub async fn dispatch_func(
+    func: Option<&crate::registry::Func>,
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    attempt: i32,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+) -> Result<Value, CallFail> {
+    let func = func.map(|func| (func.tier, func.returns.clone()));
     match func {
         None | Some((Tier::Strict, _)) => {
             run(
@@ -65,9 +100,19 @@ pub async fn dispatch(
             "{name} is a web action, and the web tier is not supported yet"
         ))),
         Some((Tier::Node, returns)) => {
+            // A Node action runs once. Its code is not deterministic (SDK retries, timers,
+            // `Promise.all`), so replaying a journal by call position could hand one mutation
+            // another's stored result, and its external calls cannot be replayed at all. A job
+            // (`owner`) therefore keeps the longer action limit but gets no journal: its
+            // `runMutation` calls commit directly, and `jobs::finish_action` makes a failure final.
+            let limit = if owner.is_some() {
+                ACTION_LIMIT
+            } else {
+                crate::limits::HTTP_ACTION_LIMIT
+            };
             let node = scenes.node();
             let (Some(workers), Some(module)) = (node.pool(), node.module()) else {
-                return Err(CallFail::Unavailable(node.unavailable()));
+                return Err(CallFail::Unavailable(node.call_error()));
             };
             // The app's variables, as `process.env` is for a strict action; `version` is what a
             // worker's warm key follows.
@@ -90,7 +135,8 @@ pub async fn dispatch(
                 name,
                 args,
                 idempotency_key,
-                owner,
+                limit,
+                None,
                 identity,
             )
             .await?;
@@ -274,6 +320,7 @@ pub async fn run(
 /// (`run` reports the latter as the caller's failure).
 ///
 /// The caller must enforce the function's `access` before calling this: nothing here checks it.
+/// `dispatch` passes no `owner` for a Node action, so no step is journaled (see there).
 ///
 /// Only `ctx.runMutation` is served. `runQuery` and `runAction` answer "not supported yet": an
 /// action does not use the database. A mutation is step `n` with key `<idempotencyKey>:<n>`,
@@ -291,6 +338,7 @@ pub async fn run_node(
     name: &str,
     args: &Value,
     idempotency_key: &str,
+    limit: Duration,
     owner: Option<Owner<'_>>,
     identity: Option<&Value>,
 ) -> Result<Value, CallFail> {
@@ -298,11 +346,6 @@ pub async fn run_node(
         .and_then(|i| i.get("$serverKey"))
         .and_then(|k| k.get("tenantId"))
         .and_then(Value::as_str);
-    let limit = if owner.is_none() {
-        crate::limits::HTTP_ACTION_LIMIT
-    } else {
-        ACTION_LIMIT
-    };
     // Same as the `RunMutation` arm of `run`.
     let mutation = |n: i64, mname: String, margs: Value| -> futures_util::future::BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
@@ -851,8 +894,8 @@ mod dispatch_tests {
         let CallFail::Unavailable(text) = err else {
             panic!("expected Unavailable")
         };
-        assert!(text.starts_with("node_runtime_unavailable: "), "{text}");
-        assert!(text.contains("VITRAL_NODE"), "{text}");
+        // The caller does not learn how the operator configures the engine.
+        assert_eq!(text, "node_runtime_unavailable");
     }
 }
 

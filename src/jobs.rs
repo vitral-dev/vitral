@@ -14,7 +14,7 @@ use crate::limits::{
     JOB_STALE_SECS, MAX_ATTEMPTS, MUTATION_LIMIT,
 };
 use crate::mutate::{self, StepErr};
-use crate::registry::{Kind, Registry};
+use crate::registry::{Kind, Registry, Tier};
 use crate::script;
 
 pub const CLAIM_JOB_SQL: &str = "\
@@ -106,7 +106,7 @@ pub async fn run_once_in(
     kick: &Kick,
     lane: Lane,
 ) -> Result<JobTick, String> {
-    recover_stale(pool).await?;
+    recover_stale(pool, &node_actions(registry)).await?;
     let mut tx = pool.begin().await.map_err(|err| err.to_string())?;
     let Some(claimed) = claim(&mut tx, lane).await? else {
         let _ = tx.rollback().await;
@@ -469,10 +469,13 @@ pub const STALE_ERROR: &str = "the job was left running (process crashed or hung
 /// attempt: it goes back to `pending` or, if it already reached `JOB_FAIL_AT`, stays `failed`. Without counting it, a
 /// job that crashes the process was retried forever. Two workers running it at once do not
 /// count twice: the second `UPDATE` waits for the row and no longer sees it `running`.
-async fn recover_stale(pool: &PgPool) -> Result<(), String> {
+///
+/// A Node action (`node_once`) runs once: it may have done its external work before the crash,
+/// so it is marked `failed` instead of being queued again.
+async fn recover_stale(pool: &PgPool, node_once: &[String]) -> Result<(), String> {
     let sql = format!(
         "UPDATE jobs SET attempts = attempts + 1, \
-             status = CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'pending' END, \
+             status = CASE WHEN attempts + 1 >= $1 OR name = ANY($3) THEN 'failed' ELSE 'pending' END, \
              last_error = $2, locked_at = NULL, locked_by = NULL \
          WHERE status = 'running' AND locked_at < now() - interval '{JOB_STALE_SECS} seconds' \
          RETURNING id, name, attempts, status, coalesce(idempotency_key LIKE 'cron:%', false)"
@@ -480,6 +483,7 @@ async fn recover_stale(pool: &PgPool) -> Result<(), String> {
     let recovered: Vec<(Uuid, String, i32, String, bool)> = sqlx::query_as(&sql)
         .bind(JOB_FAIL_AT)
         .bind(STALE_ERROR)
+        .bind(node_once)
         .fetch_all(pool)
         .await
         .map_err(|err| err.to_string())?;
@@ -497,6 +501,20 @@ async fn recover_stale(pool: &PgPool) -> Result<(), String> {
     Ok(())
 }
 
+/// Names of the registered Node actions. A job that runs one is never retried (`finish_action`).
+fn node_actions(registry: &Arc<std::sync::Mutex<Registry>>) -> Vec<String> {
+    registry
+        .lock()
+        .map(|registry| {
+            registry
+                .funcs()
+                .filter(|(_, func)| func.tier == Tier::Node)
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_action(
     pool: &PgPool,
@@ -512,6 +530,7 @@ async fn finish_action(
         job_id: claimed.id,
         token,
     };
+    let is_node = node_actions(registry).contains(&claimed.name);
     match actions::dispatch(
         pool,
         isolates,
@@ -559,7 +578,13 @@ async fn finish_action(
             }
             // Same transaction: the final 429/5xx is forgotten only if the job goes back to pending.
             actions::forget_retriable(&mut tx, idempotency_key).await?;
-            fail_job(&mut tx, claimed, &message).await?;
+            if is_node {
+                // A Node action ran with no journal (`actions::dispatch`): another attempt would
+                // repeat whatever it already did outside the engine.
+                fail_job_final(&mut tx, claimed, &message).await?;
+            } else {
+                fail_job(&mut tx, claimed, &message).await?;
+            }
             tx.commit().await.map_err(|err| err.to_string())?;
             Ok(JobTick::Failed)
         }

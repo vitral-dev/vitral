@@ -179,6 +179,11 @@ impl NodePool {
         })
     }
 
+    /// The most workers (and so calls) at one time.
+    pub fn workers(&self) -> usize {
+        self.cfg.workers
+    }
+
     /// Worker processes started so far.
     pub fn spawned(&self) -> u64 {
         self.spawned.load(Ordering::Relaxed)

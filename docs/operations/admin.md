@@ -235,6 +235,7 @@ store the bundle is **500** `store_failed` and leaves the old code running.
 | `push_mode_required` | 409 | the engine runs in `dir` mode |
 | `deploy_in_progress` | 409 | another deploy is running |
 | `node_runtime_unavailable` | 409 | the app unit carries a `"use node"` module and the engine runs without Node (`VITRAL_NODE`) |
+| `node_runtime_busy` | 503 | no Node worker was free in time to read the `"use node"` module; nothing changed, retry |
 | `component_load_error` | 400 | a component load-time rule failed; the message names the unit, the declaration and the rule |
 | `invalid_bundle` | 400 | evaluation, registration, `access` or cron validation failed |
 | `reconcile_failed` | 400 | search or index reconciliation failed |

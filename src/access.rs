@@ -210,9 +210,14 @@ pub fn expected_policy(func: &Func) -> Option<Value> {
 }
 
 /// The whole policy the prelude's gate applies to a function that has no handler in the scene (a
-/// Node action): `expected_policy` plus what `__policyOf` derives from the arguments.
+/// Node action): `expected_policy` plus what `__policyOf` derives from the arguments. Absent fields
+/// are left out, not `null`: the gate tests `role !== undefined`, and `__policyOf` leaves them
+/// undefined.
 pub fn standalone_policy(func: &Func) -> Option<Value> {
     let mut policy = expected_policy(func)?;
+    if let Some(fields) = policy.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
     policy["hasTenant"] = Value::Bool(func.args.contains_key("tenantId"));
     Some(policy)
 }
@@ -543,6 +548,42 @@ mod tests {
 
     use super::*;
     use crate::registry::{Kind, parse_args_schema};
+
+    fn node_func(access: Access) -> Func {
+        let mut args = BTreeMap::new();
+        args.insert("tenantId".to_string(), V::String);
+        Func {
+            kind: Kind::Action,
+            args,
+            returns: None,
+            internal: false,
+            http: false,
+            access: Some(access),
+            tier: crate::registry::Tier::Node,
+        }
+    }
+
+    #[test]
+    fn standalone_policy_has_no_null_fields() {
+        for access in [
+            Access::Member(MemberOpts::default()),
+            Access::Member(MemberOpts { role: Some(vec!["editor".into()]), ..MemberOpts::default() }),
+            Access::Admin,
+            Access::Role(vec!["editor".into()]),
+            Access::SelfTenant,
+            Access::User,
+            Access::Server,
+            Access::Project,
+        ] {
+            let policy = standalone_policy(&node_func(access.clone())).unwrap();
+            let fields = policy.as_object().unwrap();
+            assert!(fields.values().all(|v| !v.is_null()), "{access:?}: {policy}");
+            assert_eq!(fields["hasTenant"], json!(true));
+        }
+        // No `role` key at all: the prelude's gate reads an absent role as "any member".
+        let member = standalone_policy(&node_func(Access::Member(MemberOpts::default()))).unwrap();
+        assert_eq!(member, json!({"mode": "member", "hasTenant": true}));
+    }
 
     #[test]
     fn mode_is_parsed_from_text() {

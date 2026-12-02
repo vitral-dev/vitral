@@ -115,7 +115,8 @@ impl TestServer {
                 return Err(err);
             }
         };
-        // The tests never read `VITRAL_NODE` or the external-writes variables from the environment.
+        // `VITRAL_NODE` is never read here (the caller passes the runtime); the external-writes
+        // variables are, unless the caller passes a configuration.
         let ext = match ext {
             Some(ext) => Ok(ext),
             None => crate::extwrites::Config::from_env(),

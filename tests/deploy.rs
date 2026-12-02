@@ -1655,9 +1655,119 @@ async fn node_actions_are_registered_gated_run_and_kept_across_a_restart_without
     let (out, _) = again.action_logged("greet", &args, &project).await;
     let err = out.unwrap_err();
     assert!(err.is_engine());
-    assert!(err.message().starts_with("node_runtime_unavailable: "), "{}", err.message());
+    assert_eq!(err.message(), "node_runtime_unavailable");
     again.request_shutdown();
     again.pool().close().await;
+    server.shutdown().await;
+}
+
+/// A scene with a `members` table (written by `seedMember`) and Node actions that need membership.
+const MEMBERS_APP: &str = r#"
+mutation("seedMember", {
+  access: "project",
+  args: { doc: v.any() },
+  handler: async (ctx, args) => {
+    await ctx.db.insert("members", args.doc);
+    return null;
+  },
+});
+"#;
+
+const MEMBER_MODULE: &str = r#"
+export const sendMail = {
+  args: { tenantId: { t: "string" } },
+  access: "member",
+  handler: async () => "sent",
+};
+export const adminOnly = {
+  args: { tenantId: { t: "string" } },
+  access: { role: ["admin"] },
+  handler: async () => "done",
+};
+"#;
+
+#[tokio::test]
+async fn a_node_action_with_member_access_admits_members_and_scoped_keys() {
+    use vitral::auth::Identity;
+
+    init();
+    let Some(node) = node_runtime() else { return };
+    let dir = TempDir::new("node-member");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let body = json!({ "units": [{ "name": "app", "js": MEMBERS_APP, "node": { "js": MEMBER_MODULE } }] });
+    let (status, out) = post_admin(&server, "deploy", &body).await;
+    assert_eq!(status, 200, "{out}");
+
+    let project = Principal::Server(None);
+    for (id, user, role) in [("A:ana", "ana", "member"), ("A:adm", "adm", "admin")] {
+        let doc = json!({ "id": id, "tenantId": "A", "userId": format!("https://issuer.test|{user}"), "role": role });
+        let (out, _) = server.engine.mutation_logged("seedMember", &json!({ "doc": doc }), &project, None).await;
+        assert!(out.is_ok());
+    }
+    let user = |sub: &str| {
+        Principal::User(Identity {
+            value: json!({ "tokenIdentifier": format!("https://issuer.test|{sub}"), "subject": sub, "issuer": "https://issuer.test" }),
+            exp: u64::MAX / 2,
+            sid: None,
+        })
+    };
+    let call = |name: &'static str, who: Principal, tenant: &'static str| {
+        let engine = server.engine.clone();
+        async move {
+            let (out, _) = engine.action_logged(name, &json!({ "tenantId": tenant }), &who).await;
+            out.map_err(|e| e.into_message())
+        }
+    };
+
+    // A member of the tenant, the project key and a key scoped to the tenant pass; a user who is not
+    // a member of it, and a key scoped elsewhere, do not.
+    assert_eq!(call("sendMail", user("ana"), "A").await.unwrap(), json!("sent"));
+    assert_eq!(call("sendMail", project.clone(), "A").await.unwrap(), json!("sent"));
+    assert_eq!(call("sendMail", Principal::Server(Some("A".into())), "A").await.unwrap(), json!("sent"));
+    assert_eq!(call("sendMail", user("eve"), "A").await.unwrap_err(), "no access to this tenant");
+    assert_eq!(call("sendMail", user("ana"), "B").await.unwrap_err(), "no access to this tenant");
+    assert_eq!(call("sendMail", Principal::Server(Some("B".into())), "A").await.unwrap_err(), "no access to this tenant");
+    // With `role`, the role is checked, and a scoped key is not an admin.
+    assert_eq!(call("adminOnly", user("adm"), "A").await.unwrap(), json!("done"));
+    assert_eq!(call("adminOnly", user("ana"), "A").await.unwrap_err(), "no access to this tenant");
+    assert_eq!(call("adminOnly", Principal::Server(Some("A".into())), "A").await.unwrap_err(), "no access to this tenant");
+    assert_eq!(call("adminOnly", project, "A").await.unwrap(), json!("done"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_node_action_runs_once_and_a_failure_is_final() {
+    init();
+    let Some(node) = node_runtime() else { return };
+    let dir = TempDir::new("node-job");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let module = r#"
+export const boom = { args: {}, access: "project", handler: async () => { throw new Error("boom"); } };
+export const fine = { args: {}, access: "project", handler: async () => 1 };
+"#;
+    let (status, out) = post_admin(&server, "deploy", &node_body(module)).await;
+    assert_eq!(status, 200, "{out}");
+    for (name, key) in [("boom", "job:boom"), ("fine", "job:fine")] {
+        sqlx::query(
+            "INSERT INTO jobs (id, name, args, idempotency_key, run_at, status, attempts) \
+             VALUES ($3, $1, '{}'::jsonb, $2, now(), 'pending', 0)",
+        )
+        .bind(name)
+        .bind(key)
+        .bind(uuid::Uuid::new_v4())
+        .execute(server.pool())
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        server.tick_job().await.unwrap();
+    }
+    let rows: Vec<(String, String, i32)> =
+        sqlx::query_as("SELECT name, status, attempts FROM jobs ORDER BY name").fetch_all(server.pool()).await.unwrap();
+    // The failing one is `failed` after one attempt, not queued again; nothing was journaled.
+    assert_eq!(rows, vec![("boom".into(), "failed".into(), 1), ("fine".into(), "done".into(), 0)]);
+    let steps: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM effects").fetch_one(server.pool()).await.unwrap();
+    assert_eq!(steps, 0);
     server.shutdown().await;
 }
 

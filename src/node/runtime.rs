@@ -59,7 +59,15 @@ impl NodeRuntime {
         self.pool.as_ref()
     }
 
-    /// The error of a Node action called, or a Node module deployed, without a pool.
+    /// What a caller of a Node action gets without a pool: the code and nothing about how the
+    /// operator configures the engine. The hint goes to the log (once) and to the admin deploy error.
+    pub fn call_error(&self) -> String {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("vitral: a Node action was called: {}", self.unavailable()));
+        UNAVAILABLE_CODE.to_string()
+    }
+
+    /// The error of a Node module deployed without a pool, with what the operator can do about it.
     pub fn unavailable(&self) -> String {
         format!(
             "{UNAVAILABLE_CODE}: Node actions are off ({}); set VITRAL_NODE=spawn-unsafe for local \
@@ -95,6 +103,8 @@ mod tests {
         );
         assert!(message.contains("VITRAL_NODE is not set"), "{message}");
         assert!(rt.module().is_none());
+        // A caller gets the code alone.
+        assert_eq!(rt.call_error(), "node_runtime_unavailable");
     }
 
     #[test]

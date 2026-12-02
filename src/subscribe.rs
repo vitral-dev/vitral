@@ -201,6 +201,8 @@ pub struct Engine {
     worker: bool,
     /// Scenes source (`dir` or `push`), the live bundle and the last deploy failure.
     deploys: crate::deploy::Tracker,
+    /// Cap on a client's concurrent action calls, so jobs and crons keep isolates and workers.
+    client_actions: crate::action_slots::ClientSlots,
 }
 
 impl Engine {
@@ -326,13 +328,18 @@ impl Engine {
         crate::quota::install(crate::quota::load(&limits_file)?);
         auth.refresh_all().await;
         let registry = Arc::new(Mutex::new(Registry::default()));
+        let action_isolates = crate::limits::env_usize(
+            "VITRAL_ACTION_ISOLATES",
+            crate::limits::action_isolates_default(),
+        );
         let isolates = Arc::new(Pool::new(
             crate::limits::env_usize("VITRAL_ISOLATES", 4),
-            crate::limits::env_usize(
-                "VITRAL_ACTION_ISOLATES",
-                crate::limits::action_isolates_default(),
-            ),
+            action_isolates,
         ));
+        let client_actions = crate::action_slots::ClientSlots::sized(
+            action_isolates,
+            scenes.node().pool().map_or(0, |pool| pool.workers()),
+        );
         // Registration, `access` (a warning in `warn`, an error in `enforce`) and crons, before
         // touching indexes, crons or workers: an engine that fails to start leaves nothing half done.
         let crons = match load_checked(&pool, &isolates, &scenes, &units, &registry, access).await {
@@ -446,6 +453,7 @@ impl Engine {
             access,
             worker,
             deploys,
+            client_actions,
         });
         crate::sequence::spawn(
             engine.pool.clone(),
@@ -591,7 +599,12 @@ impl Engine {
         let found = workers
             .analyze(&module, deadline)
             .await
-            .map_err(|err| DeployError::Invalid(format!("the node module did not load: {err}")))?;
+            .map_err(|err| match err {
+                // Not the developer's module: no free worker in time, or no runtime.
+                crate::node::worker::NodeError::Busy => DeployError::NodeBusy(err.to_string()),
+                crate::node::worker::NodeError::Unavailable(_) => DeployError::NodeUnavailable(runtime.unavailable()),
+                err => DeployError::Invalid(format!("the node module did not load: {err}")),
+            })?;
         node.actions = found
             .into_iter()
             .map(|d| NodeAction {
@@ -1165,14 +1178,18 @@ impl Engine {
         let identity = identity.as_ref().map(|i| &i.value);
         let run = async {
             crate::quota::take(call.usage(), tenant, crate::quota::Rate::Actions, 1.0)?;
+            // The registry entry is read once: the access check, the gate and the run all use it.
             let func = crate::actions::ensure_action(&self.registry, name, args)?;
+            // Held until the action ends; a full engine or tenant answers `server busy` at once.
+            let _slot = self.client_actions.enter(tenant, func.tier)?;
             if func.access.as_ref().is_some_and(crate::access::Access::has_gate_rule) {
                 crate::quota::take(call.usage(), tenant, crate::quota::Rate::Queries, 1.0)?;
-                query::gate_check(
+                query::gate_check_func(
                     &self.query_pool,
                     &self.isolates,
                     &self.scenes,
                     &self.registry,
+                    &func,
                     name,
                     args,
                     identity,
@@ -1180,7 +1197,8 @@ impl Engine {
                 .await?;
             }
             let key = format!("action:{}", ulid::Ulid::new());
-            crate::actions::dispatch(
+            crate::actions::dispatch_func(
+                Some(&func),
                 &self.pool,
                 &self.isolates,
                 &self.scenes,

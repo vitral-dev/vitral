@@ -75,11 +75,13 @@ A Node action runs where its caller asks, through the one dispatcher (`actions::
   arguments check, and validates the result against `returns`. See [HTTP API](architecture.md#http-api).
   The call is stored nowhere and not retried.
 - `ctx.scheduler.runAt` with an `idempotencyKey` and `cronJobs()` run it as a job, as `system`, with
-  the same step keys for `ctx.runMutation` as a strict action. **Today a failed job retries like a
-  strict one**; the planned at-most-once policy for Node actions is not implemented.
+  no durable steps: its `ctx.runMutation` calls commit directly. **A Node job runs once**: a failure
+  is final (the job is `failed`, never queued again), and one found `running` after a crash is
+  marked `failed` too, because it may already have acted outside the engine. A strict action keeps
+  its journal and retries.
 
-With Node off, a call answers 503 `node_runtime_unavailable: …` (a job records the same text as its
-error). A `"use web"` action would answer "not supported yet": that tier does not exist.
+With Node off, a call answers 503 `node_runtime_unavailable` (a job records the same text as its
+error); the log says what the operator can do. A `"use web"` action would answer "not supported yet": that tier does not exist.
 
 ## Modes
 

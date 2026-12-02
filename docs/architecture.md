@@ -305,8 +305,12 @@ and its `access` gate (400, the same texts as for a mutation). Then the handler 
 with the same 30 s cap as an `httpAction`, nothing stored (no job, no durable steps, no retries), and
 its value is checked against `returns`. A handler error is 400, like a mutation's. Errors that are
 the engine's: 503 `server busy` when no isolate (or Node worker) is free, 503 with
-`node_runtime_unavailable: …` for a `"use node"` action on an engine started without Node (see
-[node-actions.md](node-actions.md)), and 429 on a tenant limit.
+`node_runtime_unavailable` for a `"use node"` action on an engine started without Node (see
+[node-actions.md](node-actions.md)), and 429 on a tenant limit. Client calls are capped in flight so
+jobs and crons keep isolates and workers: by default half of the action isolates (and of the Node
+workers), and a quarter of that per tenant; a call over a cap is `server busy` at once
+(`VITRAL_ACTION_CLIENT_CONCURRENCY`, `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`,
+`VITRAL_ACTION_TENANT_CONCURRENCY`).
 
 The same function can also run as a job: `ctx.scheduler.runAt` with an `idempotencyKey` inserts it in
 the mutation's transaction, so if that mutation fails the job does not exist, and a worker repeats no

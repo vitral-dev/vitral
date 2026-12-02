@@ -224,21 +224,33 @@ pub async fn gate_check(
     args: &Value,
     identity: Option<&Value>,
 ) -> Result<(), CallFail> {
-    let (expected, policy) = {
-        let registry = registry
-            .lock()
-            .map_err(|_| CallFail::internal("registry lock poisoned"))?;
-        let func = registry
-            .get(name)
-            .ok_or_else(|| CallFail::not_registered(name))?;
-        // A Node action has no handler in the scene to take its policy from.
-        let policy = (func.tier == registry::Tier::Node)
-            .then(|| crate::access::standalone_policy(func))
-            .flatten();
-        (crate::access::expected_policy(func), policy)
-    };
+    let func = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?
+        .get(name)
+        .cloned()
+        .ok_or_else(|| CallFail::not_registered(name))?;
+    gate_check_func(pool, isolates, scenes, registry, &func, name, args, identity).await
+}
+
+/// `gate_check` for a function the caller already read from the registry (`Engine::action_logged`
+/// gates and runs the same entry).
+pub async fn gate_check_func(
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<std::sync::Mutex<Registry>>,
+    func: &registry::Func,
+    name: &str,
+    args: &Value,
+    identity: Option<&Value>,
+) -> Result<(), CallFail> {
+    // A Node action has no handler in the scene to take its policy from.
+    let policy = (func.tier == registry::Tier::Node)
+        .then(|| crate::access::standalone_policy(func))
+        .flatten();
     let check = script::Check {
-        expected,
+        expected: crate::access::expected_policy(func),
         gate_only: true,
         policy,
     };
