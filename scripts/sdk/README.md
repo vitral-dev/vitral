@@ -1,6 +1,7 @@
 # SDK build and tarball check
 
-Builds the four MIT client packages and the MIT developer CLI, and checks their tarballs.
+Builds the four MIT client packages, the MIT developer CLI and the MIT members component, and checks
+their tarballs.
 **Nothing is published**: every package stays `private: true` and `version: 0.0.0` (npm refuses to
 publish a private package), and there is no publish job.
 
@@ -11,6 +12,7 @@ publish a private package), and there is no publish job.
 | `@vitral-dev/auth` | `client/auth/` | `.`, `./react`, `./server` |
 | `@vitral-dev/auth-ui` | `ui/auth-ui/` | `./core`, `./react`, `./vitral`, `./better-auth`, `./orgs`, `./messages/*` |
 | `@vitral-dev/cli` | `cli/` | the `vitral` bin (`dev`, `deploy`, `codegen`; see [cli/README.md](../../cli/README.md)) |
+| `@vitral-dev/members` | `components/members/` | `./component` (installed through `vitral.config.ts`) |
 
 `ui/data-browser` is not part of this: it stays under AGPL-3.0-only and is not packed with the MIT SDK.
 
@@ -36,6 +38,14 @@ cd scripts/sdk && bun install --frozen-lockfile && bun build.ts   # only build e
   `vitral --help`, `vitral --version` (`0.0.0`) and `vitral codegen` over a two-file scene against a
   port where nothing listens: the bundle must build and the run must stop at "cannot reach the
   engine". No engine and no Postgres are started.
+- The members component is not built by `build.ts` either: `pack.sh` runs
+  `components/members/build.ts`, which generates `server.ts` as a byte-for-byte copy of
+  `scenes/members.ts`. It packs the component, checks the tarball holds exactly `component.js`,
+  `component.d.ts`, `vitral.component.json`, `server.ts`, `LICENSE`, `README.md` and
+  `package.json`, and that its `server.ts` is identical to `scenes/members.ts`. It installs the
+  tarball next to the CLI in the second project, runs `tsc` over a `vitral.config.ts` that lists
+  `members()`, and runs `vitral codegen` with that config: the factory must load under Node, the
+  server entry must bundle, and the run must stop at "cannot reach the engine".
 
 Inside the repo nothing changes for the sources: tests still import them directly. `ui/auth-ui` and `client/` resolve the sibling package names to their sources through
 `paths` in their `tsconfig.json`.

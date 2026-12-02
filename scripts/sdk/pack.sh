@@ -8,7 +8,9 @@
 # esbuild dependency), runs `vitral --help` / `--version`, and bundles a tiny scene up to the HTTP
 # call (no engine runs: it must fail with "cannot reach the engine"); then checks the
 # `@vitral-dev/cli/config` entry (Node ESM import, tsc) and a component installed through
-# `vitral.config.ts`, again up to the HTTP call.
+# `vitral.config.ts`, again up to the HTTP call. Last, the members component
+# (components/members, `@vitral-dev/members`): its generated server entry, `npm pack`, and the same
+# consumer installs it through `vitral.config.ts` (tsc over its types, a bundle up to the HTTP call).
 # Publishes nothing: the packages stay `private: true` and `0.0.0` (npm refuses to publish them).
 # The consumers install react, typescript, @types and esbuild from the npm registry at pinned
 # versions.
@@ -20,13 +22,14 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 packages=(client client/orgs client/auth ui/auth-ui)
 cli=cli
+members=components/members
 work=$(mktemp -d "${TMPDIR:-/tmp}/vitral-sdk.XXXXXX")
 out=${OUT:-$work/tarballs}
 cleanup() { rm -rf "$work/consumer" "$work/cli-consumer"; }
 trap cleanup EXIT
 
 # Never publishable by accident.
-for dir in "${packages[@]}" "$cli"; do
+for dir in "${packages[@]}" "$cli" "$members"; do
   node -e '
     const p = require(process.argv[1]);
     const bad = [];
@@ -43,6 +46,8 @@ done
 (cd "$repo/scripts/sdk" && bun install --frozen-lockfile && bun build.ts)
 # The CLI is an executable, not a library: its own small build (cli/build.ts -> dist/vitral.js).
 (cd "$repo/$cli" && bun install --frozen-lockfile && bun run build)
+# The members component's server entry: a generated copy of scenes/members.ts (gitignored).
+bun "$repo/$members/build.ts"
 
 mkdir -p "$out"
 tarballs=()
@@ -87,6 +92,20 @@ for f in dist/config.js dist/config.d.ts; do
 done
 echo "packed $cli -> $cli_tgz ($(wc -l <<<"$listing") files)"
 
+# The members component: exactly its descriptor, types, manifest, generated entry, license, README.
+members_file=$(cd "$repo/$members" && npm pack --silent --ignore-scripts --pack-destination "$out" | tail -n1)
+members_tgz="$out/$members_file"
+listing=$(tar -tzf "$members_tgz" | sort)
+expected=$(printf 'package/%s\n' LICENSE README.md component.d.ts component.js package.json server.ts vitral.component.json | sort)
+[ "$listing" = "$expected" ] || {
+  echo "$members_file: unexpected files:" >&2
+  diff <(echo "$expected") <(echo "$listing") >&2 || true
+  exit 1
+}
+tar -xzOf "$members_tgz" package/server.ts | cmp -s - "$repo/scenes/members.ts" ||
+  { echo "$members_file: server.ts is not scenes/members.ts" >&2; exit 1; }
+echo "packed $members -> $members_tgz ($(wc -l <<<"$listing") files)"
+
 cli_consumer="$work/cli-consumer"
 mkdir -p "$cli_consumer/scenes/lib"
 printf '{ "name": "vitral-cli-consumer", "private": true, "type": "module" }\n' >"$cli_consumer/package.json"
@@ -94,7 +113,7 @@ printf 'export const TABLE = "notes";\n' >"$cli_consumer/scenes/lib/tables.ts"
 printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.string() });\n' >"$cli_consumer/scenes/notes.ts"
 (
   cd "$cli_consumer"
-  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error "$cli_tgz" typescript@5.9.3
+  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error "$cli_tgz" "$members_tgz" typescript@5.9.3
   help=$(./node_modules/.bin/vitral --help)
   grep -q 'vitral <command>' <<<"$help" || { echo "vitral --help failed" >&2; exit 1; }
   [ "$(./node_modules/.bin/vitral --version)" = "0.0.0" ] || { echo "vitral --version is not 0.0.0" >&2; exit 1; }
@@ -151,5 +170,26 @@ TS
     exit 1
   }
   echo "cli: @vitral-dev/cli/config imports and type-checks; vitral.config.ts installs a component"
+
+  # @vitral-dev/members from its tarball: its types resolve, and vitral.config.ts installs it (the
+  # factory loads under Node, the generated server entry bundles), up to the HTTP call.
+  cat >members-check.ts <<'TS'
+import { defineProject } from "@vitral-dev/cli/config";
+import members from "@vitral-dev/members/component";
+export default defineProject({ components: [members()] });
+TS
+  printf '{ "compilerOptions": { "strict": true, "noEmit": true, "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext", "lib": ["ES2022"], "types": [] }, "files": ["members-check.ts"] }\n' >tsconfig.members.json
+  ./node_modules/.bin/tsc -p tsconfig.members.json
+  cp members-check.ts vitral.config.ts
+  set +e
+  got=$(VITRAL_ADMIN_TOKEN=pack-check-token-0123456789 ./node_modules/.bin/vitral codegen --url http://127.0.0.1:9 2>&1)
+  code=$?
+  set -e
+  [ "$code" = 1 ] && grep -q 'cannot reach the engine at http://127.0.0.1:9' <<<"$got" || {
+    echo "vitral codegen with @vitral-dev/members failed (exit $code):" >&2
+    echo "$got" >&2
+    exit 1
+  }
+  echo "members: @vitral-dev/members type-checks and installs through vitral.config.ts"
 )
 echo "tarballs in $out (not published)"

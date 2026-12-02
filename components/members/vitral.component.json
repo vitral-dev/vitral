@@ -1,0 +1,11 @@
+{
+  "name": "members",
+  "package": "@vitral-dev/members",
+  "version": "0.0.0",
+  "schemaVersion": 1,
+  "mode": "library",
+  "engine": { "requires": ["components-v1"] },
+  "tables": {},
+  "legacyNames": ["memberAdd", "memberSetRole", "memberRemove", "membersList"],
+  "conflicts": ["orgs"]
+}

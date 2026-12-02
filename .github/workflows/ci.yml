@@ -115,6 +115,12 @@ jobs:
       - name: Client (bun test)
         working-directory: client
         run: bun test
+      # The members component (components/members): the CLI's sources (cli/, hence its install)
+      # bundle the package and deploy it to target/debug/vitral in push mode.
+      - name: Members component (bun test)
+        run: |
+          (cd cli && bun install --frozen-lockfile)
+          cd components/members && bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -159,6 +165,13 @@ jobs:
           bun install --frozen-lockfile
           bun test
           ./node_modules/.bin/tsc -p tsconfig.json
+      # The members component without an engine: its generated server entry is scenes/members.ts
+      # byte for byte, its manifest, its descriptor (with the CLI installed above), then its types.
+      - name: Members component (unit tests, tsc)
+        working-directory: components/members
+        run: |
+          bun test test/members.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
       # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts
       # (scenes/vitral.d.ts types handler args).
       - name: Types (tsc)
@@ -169,7 +182,9 @@ jobs:
       # The SDK packages (client/, client/auth, client/orgs, ui/auth-ui): build dist/, npm pack,
       # install the tarballs in a project under $TMPDIR, tsc over every entry and a plain Node ESM
       # import of each. Then the developer CLI (cli/): its own build, npm pack, and a separate
-      # consumer that runs `vitral --help`, `--version` and a bundle from the tarball.
+      # consumer that runs `vitral --help`, `--version` and a bundle from the tarball. Then the
+      # members component (components/members): generated server.ts, npm pack, an exact file list,
+      # and the CLI consumer type-checks it and bundles it through vitral.config.ts.
       # Publishes nothing: the packages are private and 0.0.0 (scripts/sdk/README.md).
       - uses: actions/setup-node@v4
         with:

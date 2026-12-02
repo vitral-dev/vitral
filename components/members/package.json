@@ -1,0 +1,35 @@
+{
+  "name": "@vitral-dev/members",
+  "private": true,
+  "version": "0.0.0",
+  "license": "MIT",
+  "description": "Vitral component: per-tenant memberships (the members table that ctx.auth.requireMember reads) and the functions that manage them.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitral-dev/vitral.git",
+    "directory": "components/members"
+  },
+  "type": "module",
+  "exports": {
+    "./component": {
+      "types": "./component.d.ts",
+      "default": "./component.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "component.js",
+    "component.d.ts",
+    "vitral.component.json",
+    "server.ts",
+    "LICENSE",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@vitral-dev/cli": "*"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test"
+  }
+}

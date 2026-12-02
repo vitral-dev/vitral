@@ -22,6 +22,7 @@ export DATABASE_URL=postgres://vitral:vitral@127.0.0.1:54329/vitral
 cargo test
 (cd client && bun test)
 (cd cli && bun install --frozen-lockfile && bun test)
+(cd components/members && bun test)   # after the cli install; starts target/debug/vitral
 ```
 
 The tests in `tests/` are the contract. A change in behaviour comes with a test that fails

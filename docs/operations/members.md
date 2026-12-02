@@ -10,6 +10,32 @@ For organizations (owner/admin/member, invitations by email, an audit trail) cop
 `scenes/orgs/orgs.ts` instead: it writes the same `members` rows (same ids, same indexes) and
 replaces this scene. The two do not load together. See `docs/operations/orgs.md`.
 
+## Installing as a component
+
+With the developer CLI and an engine in push mode, install the scene as a package instead of
+copying it:
+
+```ts
+// vitral.config.ts
+import { defineProject } from "@vitral-dev/cli/config";
+import members from "@vitral-dev/members/component";
+
+export default defineProject({ components: [members()] });
+```
+
+The package (`components/members/`) ships this same file as its server entry, generated from
+`scenes/members.ts` byte for byte, so the functions, table, indexes and rules on this page are the
+same. It deploys as the unit `members` (`GET /admin/functions` reports `unit: "members"` for its
+four functions). Its manifest lists the four function names in `legacyNames` (they keep their
+names), declares no other tables (the table is named like the namespace, `members`), and
+`conflicts: ["orgs"]`: once an `orgs` component exists, a project cannot install it together with
+this one (the deploy is refused with `component_load_error`). Today `orgs` is still copied as a
+scene (`scenes/orgs/orgs.ts`), and that copy is refused next to this component for another reason:
+it declares the `members` table, which belongs to the component. Do not also keep a copy of `members.ts` in your scenes: the app may not declare the component's
+functions or table. Copying the file into `SCENES_DIR` keeps working for now (`dir` mode has no
+components). See [components](admin.md#components) and
+[components/members/README.md](../../components/members/README.md).
+
 ## Functions
 
 | Function | What it does | Who |
@@ -124,4 +150,4 @@ with a project key (`memberAdd` with `role: "admin"` for a real user).
 - An app with another table or field name (`requireMember(…, { table, userField })`) does not use this
   scene as is.
 
-Tests: `tests/it/members.rs`.
+Tests: `tests/it/members.rs`; the component package: `components/members/test/`.
