@@ -121,10 +121,14 @@ jobs:
         run: |
           (cd cli && bun install --frozen-lockfile)
           cd components/members && bun test
-      # The Resend app (apps/resend): same CLI install; its integration test deploys it to
-      # target/debug/vitral with a project that binds onResult. It never calls the Resend API.
+      # The Resend app (apps/resend): its integration test deploys it to target/debug/vitral with a
+      # project that binds onResult. It never calls the Resend API. The CLI install is repeated here
+      # so this step does not depend on the members step above (a no-op when already installed).
       - name: Resend app (bun test)
-        run: cd apps/resend && bun test
+        working-directory: apps/resend
+        run: |
+          (cd ../../cli && bun install --frozen-lockfile)
+          bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test

@@ -193,7 +193,8 @@ describe("a successful send", () => {
     expect(call.method).toBe("POST");
     expect(call.headers.Authorization === `Bearer ${KEY}`).toBe(true);
     expect(call.headers["Content-Type"]).toBe("application/json");
-    expect(Object.keys(call.headers).sort()).toEqual(["Authorization", "Content-Type"]);
+    expect(Object.keys(call.headers).sort()).toEqual(["Authorization", "Content-Type", "User-Agent"]);
+    expect(call.headers["User-Agent"]).toBe("vitral-resend");
     expect(JSON.parse(call.body!)).toEqual({
       from: "Acme <hello@example.com>",
       to: ["ada@example.com"],
@@ -304,7 +305,7 @@ describe("arguments checked before any request", () => {
     ["a control character in idempotencyKey", { ...ARGS, idempotencyKey: "a\r\nX: 1" }, IDEMPOTENCY_ASCII],
     ["a tag name with a space", { ...ARGS, tags: [{ name: "a b", value: "ok" }] }, TAG_MESSAGE],
     ["a tag value with a dot", { ...ARGS, tags: [{ name: "category", value: "a.b" }] }, TAG_MESSAGE],
-    ["a non-ASCII tag", { ...ARGS, tags: [{ name: "category", value: "bienvenidañ" }] }, TAG_MESSAGE],
+    ["a non-ASCII tag", { ...ARGS, tags: [{ name: "category", value: "café" }] }, TAG_MESSAGE],
     ["an empty tag value", { ...ARGS, tags: [{ name: "category", value: "" }] }, TAG_MESSAGE],
     ["a 257-character tag name", { ...ARGS, tags: [{ name: "n".repeat(257), value: "ok" }] }, TAG_MESSAGE],
   ];
@@ -325,6 +326,52 @@ describe("arguments checked before any request", () => {
     const { result, fetches } = await run({ ...ARGS, to, idempotencyKey: "k".repeat(256) }, { responses: [OK] });
     expect((result as { ok: boolean }).ok).toBe(true);
     expect(JSON.parse(fetches[0]!.body!).to).toHaveLength(50);
+  });
+
+  const OPTIONAL = ["html", "text", "cc", "bcc", "replyTo", "headers", "tags", "idempotencyKey"];
+
+  test("a null optional argument counts as absent: no throw, no null in the body, no Idempotency-Key header", async () => {
+    for (const name of OPTIONAL) {
+      const { run } = await setup();
+      const args = { ...ARGS, text: "plain", [name]: null };
+      const { result, thrown, fetches, hookCalls } = await run(args, { responses: [OK] });
+      expect(thrown).toBeUndefined();
+      expect((result as { ok: boolean }).ok).toBe(true);
+      expect(fetches).toHaveLength(1);
+      const body = JSON.parse(fetches[0]!.body!) as Record<string, unknown>;
+      expect(Object.values(body)).not.toContain(null);
+      expect(Object.keys(body)).not.toContain(name === "replyTo" ? "reply_to" : name);
+      expect(Object.keys(fetches[0]!.headers)).not.toContain("Idempotency-Key");
+      expect(hookCalls).toHaveLength(1);
+    }
+  });
+
+  test("every optional argument null at once sends the required ones only", async () => {
+    const { run } = await setup();
+    // Every optional one except html, which this body needs (html or text is required).
+    const nulls = Object.fromEntries(OPTIONAL.filter((name) => name !== "html").map((name) => [name, null]));
+    const { result, thrown, fetches } = await run({ ...ARGS, ...nulls }, { responses: [OK] });
+    expect(thrown).toBeUndefined();
+    expect((result as { ok: boolean }).ok).toBe(true);
+    expect(JSON.parse(fetches[0]!.body!)).toEqual({ from: ARGS.from, to: [ARGS.to], subject: ARGS.subject, html: ARGS.html });
+  });
+
+  test("html null and text null is the usual invalid_request, not a crash", async () => {
+    const { run } = await setup();
+    const { result, thrown, fetches, hookCalls } = await run({ ...ARGS, html: null, text: null, idempotencyKey: null });
+    expect(thrown).toBeUndefined();
+    expect(fetches).toEqual([]);
+    const error = { status: 0, code: "invalid_request", message: "html or text is required" };
+    expect(result).toEqual({ ok: false, error });
+    expect(hookCalls).toEqual([{ name: HOOK, args: { requestId: "req_1", operation: "sendEmail", ok: false, error } }]);
+  });
+
+  test("a bad value still fails next to a null one", async () => {
+    const { run } = await setup();
+    const { result, thrown, fetches } = await run({ ...ARGS, idempotencyKey: null, tags: [{ name: "a b", value: "x" }] });
+    expect(thrown).toBeUndefined();
+    expect(fetches).toEqual([]);
+    expect((result as { error: { code: string } }).error.code).toBe("invalid_request");
   });
 
   test("tags of letters, digits, underscores and dashes up to 256 characters, and a key with inner spaces, are accepted", async () => {
@@ -356,7 +403,7 @@ describe("the API key", () => {
       expect(fetches).toEqual([]);
       expect(result).toEqual({
         ok: false,
-        error: { status: 0, code: "missing_api_key", message: "RESEND_API_KEY is not set (vitral env set RESEND_API_KEY)" },
+        error: { status: 0, code: "api_key_not_set", message: "RESEND_API_KEY is not set (vitral env set RESEND_API_KEY)" },
       });
       expect(hookCalls).toHaveLength(1);
       expect(hookCalls[0]!.args.ok).toBe(false);
@@ -368,7 +415,7 @@ describe("the API key", () => {
     const { run } = await setup({ env: { RESEND_API_KEY: bad } });
     const { result, fetches, hookCalls } = await run(ARGS);
     expect(fetches).toEqual([]);
-    expect((result as { error: { code: string } }).error.code).toBe("invalid_api_key");
+    expect((result as { error: { code: string } }).error.code).toBe("api_key_not_header_safe");
     expect(leaks([result, hookCalls])).toBe(false);
   });
 

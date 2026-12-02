@@ -49,7 +49,7 @@ time an action runs, so `vitral env set` takes effect without a redeploy.
 The variable is declared `secret: true` and **not** `required: true`. A required variable makes the
 whole deploy fail while it is unset, which would block `vitral dev`, preview deployments and any
 project that installs the Resend app before it has a key. A missing key is reported when an email is
-sent instead (`ok: false`, code `missing_api_key`), and it never blocks the rest of your project. The
+sent instead (`ok: false`, code `api_key_not_set`), and it never blocks the rest of your project. The
 sender domain in `from` must be verified in your Resend account.
 
 ## Actions
@@ -69,6 +69,8 @@ sender domain in `from` must be verified in your Resend account.
 | `tags` | `{ name: string, value: string }[]`, optional | Resend tags. `name` and `value` are 1 to 256 ASCII letters, digits, `_` or `-` each |
 | `idempotencyKey` | `string`, optional | 1 to 256 printable ASCII characters, with no leading or trailing space (it is sent as a header). Resend keeps a key for 24 hours. See [Retries and idempotency](#retries-and-idempotency) |
 
+An optional argument given as `null` counts as absent, like `undefined`.
+
 The action's return value is discarded by the job runner. What matters is what `onResult` receives:
 
 ```ts
@@ -83,8 +85,9 @@ The action's return value is discarded by the job runner. What matters is what `
 
 An `error` is never more than that. `status` is the HTTP status Resend answered, or `0` when no
 request was made or none was answered. `code` is Resend's error `name` (`validation_error`, …) or
-one of this app's own codes (`invalid_request`, `missing_api_key`, `invalid_api_key`,
-`unexpected_response`, `retries_exhausted`). `message` is Resend's message, cut at 500 characters. There is no
+one of this app's own codes (`invalid_request`, `api_key_not_set`, `api_key_not_header_safe`,
+`unexpected_response`, `retries_exhausted`). The two key codes always come with `status: 0`: they
+are not Resend's own `missing_api_key` and `invalid_api_key`, which arrive with Resend's 401 or 403. `message` is Resend's message, cut at 500 characters. There is no
 `type`. The error never holds the request, the headers or the key, and a message that happens to
 echo the key is rewritten with `[redacted]`.
 
@@ -94,7 +97,7 @@ echo the key is rewritten with `[redacted]`.
 |---|---|
 | email accepted (2xx with an `id`) | `onResult({ ok: true, result: { id } })` |
 | arguments break an invariant (no `html` or `text`, 0 or more than 50 recipients in `to`, an empty `from`, `subject` or `requestId`, a bad `idempotencyKey`, a bad tag) | nothing is sent. `onResult` gets `ok: false`, `status: 0`, `code: "invalid_request"` |
-| `RESEND_API_KEY` unset, empty, or not usable as a header value | nothing is sent. `ok: false`, `status: 0`, `code: "missing_api_key"` or `"invalid_api_key"`. No throw, no retry loop |
+| `RESEND_API_KEY` unset, empty, or not usable as a header value | nothing is sent. `ok: false`, `status: 0`, `code: "api_key_not_set"` or `"api_key_not_header_safe"`. No throw, no retry loop |
 | a 4xx other than 429 (bad request, bad key, unverified domain, an idempotency conflict: `invalid_idempotent_request` when the body changed, `concurrent_idempotent_requests`…) | no throw: a retry cannot fix it. `ok: false` with Resend's `status`, `code` and `message` |
 | 2xx without an email id | `ok: false`, `code: "unexpected_response"` |
 | HTTP 429, any 5xx, or no answer (network failure, timeout) | the action **throws**, so the job retries with backoff, except on the last attempt (below) |
@@ -199,6 +202,11 @@ first request with that key is still running. Both are reported as `ok: false`: 
 409 step and would replay it, so retrying the job cannot change the answer. The key is stable
 across retries of one job.
 
+Read `concurrent_idempotent_requests` as "the email **may have been sent**", not "it failed". It can
+happen inside a single job: if attempt 0 times out after 30 s while Resend is still processing the
+request, attempt 1 sends the same key and gets this 409. Check the email's status in Resend before
+sending it again.
+
 A 429 or 5xx answer is not kept as a finished step when the action then throws, so the retry really
 calls Resend again. Backoff between the 4 attempts is 5 s, 10 s, then 20 s (the engine's job retry).
 After the last one, see [The last attempt](#the-last-attempt). A 429 for a quota that does not
@@ -244,12 +252,13 @@ function logs.
 
 ```
 apps/resend/
-  server.ts            the entry the CLI bundles; it only imports the action files
+  server.ts              the entry the CLI bundles; it only imports the action files
   actions/send-email.ts  resend:sendEmail
-  lib/                 shared code: api.ts (the HTTP call), errors.ts, report.ts (onResult),
-                       attempts.ts (LAST_ATTEMPT), types.ts
+  lib/                   shared code: api.ts (the HTTP call), errors.ts, report.ts (onResult),
+                         attempts.ts (LAST_ATTEMPT), types.ts
   vitral.component.json  the manifest (name, the RESEND_API_KEY secret, the onResult hook)
-  component.js, component.d.ts   the factory `resend()` and its types
+  component.js           the factory `resend()`
+  component.d.ts         its types (ResendAppOptions)
 ```
 
 One file per action, named after it in kebab case (`sendEmail` is `send-email.ts`). The relative

@@ -14,6 +14,26 @@ const TAG_PART = /^[A-Za-z0-9_-]{1,256}$/;
 
 const recipients = v.union(v.string(), v.array(v.string()));
 
+/**
+ * The action's arguments as the engine hands them over. The engine accepts `null` for any
+ * `v.optional(...)` argument, and nothing strips it between `ctx.scheduler.runAt` and the handler.
+ */
+interface SendEmailInput {
+  requestId: string;
+  from: string;
+  to: string | string[];
+  subject: string;
+  html?: string | null | undefined;
+  text?: string | null | undefined;
+  cc?: string | string[] | null | undefined;
+  bcc?: string | string[] | null | undefined;
+  replyTo?: string | string[] | null | undefined;
+  headers?: Record<string, string> | null | undefined;
+  tags?: { name: string; value: string }[] | null | undefined;
+  idempotencyKey?: string | null | undefined;
+}
+
+/** The arguments with every `null` treated as absent, as the rest of this file expects them. */
 interface SendEmailArgs {
   requestId: string;
   from: string;
@@ -29,6 +49,15 @@ interface SendEmailArgs {
   idempotencyKey?: string | undefined;
 }
 
+/** `null` means "not given", like `undefined`: dropped once, here, before anything reads a field. */
+function withoutNulls(input: SendEmailInput): SendEmailArgs {
+  const args: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(input)) {
+    if (value !== null) args[name] = value;
+  }
+  return args as unknown as SendEmailArgs;
+}
+
 function list(value: string | string[]): string[] {
   return typeof value === "string" ? [value] : value;
 }
@@ -42,6 +71,7 @@ function invalid(args: SendEmailArgs): string | undefined {
   if (!nonEmpty(args.requestId)) return "requestId must not be empty";
   if (!nonEmpty(args.from)) return "from must not be empty";
   if (!nonEmpty(args.subject)) return "subject must not be empty";
+  if (typeof args.to !== "string" && !Array.isArray(args.to)) return "to is required";
   const to = list(args.to);
   if (to.length < 1 || to.length > MAX_TO) return `to must have 1 to ${MAX_TO} recipients`;
   if (!to.every(nonEmpty)) return "to must not hold an empty address";
@@ -92,7 +122,8 @@ internalAction("resend:sendEmail", {
     tags: v.optional(v.array(v.object({ name: v.string(), value: v.string() }))),
     idempotencyKey: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, input) => {
+    const args = withoutNulls(input);
     const bad = invalid(args);
     const sent = bad !== undefined ? resendFail(0, "invalid_request", bad) : await resendPost(ctx, "/emails", bodyOf(args), args.idempotencyKey);
     return await resendFinish(ctx, args.requestId, "sendEmail", sent);

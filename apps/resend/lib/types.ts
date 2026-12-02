@@ -7,7 +7,7 @@ export interface ResendError {
   status: number;
   /**
    * Resend's error `name` (`validation_error`, …) or one of this app's own codes: `invalid_request`,
-   * `missing_api_key`, `invalid_api_key`, `unexpected_response`, `retries_exhausted`.
+   * `api_key_not_set`, `api_key_not_header_safe`, `unexpected_response`, `retries_exhausted`.
    */
   code?: string;
   message: string;

@@ -9,7 +9,9 @@ import type { ResendOutcome, ResendTransient } from "./types";
 /** The official API host. Not configurable. */
 const API = "https://api.resend.com";
 
-const HEADER_VALUE = /^[\x21-\x7e]+$/;
+const USER_AGENT = "vitral-resend";
+
+const HEADER_VALUE =/^[\x21-\x7e]+$/;
 
 /**
  * POSTs `body` to `path` and reads the answer of an action that creates something with an `id`:
@@ -26,14 +28,18 @@ export async function resendPost(
 ): Promise<ResendOutcome<{ id: string }> | ResendTransient> {
   const key = process.env.RESEND_API_KEY;
   if (key === undefined || key === "") {
-    return resendFail(0, "missing_api_key", "RESEND_API_KEY is not set (vitral env set RESEND_API_KEY)");
+    return resendFail(0, "api_key_not_set", "RESEND_API_KEY is not set (vitral env set RESEND_API_KEY)");
   }
   if (!HEADER_VALUE.test(key)) {
-    return resendFail(0, "invalid_api_key", "RESEND_API_KEY holds characters that cannot be sent in a header");
+    return resendFail(0, "api_key_not_header_safe", "RESEND_API_KEY holds characters that cannot be sent in a header");
   }
+  // These two codes are the app's own and always come with `status: 0`: Resend's own error names
+  // for a bad key (`missing_api_key`, `invalid_api_key`, HTTP 401/403) arrive with its HTTP status.
   const headers: Record<string, string> = {
     Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
+    // Resend may refuse a request without a User-Agent, and the engine's fetch sends none.
+    "User-Agent": USER_AGENT,
   };
   if (idempotencyKey !== undefined) headers["Idempotency-Key"] = idempotencyKey;
   let res: FetchResult;
