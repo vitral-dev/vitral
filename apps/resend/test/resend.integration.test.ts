@@ -247,7 +247,8 @@ describe("@vitral-dev/resend as an app", () => {
     expect(created.status).toBe(201);
     const key = created.body.key as string;
     const called = await request("POST", `${server.httpUrl}/api/action`, key, { path: "resend:sendEmail", args: {}, format: "json" });
-    expect(called.status).toBe(400);
+    // An internal function does not exist for a client.
+    expect(called.status).toBe(404);
     const mutation = await request("POST", `${server.httpUrl}/api/mutation`, key, { path: "resend:sendEmail", args: {}, format: "json" });
     expect(mutation.status).not.toBe(200);
   }, 60_000);

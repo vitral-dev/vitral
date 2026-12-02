@@ -69,7 +69,10 @@ pub async fn run_keyed(
             return Err(CallFail::caller("is not a query"));
         }
         registry::validate_args(&func.args, args).map_err(CallFail::caller)?;
-        script::Check { expected: crate::access::expected_policy(func), ..Default::default() }
+        script::Check {
+            expected: crate::access::expected_policy(func),
+            ..Default::default()
+        }
     };
     let mut unnumbered = 0u32;
     let mut attempt = 0u32;
@@ -234,7 +237,11 @@ pub async fn gate_check(
             .flatten();
         (crate::access::expected_policy(func), policy)
     };
-    let check = script::Check { expected, gate_only: true, policy };
+    let check = script::Check {
+        expected,
+        gate_only: true,
+        policy,
+    };
     let mut attempt = 0u32;
     loop {
         attempt += 1;

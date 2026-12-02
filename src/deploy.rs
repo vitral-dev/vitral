@@ -964,6 +964,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_node_module_travels_as_js_and_is_stored_as_hash_and_actions() {
+        let request = json!([{ "name": "app", "js": "//", "node": { "js": "export const a = 1;" } }]);
+        let mut units = Units::parse(&request).unwrap();
+        let node = units.node().unwrap();
+        assert_eq!(node.hash, sha256_hex("export const a = 1;"));
+        assert_eq!(node.source, "export const a = 1;");
+        assert!(node.actions.is_empty(), "what the client says about exports is not read");
+        // The bundle hash covers the module, not what the worker says about it.
+        let before = units.sha256();
+        assert_ne!(before, Units::app("//").sha256());
+        units.node_mut().unwrap().actions.push(NodeAction {
+            name: "a".into(),
+            args: json!({}),
+            returns: None,
+            access: Some(json!("user")),
+        });
+        assert_eq!(units.sha256(), before);
+        // The stored form has no module: `latest` reads it back by hash.
+        let stored = units.to_json();
+        assert!(stored[0]["node"].get("js").is_none(), "{stored}");
+        let back = Units::parse_stored(&stored).unwrap();
+        let node = back.node().unwrap();
+        assert_eq!((node.hash.as_str(), node.source.as_str()), (units.node().unwrap().hash.as_str(), ""));
+        assert_eq!(node.actions, units.node().unwrap().actions);
+        assert_eq!(back.sha256().len(), 64);
+    }
+
+    #[test]
+    fn a_node_module_is_checked_when_the_units_are_read() {
+        let bad = |node: Value| Units::parse(&json!([{ "name": "app", "js": "", "node": node }])).unwrap_err().message;
+        assert!(bad(json!("x")).contains("object"));
+        assert!(bad(json!({})).contains("\"js\""));
+        assert!(bad(json!({ "js": "" })).contains("non-empty"));
+        assert!(bad(json!({ "js": "a\u{0}b" })).contains("NUL"));
+        assert!(bad(json!({ "js": "x".repeat(MAX_NODE_BYTES + 1) })).contains("too large"));
+        // A request does not get to say what the module exports, and a stored row needs it.
+        assert!(Units::parse_stored(&json!([{ "name": "app", "js": "", "node": { "js": "x" } }])).is_err());
+        // Only the app unit has one.
+        let component = json!([
+            { "name": "app", "js": "" },
+            { "name": "orgs", "js": "", "node": { "js": "x" }, "manifest": {} },
+        ]);
+        assert!(Units::parse(&component).unwrap_err().message.contains("only the \"app\" unit"));
+    }
+
+    #[test]
+    fn the_node_refusal_has_its_own_code_and_is_not_a_failed_attempt() {
+        let err = DeployError::NodeUnavailable("node_runtime_unavailable: off".into());
+        assert_eq!(err.code(), "node_runtime_unavailable");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert!(!err.is_attempt());
+    }
+
+    #[test]
     fn source_parses_dir_by_default_and_push_on_request() {
         assert_eq!(ScenesSource::parse("").unwrap(), ScenesSource::Dir);
         assert_eq!(ScenesSource::parse("dir").unwrap(), ScenesSource::Dir);

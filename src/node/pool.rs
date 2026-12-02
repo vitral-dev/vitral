@@ -192,18 +192,26 @@ impl NodePool {
     /// What the module of `unit` exports (a deploy asks, to register its actions). It runs on a
     /// worker of its own, started for this and dropped (killed) after: the module's top-level code
     /// runs here, so a worker that served it is not kept for calls. Takes a slot like a call.
-    pub async fn analyze(&self, unit: &Artifact, deadline: Instant) -> Result<Vec<Declared>, NodeError> {
+    pub async fn analyze(
+        &self,
+        unit: &Artifact,
+        deadline: Instant,
+    ) -> Result<Vec<Declared>, NodeError> {
         let _permit = match timeout_at(deadline, self.slots.clone().acquire_owned()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return Err(NodeError::Unavailable("the node pool is closed".into())),
             Err(_) => return Err(NodeError::Busy),
         };
-        let mut worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg)).await.map_err(|_| NodeError::Busy)??;
+        let mut worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg))
+            .await
+            .map_err(|_| NodeError::Busy)??;
         self.spawned.fetch_add(1, Ordering::Relaxed);
         timeout_at(deadline, worker.load(&unit.source, &unit.hash))
             .await
             .map_err(|_| NodeError::Busy)??;
-        timeout_at(deadline, worker.analyze()).await.map_err(|_| NodeError::Timeout)?
+        timeout_at(deadline, worker.analyze())
+            .await
+            .map_err(|_| NodeError::Timeout)?
     }
 
     /// Runs action `name` of `unit` on a warm worker, or on a new one. `deadline` covers the wait
@@ -313,6 +321,47 @@ mod tests {
 
     fn soon(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[tokio::test]
+    async fn analyze_reads_the_exports_on_a_worker_that_is_not_kept() {
+        if !have_node() {
+            return;
+        }
+        let p = pool(1);
+        let unit = Artifact {
+            hash: "analyzed".into(),
+            source: r#"
+                export const a = { args: { n: { t: "number" } }, access: "user", handler: () => 1 };
+                export const b = { handler: () => 2 };
+                export const nope = 3;
+            "#
+            .into(),
+        };
+        let mut found = p.analyze(&unit, soon(20_000)).await.unwrap();
+        found.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].name.as_str(), &found[0].access, &found[0].args),
+            ("a", &json!("user"), &json!({"n": {"t": "number"}}))
+        );
+        assert_eq!(
+            (found[1].name.as_str(), &found[1].access, &found[1].args),
+            ("b", &Value::Null, &json!({}))
+        );
+        assert_eq!(
+            p.idle(),
+            0,
+            "the worker that ran the module's top level is not reused"
+        );
+        let bad = Artifact {
+            hash: "bad".into(),
+            source: "export const = ;".into(),
+        };
+        assert!(matches!(
+            p.analyze(&bad, soon(20_000)).await,
+            Err(NodeError::Load(_))
+        ));
     }
 
     fn unit(hash: &str, source: &str) -> Artifact {

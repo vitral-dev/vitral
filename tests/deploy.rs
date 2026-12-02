@@ -1544,3 +1544,141 @@ async fn a_restarted_push_engine_boots_the_stored_component_list() {
     engine.pool().close().await;
     server.shutdown().await;
 }
+
+// ---- "use node" modules ----
+
+/// What a bundled `"use node"` file exports: `args`, `returns` and `access` are the declarations
+/// the engine reads from the worker.
+const NODE_MODULE: &str = r#"
+export const greet = {
+  args: { tenantId: { t: "string" }, name: { t: "string" } },
+  access: "server",
+  returns: { t: "object", fields: { greeting: { t: "string" } } },
+  handler: async (ctx, args) => ({ greeting: `hello ${args.name}` }),
+};
+export const badReturn = {
+  args: {},
+  access: "project",
+  returns: { t: "object", fields: { n: { t: "number" } } },
+  handler: async () => ({ n: "not a number" }),
+};
+export const notAnAction = 42;
+"#;
+
+fn node_body(module: &str) -> Value {
+    json!({ "units": [{ "name": "app", "js": NOTES_V1, "node": { "js": module } }] })
+}
+
+/// A spawn-unsafe runtime, or `None` (and a note) where `node` is not on `PATH`.
+fn node_runtime() -> Option<vitral::node::runtime::NodeRuntime> {
+    use vitral::node::config::{Egress, Mode, NodeConfig};
+    if vitral::node::resolve::resolve_node_from_env(None).is_err() {
+        eprintln!("skipping: `node` is not on PATH");
+        return None;
+    }
+    Some(vitral::node::runtime::NodeRuntime::from_config(&NodeConfig {
+        mode: Mode::SpawnUnsafe,
+        workers: 2,
+        egress: Egress::Guarded,
+        node_bin: None,
+    }))
+}
+
+#[tokio::test]
+async fn a_node_module_is_refused_when_node_is_off() {
+    init();
+    let dir = TempDir::new("node-off");
+    let server = TestServer::start_push(&dir.0, false).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &node_body(NODE_MODULE)).await;
+    assert_eq!(status, 409, "{out}");
+    assert_eq!(out["code"], "node_runtime_unavailable", "{out}");
+    assert!(out["error"].as_str().unwrap().contains("VITRAL_NODE"), "{out}");
+    // Nothing changed: no bundle, no functions, no stored module.
+    assert!(stored_bundles(&server).await.is_empty());
+    assert!(names(&functions(&server).await).is_empty());
+    let modules: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM node_artifacts")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    assert_eq!(modules, 0);
+    // The dry run is refused the same way, and a deploy without a module is not affected.
+    let (status, out) = post_admin(&server, "codegen", &node_body(NODE_MODULE)).await;
+    assert_eq!((status, out["code"].as_str()), (409, Some("node_runtime_unavailable")), "{out}");
+    let (status, out) = deploy(&server, NOTES_V1).await;
+    assert_eq!(status, 200, "{out}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn node_actions_are_registered_gated_run_and_kept_across_a_restart_without_node() {
+    init();
+    let Some(node) = node_runtime() else { return };
+    let dir = TempDir::new("node-actions");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &node_body(NODE_MODULE)).await;
+    assert_eq!(status, 200, "{out}");
+
+    // The exports of the module are registered as public actions of the Node runtime; what is not
+    // an action is not.
+    let listed = functions(&server).await;
+    let mine = |name: &str| listed["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned();
+    let greet = mine("greet").expect("greet is registered");
+    assert_eq!(
+        (greet["kind"].as_str(), greet["runtime"].as_str(), greet["visibility"].as_str(), greet["access"].as_str()),
+        (Some("action"), Some("node"), Some("public"), Some("server"))
+    );
+    assert_eq!(mine("listNotes").unwrap()["runtime"], "strict");
+    assert!(mine("notAnAction").is_none());
+    // The module is stored once, by hash, and the bundle refers to it.
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT sha256 FROM node_artifacts").fetch_all(server.pool()).await.unwrap();
+    assert_eq!(stored, vec![sha256_hex(NODE_MODULE)]);
+
+    let project = Principal::Server(None);
+    let args = json!({ "tenantId": "A", "name": "Ada" });
+    // The gate runs before the handler, on the Node tier too: its own tenant passes, another does not.
+    let (out, _) = server.engine.action_logged("greet", &args, &Principal::Server(Some("A".into()))).await;
+    assert_eq!(out.map_err(|e| e.into_message()).unwrap(), json!({ "greeting": "hello Ada" }));
+    let (out, _) = server.engine.action_logged("greet", &args, &Principal::Server(Some("B".into()))).await;
+    assert_eq!(out.map_err(|e| e.into_message()).unwrap_err(), "no access");
+    // `returns` is checked on the result, and the arguments before anything runs.
+    let (out, _) = server.engine.action_logged("badReturn", &json!({}), &project).await;
+    assert!(out.map_err(|e| e.into_message()).unwrap_err().starts_with("returns"));
+    let (out, _) = server.engine.action_logged("greet", &json!({ "tenantId": "A" }), &project).await;
+    assert!(out.is_err());
+
+    // A restart without Node (this process has no `VITRAL_NODE`) still boots the stored bundle and
+    // registers the actions; a call says what is missing.
+    server.engine.request_shutdown();
+    let again = server.boot_again(&dir.0, vitral::access::Mode::Enforce, ScenesSource::Push).await.unwrap();
+    assert_eq!(again.registry_snapshot().get("greet").map(|f| f.tier), Some(vitral::registry::Tier::Node));
+    let (out, _) = again.action_logged("greet", &args, &project).await;
+    let err = out.unwrap_err();
+    assert!(err.is_engine());
+    assert!(err.message().starts_with("node_runtime_unavailable: "), "{}", err.message());
+    again.request_shutdown();
+    again.pool().close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_node_module_that_does_not_load_or_clashes_is_refused_without_changes() {
+    init();
+    let Some(node) = node_runtime() else { return };
+    let dir = TempDir::new("node-bad");
+    let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
+    let (status, out) = post_admin(&server, "deploy", &node_body("export const = ;")).await;
+    assert_eq!((status, out["code"].as_str()), (400, Some("invalid_bundle")), "{out}");
+    // A name a scene already uses.
+    let clash = r#"export const listNotes = { args: {}, access: "user", handler: async () => 1 };"#;
+    let (status, out) = post_admin(&server, "deploy", &node_body(clash)).await;
+    assert_eq!((status, out["code"].as_str()), (400, Some("invalid_bundle")), "{out}");
+    assert!(out["error"].as_str().unwrap().contains("listNotes"), "{out}");
+    // `custom` has no way to check the caller in a Node action.
+    let custom = r#"export const mine = { args: {}, access: { custom: "the handler checks it" }, handler: async () => 1 };"#;
+    let (status, out) = post_admin(&server, "deploy", &node_body(custom)).await;
+    assert_eq!(status, 400, "{out}");
+    assert!(out["error"].as_str().unwrap().contains("custom"), "{out}");
+    assert!(stored_bundles(&server).await.is_empty());
+    server.shutdown().await;
+}

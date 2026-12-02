@@ -10,7 +10,13 @@
 //
 // npm packages (bare specifiers, including `node:*`) are not bundled yet: they fail here, before
 // anything is sent, naming the specifier and the file. No source maps either.
-import { existsSync, readdirSync, statSync } from "node:fs";
+//
+// A top-level file whose first statement is `"use node"` is not part of that script. Its actions run
+// in a Node.js process, so the files that carry the directive are bundled apart, for `platform: "node"`
+// as one ES module (`Bundle.node`): npm packages are bundled in and `node:*` stays external. A strict
+// file cannot import a `"use node"` file (calls across tiers go through the engine by name): that is
+// an error with the importing file and line.
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { Message, Plugin } from "esbuild";
@@ -19,6 +25,15 @@ import { OPTIONS_GLOBAL } from "./options.ts";
 
 /** Largest bundle the engine accepts (`deploy::MAX_BUNDLE_BYTES`), in bytes of JS. */
 export const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
+
+/** Largest `"use node"` module the engine accepts (`deploy::MAX_NODE_BYTES`), in bytes of JS. */
+export const MAX_NODE_BYTES = 4 * 1024 * 1024;
+
+const NODE_ENTRY_NAME = "<vitral-node-entry>";
+
+/** An ES module that has no `require` of its own needs one for the CommonJS packages bundled into it. */
+const REQUIRE_SHIM =
+  'import { createRequire as __vitralCreateRequire } from "node:module"; const require = __vitralCreateRequire(import.meta.url);';
 
 export const ENTRY_NAME = "<vitral-scenes-entry>";
 
@@ -42,13 +57,51 @@ export class BundleError extends Error {
   }
 }
 
+export interface NodeBundle {
+  /** One ES module: the `"use node"` files' exports are the actions. */
+  js: string;
+  bytes: number;
+  /** Absolute paths of the `"use node"` files. */
+  entries: string[];
+}
+
 export interface Bundle {
   js: string;
   bytes: number;
-  /** Absolute paths of the top-level entry files, in load order. */
+  /** Absolute paths of the top-level entry files of the script, in load order. */
   entries: string[];
   /** Absolute paths of every source file in the bundle (entries and what they import). */
   inputs: string[];
+  /** The `"use node"` files, bundled apart. Absent when there are none. */
+  node?: NodeBundle;
+}
+
+/**
+ * Does the first statement of `source` read `"use node"`? Whitespace and comments may come before it.
+ * A text check, like the engine's lint: it does not parse the file.
+ */
+export function hasNodeDirective(source: string): boolean {
+  let rest = source.replace(/^﻿/, "");
+  for (;;) {
+    rest = rest.replace(/^\s+/, "");
+    if (rest.startsWith("//")) {
+      const end = rest.indexOf("\n");
+      rest = end < 0 ? "" : rest.slice(end + 1);
+    } else if (rest.startsWith("/*")) {
+      const end = rest.indexOf("*/");
+      if (end < 0) return false;
+      rest = rest.slice(end + 2);
+    } else break;
+  }
+  return /^(["'])use node\1\s*(;|\r?\n|$)/.test(rest);
+}
+
+function isNodeFile(file: string): boolean {
+  try {
+    return statSync(file).isFile() && hasNodeDirective(readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
 }
 
 /** The top-level `*.ts` files of `dir` except `*.d.ts`, sorted like the engine sorts them. */
@@ -93,6 +146,50 @@ const localOnly: Plugin = {
   },
 };
 
+/**
+ * A file of the script cannot import a `"use node"` file: that code would load in every strict
+ * isolate, and the Node action is not reachable from there anyway. The error names the importing
+ * file and the line of the import.
+ */
+function noNodeImports(cwd: string): Plugin {
+  return {
+    name: "vitral-no-node-imports",
+    setup(build) {
+      build.onResolve({ filter: /.*/ }, async (args) => {
+        if (args.kind === "entry-point" || args.pluginData?.vitralProbe === true || !isLocal(args.path)) {
+          return undefined;
+        }
+        // Where the specifier points, through esbuild's own resolution (extensions, index files).
+        const found = await build.resolve(args.path, {
+          kind: args.kind,
+          importer: args.importer,
+          resolveDir: args.resolveDir,
+          pluginData: { vitralProbe: true },
+        });
+        if (found.errors.length > 0 || found.external || !isNodeFile(found.path)) return undefined;
+        const text = existsSync(args.importer) ? readFileSync(args.importer, "utf8") : "";
+        const lines = text.split("\n");
+        const quoted = [`"${args.path}"`, `'${args.path}'`];
+        const at = lines.findIndex((line) => quoted.some((q) => line.includes(q)));
+        const lineText = at < 0 ? "" : (lines[at] ?? "").replace(/\r$/, "");
+        const column = at < 0 ? 0 : Math.max(0, ...quoted.map((q) => lineText.indexOf(q)));
+        return {
+          errors: [
+            {
+              text:
+                `${relative(cwd, found.path)} starts with "use node": a file without that directive cannot import it. ` +
+                "Call its actions by name with ctx.runAction.",
+              ...(at < 0
+                ? {}
+                : { location: { file: relative(cwd, args.importer), line: at + 1, column, length: args.path.length + 2, lineText } }),
+            },
+          ],
+        };
+      });
+    },
+  };
+}
+
 function toMessage(message: Message): BundleMessage {
   const out: BundleMessage = { text: message.text };
   if (message.location) {
@@ -127,6 +224,7 @@ async function bundleFiles(
   cwd: string,
   label: string,
   define?: Record<string, string>,
+  extraPlugins: Plugin[] = [],
 ): Promise<Bundle> {
   const contents = entries
     .map((file) => `import ${JSON.stringify(`./${relative(dir, file).split("\\").join("/")}`)};`)
@@ -148,7 +246,7 @@ async function bundleFiles(
       legalComments: "none",
       charset: "utf8",
       logLevel: "silent",
-      plugins: [localOnly],
+      plugins: [localOnly, ...extraPlugins],
       ...(define === undefined ? {} : { define }),
     });
   } catch (err) {
@@ -175,10 +273,68 @@ async function bundleFiles(
   return { js, bytes, entries, inputs };
 }
 
-/** Bundles the scenes of `scenesDir` into one script (the `app` unit). Throws `BundleError`. */
+/**
+ * Bundles the `"use node"` files into one ES module for Node: every npm package is bundled in and
+ * the `node:*` built-ins stay external. The module's exports are the actions. Throws `BundleError`.
+ */
+async function bundleNode(entries: string[], dir: string, cwd: string): Promise<{ node: NodeBundle; inputs: string[] }> {
+  const contents = entries
+    .map((file) => `export * from ${JSON.stringify(`./${relative(dir, file).split("\\").join("/")}`)};`)
+    .join("\n");
+  const esbuild = await import("esbuild");
+  let result: Awaited<ReturnType<typeof esbuild.build<{ write: false; metafile: true }>>>;
+  try {
+    result = await esbuild.build({
+      stdin: { contents, resolveDir: dir, sourcefile: NODE_ENTRY_NAME, loader: "ts" },
+      absWorkingDir: cwd,
+      bundle: true,
+      write: false,
+      metafile: true,
+      format: "esm",
+      platform: "node",
+      target: "node22",
+      sourcemap: false,
+      legalComments: "none",
+      charset: "utf8",
+      logLevel: "silent",
+      banner: { js: REQUIRE_SHIM },
+    });
+  } catch (err) {
+    const failure = err as { errors?: Message[] };
+    if (Array.isArray(failure.errors) && failure.errors.length > 0) {
+      const messages = failure.errors.map(toMessage);
+      throw new BundleError(`"use node" bundling failed with ${messages.length} error(s)`, messages);
+    }
+    throw new BundleError(`"use node" bundling failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const output = result.outputFiles[0];
+  if (output === undefined) throw new BundleError('"use node" bundling produced no output');
+  const bytes = Buffer.byteLength(output.text, "utf8");
+  if (bytes > MAX_NODE_BYTES) {
+    throw new BundleError(
+      `"use node" bundle too large: ${bytes} bytes (the engine accepts up to ${MAX_NODE_BYTES} bytes of JS)`,
+    );
+  }
+  // The packages bundled in are not the project's sources: watch and lint look at those only.
+  const inputs = Object.keys(result.metafile.inputs)
+    .filter((path) => !path.includes(NODE_ENTRY_NAME) && !path.split(/[\\/]/).includes("node_modules"))
+    .map((path) => resolve(cwd, path));
+  return { node: { js: output.text, bytes, entries }, inputs };
+}
+
+/**
+ * Bundles the scenes of `scenesDir`: the files without a `"use node"` directive into one script (the
+ * `app` unit) and the ones with it into a Node module (`Bundle.node`). Throws `BundleError`.
+ */
 export async function bundleScenes(scenesDir: string, cwd: string = process.cwd()): Promise<Bundle> {
   const dir = resolve(cwd, scenesDir);
-  return bundleFiles(sceneEntries(dir), dir, cwd, "");
+  const all = sceneEntries(dir);
+  const nodeEntries = all.filter(isNodeFile);
+  const strictEntries = all.filter((file) => !nodeEntries.includes(file));
+  const strict = await bundleFiles(strictEntries, dir, cwd, "", undefined, [noNodeImports(cwd)]);
+  if (nodeEntries.length === 0) return strict;
+  const { node, inputs } = await bundleNode(nodeEntries, dir, cwd);
+  return { ...strict, inputs: [...new Set([...strict.inputs, ...inputs])], node };
 }
 
 /**

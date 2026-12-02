@@ -40,13 +40,19 @@ impl NodeRuntime {
             Mode::Sidecar => "VITRAL_NODE=sidecar is not implemented yet",
             Mode::SpawnUnsafe => "",
         };
-        Self { pool: NodePool::from_config(cfg), reason, module: RwLock::new(None) }
+        Self {
+            pool: NodePool::from_config(cfg),
+            reason,
+            module: RwLock::new(None),
+        }
     }
 
     /// `VITRAL_NODE*` from the environment. A value that is set and wrong is an error: the engine
     /// does not start with a Node configuration it cannot honor.
     pub fn from_env() -> Result<Self, String> {
-        NodeConfig::from_env().map(|cfg| Self::from_config(&cfg)).map_err(|err| err.to_string())
+        NodeConfig::from_env()
+            .map(|cfg| Self::from_config(&cfg))
+            .map_err(|err| err.to_string())
     }
 
     pub fn pool(&self) -> Option<&NodePool> {
@@ -63,7 +69,10 @@ impl NodeRuntime {
     }
 
     pub fn module(&self) -> Option<Arc<Artifact>> {
-        self.module.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.module
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn install(&self, module: Option<Arc<Artifact>>) {
@@ -80,7 +89,10 @@ mod tests {
         let rt = NodeRuntime::off();
         assert!(rt.pool().is_none());
         let message = rt.unavailable();
-        assert!(message.starts_with("node_runtime_unavailable: "), "{message}");
+        assert!(
+            message.starts_with("node_runtime_unavailable: "),
+            "{message}"
+        );
         assert!(message.contains("VITRAL_NODE is not set"), "{message}");
         assert!(rt.module().is_none());
     }
@@ -101,7 +113,10 @@ mod tests {
     #[test]
     fn the_module_is_swapped() {
         let rt = NodeRuntime::off();
-        rt.install(Some(Arc::new(Artifact { hash: "h".into(), source: "s".into() })));
+        rt.install(Some(Arc::new(Artifact {
+            hash: "h".into(),
+            source: "s".into(),
+        })));
         assert_eq!(rt.module().unwrap().hash, "h");
         rt.install(None);
         assert!(rt.module().is_none());

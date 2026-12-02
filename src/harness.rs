@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::db;
-use crate::server;
 use crate::node::runtime::NodeRuntime;
+use crate::server;
 use crate::subscribe::Engine;
 
 pub struct TestServer {
@@ -55,8 +55,15 @@ impl TestServer {
 
     /// Push mode with the Node tier configured (never read from the environment).
     pub async fn start_node(dir: &Path, worker: bool, node: NodeRuntime) -> Result<Self, String> {
-        Self::start_inner(dir, worker, crate::access::Mode::Enforce, crate::deploy::ScenesSource::Push, None, node)
-            .await
+        Self::start_inner(
+            dir,
+            worker,
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Push,
+            None,
+            node,
+        )
+        .await
     }
 
     /// Starts with the external-writes capture configured (never read from the environment). The
@@ -115,7 +122,17 @@ impl TestServer {
         };
         let booted = match ext {
             Ok(ext) => {
-                Engine::boot_with_node(pool, dir, worker, file_root.clone(), access, source, ext, node).await
+                Engine::boot_with_node(
+                    pool,
+                    dir,
+                    worker,
+                    file_root.clone(),
+                    access,
+                    source,
+                    ext,
+                    node,
+                )
+                .await
             }
             Err(err) => Err(err),
         };

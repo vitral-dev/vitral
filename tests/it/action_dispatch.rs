@@ -27,7 +27,8 @@ async fn post(server: &TestServer, key: Option<&str>, body: Value) -> (u16, Valu
     }
     let res = req.send().await.unwrap();
     let status = res.status().as_u16();
-    (status, serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null))
+    let text = res.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 
 fn call(path: &str, args: Value) -> Value {
@@ -41,54 +42,69 @@ fn message(body: &Value) -> &str {
 #[tokio::test]
 async fn a_client_runs_a_public_action_after_its_access_gate() {
     // `warn`: the fixture has an action without `access`, which `enforce` would not start.
-    let server = TestServer::start_with(&dir(), false, Mode::Warn).await.unwrap();
+    let server = TestServer::start_with(&dir(), false, Mode::Warn)
+        .await
+        .unwrap();
     let project = apikeys::create(server.pool(), "project").await.unwrap();
-    let scoped = apikeys::create_scoped(server.pool(), "scoped", Some("A")).await.unwrap();
+    let scoped = apikeys::create_scoped(server.pool(), "scoped", Some("A"))
+        .await
+        .unwrap();
+    let project = project.plaintext.as_str();
+    let scoped = scoped.plaintext.as_str();
+    let hi = || call("whoAmI", json!({ "text": "hi" }));
 
     // The handler runs as its caller and its value comes back, checked against `returns`. An action
     // is not a transaction: there is no `commit`.
-    let (status, body) = post(&server, Some(&project.plaintext), call("whoAmI", json!({ "text": "hi" }))).await;
+    let (status, body) = post(&server, Some(project), hi()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["status"], "success");
     assert_eq!(body["value"], json!({ "text": "hi", "kind": "server" }));
     assert!(body.get("commit").is_none(), "{body}");
 
     // `access: "project"`: a key scoped to a tenant does not pass, and the handler does not run.
-    let (status, body) = post(&server, Some(&scoped.plaintext), call("whoAmI", json!({ "text": "hi" }))).await;
+    let (status, body) = post(&server, Some(scoped), hi()).await;
     assert_eq!((status, message(&body)), (400, "no access"), "{body}");
 
     // `access: "server"` with a tenant: its own tenant passes, another one does not.
-    let (status, body) = post(&server, Some(&scoped.plaintext), call("tenantEcho", json!({ "tenantId": "A" }))).await;
+    let own = call("tenantEcho", json!({ "tenantId": "A" }));
+    let (status, body) = post(&server, Some(scoped), own).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["value"], json!({ "tenantId": "A" }));
-    let (status, body) = post(&server, Some(&scoped.plaintext), call("tenantEcho", json!({ "tenantId": "B" }))).await;
+    let other = call("tenantEcho", json!({ "tenantId": "B" }));
+    let (status, body) = post(&server, Some(scoped), other).await;
     assert_eq!((status, message(&body)), (400, "no access"), "{body}");
 
     // The credential comes first, as for queries and mutations.
-    let (status, _) = post(&server, None, call("whoAmI", json!({ "text": "hi" }))).await;
+    let (status, _) = post(&server, None, hi()).await;
     assert_eq!(status, 401);
 
     // `returns` is enforced, and an error the handler throws is the caller's.
-    let (status, body) = post(&server, Some(&project.plaintext), call("badReturn", json!({}))).await;
+    let (status, body) = post(&server, Some(project), call("badReturn", json!({}))).await;
     assert_eq!(status, 400, "{body}");
     assert!(message(&body).contains("returns"), "{body}");
-    let (status, body) = post(&server, Some(&project.plaintext), call("failing", json!({}))).await;
+    let (status, body) = post(&server, Some(project), call("failing", json!({}))).await;
     assert_eq!(status, 400, "{body}");
     assert!(message(&body).contains("boom"), "{body}");
 
     // What a client cannot call looks the way it does for queries: not registered, a wrong kind,
     // wrong arguments, or an action that declares no `access` (refused even in `warn`).
-    for (path, args, expected, text) in [
+    let cases = [
         ("hidden", json!({}), 404, "function not registered: hidden"),
         ("nothing", json!({}), 404, "function not registered: nothing"),
         ("ping", json!({}), 400, "it is not an action"),
-        ("whoAmI", json!({ "text": 1 }), 400, ""),
-        ("whoAmI", json!({ "text": "a", "extra": 1 }), 400, "unexpected argument: extra"),
+        ("whoAmI", json!({ "text": 1 }), 400, "text"),
+        (
+            "whoAmI",
+            json!({ "text": "a", "extra": 1 }),
+            400,
+            "unexpected argument: extra",
+        ),
         ("noAccess", json!({}), 400, "access not declared"),
-    ] {
-        let (status, body) = post(&server, Some(&project.plaintext), call(path, args)).await;
+    ];
+    for (path, args, expected, text) in cases {
+        let (status, body) = post(&server, Some(project), call(path, args)).await;
         assert_eq!(status, expected, "{path}: {body}");
-        assert!(message(&body).contains(text) && !message(&body).is_empty(), "{path}: {body}");
+        assert!(message(&body).contains(text), "{path}: {body}");
     }
 
     // Nothing is stored for a client's call: no job, no step.

@@ -106,11 +106,7 @@ impl CallFail {
     pub fn is_engine(&self) -> bool {
         matches!(
             self,
-            Self::Internal(_)
-                | Self::Busy
-                | Self::Unavailable(_)
-                | Self::Reread
-                | Self::Unnumbered
+            Self::Internal(_) | Self::Busy | Self::Unavailable(_) | Self::Reread | Self::Unnumbered
         )
     }
 

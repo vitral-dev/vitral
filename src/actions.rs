@@ -46,7 +46,20 @@ pub async fn dispatch(
         .map(|func| (func.tier, func.returns.clone()));
     match func {
         None | Some((Tier::Strict, _)) => {
-            run(pool, isolates, scenes, registry, kick, name, args, attempt, idempotency_key, owner, identity).await
+            run(
+                pool,
+                isolates,
+                scenes,
+                registry,
+                kick,
+                name,
+                args,
+                attempt,
+                idempotency_key,
+                owner,
+                identity,
+            )
+            .await
         }
         Some((Tier::Web, _)) => Err(CallFail::Unavailable(format!(
             "{name} is a web action, and the web tier is not supported yet"
@@ -59,10 +72,26 @@ pub async fn dispatch(
             // The app's variables, as `process.env` is for a strict action; `version` is what a
             // worker's warm key follows.
             let env = scenes.env();
-            let vars = env.vars.iter().map(|(k, (v, _))| (k.clone(), v.clone())).collect();
+            let vars = env
+                .vars
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect();
             let value = run_node(
-                workers, &module, env.version, &vars, pool, isolates, scenes, registry, kick, name, args,
-                idempotency_key, owner, identity,
+                workers,
+                &module,
+                env.version,
+                &vars,
+                pool,
+                isolates,
+                scenes,
+                registry,
+                kick,
+                name,
+                args,
+                idempotency_key,
+                owner,
+                identity,
             )
             .await?;
             // A strict action checks `returns` inside its isolate, before the call ends.
@@ -88,7 +117,9 @@ pub(crate) fn ensure_action(
     let registry = registry
         .lock()
         .map_err(|_| CallFail::internal("registry lock poisoned"))?;
-    let func = registry.get(name).ok_or_else(|| CallFail::not_registered(name))?;
+    let func = registry
+        .get(name)
+        .ok_or_else(|| CallFail::not_registered(name))?;
     if func.internal {
         return Err(CallFail::not_registered(name));
     }
@@ -719,17 +750,31 @@ mod dispatch_tests {
     fn func(kind: Kind, tier: Tier, internal: bool, access: Option<Access>) -> Func {
         let mut args = BTreeMap::new();
         args.insert("n".to_string(), V::Number);
-        Func { kind, args, returns: None, internal, http: false, access, tier }
+        Func {
+            kind,
+            args,
+            returns: None,
+            internal,
+            http: false,
+            access,
+            tier,
+        }
     }
 
     fn registry() -> Arc<Mutex<Registry>> {
         let mut reg = Registry::default();
-        reg.insert("open".into(), func(Kind::Action, Tier::Strict, false, Some(Access::User)));
-        reg.insert("noAccess".into(), func(Kind::Action, Tier::Strict, false, None));
-        reg.insert("hidden".into(), func(Kind::Action, Tier::Strict, true, None));
-        reg.insert("read".into(), func(Kind::Query, Tier::Strict, false, Some(Access::User)));
-        reg.insert("web".into(), func(Kind::Action, Tier::Web, false, Some(Access::User)));
-        reg.insert("node".into(), func(Kind::Action, Tier::Node, false, Some(Access::User)));
+        let user = || Some(Access::User);
+        let funcs = [
+            ("open", func(Kind::Action, Tier::Strict, false, user())),
+            ("noAccess", func(Kind::Action, Tier::Strict, false, None)),
+            ("hidden", func(Kind::Action, Tier::Strict, true, None)),
+            ("read", func(Kind::Query, Tier::Strict, false, user())),
+            ("web", func(Kind::Action, Tier::Web, false, user())),
+            ("node", func(Kind::Action, Tier::Node, false, user())),
+        ];
+        for (name, func) in funcs {
+            reg.insert(name.into(), func);
+        }
         Arc::new(Mutex::new(reg))
     }
 
@@ -738,15 +783,27 @@ mod dispatch_tests {
         let reg = registry();
         let good = json!({ "n": 1 });
         assert!(ensure_action(&reg, "open", &good).is_ok());
-        assert!(matches!(ensure_action(&reg, "missing", &good), Err(CallFail::NotRegistered(_))));
+        assert!(matches!(
+            ensure_action(&reg, "missing", &good),
+            Err(CallFail::NotRegistered(_))
+        ));
         // An internal function does not exist for a client, whatever the arguments are.
-        assert!(matches!(ensure_action(&reg, "hidden", &json!({})), Err(CallFail::NotRegistered(_))));
-        let Err(CallFail::Caller(text)) = ensure_action(&reg, "read", &good) else { panic!("a query is not an action") };
+        assert!(matches!(
+            ensure_action(&reg, "hidden", &json!({})),
+            Err(CallFail::NotRegistered(_))
+        ));
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "read", &good) else {
+            panic!("a query is not an action")
+        };
         assert_eq!(text, "it is not an action");
-        let Err(CallFail::Caller(text)) = ensure_action(&reg, "open", &json!({ "n": "x" })) else { panic!("bad args") };
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "open", &json!({ "n": "x" })) else {
+            panic!("bad args")
+        };
         assert!(text.contains("n"), "{text}");
         // Nothing becomes callable from outside by being deployed without `access`.
-        let Err(CallFail::Caller(text)) = ensure_action(&reg, "noAccess", &good) else { panic!("no access") };
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "noAccess", &good) else {
+            panic!("no access")
+        };
         assert_eq!(text, "access not declared");
     }
 
@@ -757,7 +814,20 @@ mod dispatch_tests {
             .unwrap();
         let isolates = Pool::new(1, 1);
         let scenes = script::Scenes::new(String::new(), Default::default());
-        dispatch(&pool, &isolates, &scenes, reg, &Kick::new(), name, &json!({}), 1, "key", None, None).await
+        dispatch(
+            &pool,
+            &isolates,
+            &scenes,
+            reg,
+            &Kick::new(),
+            name,
+            &json!({}),
+            1,
+            "key",
+            None,
+            None,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -771,9 +841,16 @@ mod dispatch_tests {
     #[tokio::test]
     async fn a_node_action_without_node_says_node_runtime_unavailable() {
         // No runtime is set on these scenes: Node is off.
-        let Err(err) = dispatch_on(&registry(), "node").await else { panic!("expected an error") };
-        assert!(err.is_engine(), "it is the engine's to fix, not the caller's");
-        let CallFail::Unavailable(text) = err else { panic!("expected Unavailable") };
+        let Err(err) = dispatch_on(&registry(), "node").await else {
+            panic!("expected an error")
+        };
+        assert!(
+            err.is_engine(),
+            "it is the engine's to fix, not the caller's"
+        );
+        let CallFail::Unavailable(text) = err else {
+            panic!("expected Unavailable")
+        };
         assert!(text.starts_with("node_runtime_unavailable: "), "{text}");
         assert!(text.contains("VITRAL_NODE"), "{text}");
     }

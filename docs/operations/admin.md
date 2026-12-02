@@ -148,6 +148,15 @@ The rules:
   of compact JSON, with the same NUL and integer rules as a manifest (otherwise **400**
   `bad_request`; see [Options and hooks](#options-and-hooks)). Nothing is evaluated or stored in
   any of these cases, and they do not count as a failed deploy.
+- The `app` unit may also carry `"node": { "js": "<ES module>" }`: the files that start with
+  `"use node"`, bundled for Node (see [Node actions](../node-actions.md)). The module is up to 4 MiB
+  and has no NUL character (otherwise **400** `bad_request`); no other unit may carry one. The engine
+  loads it in a Node worker and registers what it exports as public actions that run on Node;
+  what the request says about the exports is not read. A module that does not load, whose export
+  has the name of another function, or whose action declares an invalid `access` is **400**
+  `invalid_bundle`. On an engine without Node (`VITRAL_NODE` unset) the deploy, and the
+  `POST /admin/codegen` dry run, is refused with **409** `node_runtime_unavailable` and nothing
+  changes. The module is stored once, by its SHA-256 (`node_artifacts`), and the bundle refers to it.
 - A body with top-level `js` (`{"js": "<bundle>"}`) is refused with **400** `bad_request` and a
   message that names the new shape. There is no fallback for it.
 
@@ -225,6 +234,7 @@ store the bundle is **500** `store_failed` and leaves the old code running.
 | `bundle_too_large` | 413 | the body or the JS of all units is over its limit |
 | `push_mode_required` | 409 | the engine runs in `dir` mode |
 | `deploy_in_progress` | 409 | another deploy is running |
+| `node_runtime_unavailable` | 409 | the app unit carries a `"use node"` module and the engine runs without Node (`VITRAL_NODE`) |
 | `component_load_error` | 400 | a component load-time rule failed; the message names the unit, the declaration and the rule |
 | `invalid_bundle` | 400 | evaluation, registration, `access` or cron validation failed |
 | `reconcile_failed` | 400 | search or index reconciliation failed |
@@ -295,6 +305,8 @@ declared it (an `httpAction` route and the function of a `migration(…)` belong
 declared them). In `dir` mode the scenes of `SCENES_DIR` are the `app` unit, and `sha256` is the
 hash of that one-unit list.
 `visibility` is `public`, `internal` or `http` (an `httpAction` route, named `http:<METHOD> <path>`).
+Each function also has `runtime`: `strict` (the isolates inside the engine), or `node` for an action
+exported by a `"use node"` module.
 `access` is the declared mode (`member`, `role`, `public`, …) or `null`. `lastError` is the most
 recent failed deploy since the last successful one (or a stored bundle that did not load at
 start-up); a refused request (wrong mode, a deploy already running) does not count.

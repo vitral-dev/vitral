@@ -14,7 +14,8 @@
   calls a model), indexes and pagination, crons, migrations, import/export, user auth (built-in or
   via OIDC JWTs), per-tenant limits, function logs, scheduled backups and built-in alerts.
 - A file that starts with `"use node"` is meant to run its actions in a separate Node.js process
-  (experimental, not enabled yet): see [node-actions.md](node-actions.md).
+  (experimental, local development only, off unless `VITRAL_NODE` is set): see
+  [node-actions.md](node-actions.md).
 - The scenes load from `SCENES_DIR` once, at start-up (the default). For development only, an
   engine started with `VITRAL_SCENES_SOURCE=push` takes its code from `POST /admin/deploy` and swaps
   it without a restart; see [operations/admin.md](operations/admin.md#development-deploy).

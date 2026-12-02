@@ -137,8 +137,8 @@ export async function runOnce(mode: Mode, config: Config, deps: Deps, report: Re
     const componentUnits = units.map(deployUnit);
     const result =
       mode === "deploy"
-        ? await deps.client.deploy(bundle.js, componentUnits)
-        : await deps.client.codegen(bundle.js, componentUnits);
+        ? await deps.client.deploy(bundle.js, componentUnits, bundle.node?.js)
+        : await deps.client.codegen(bundle.js, componentUnits, bundle.node?.js);
     for (const warning of result.warnings) report.warning(`engine: ${warning}`);
     const written = deps.writeTypes(config.generatedDir, result);
     return { ok: true, result, bundle, components: units.map((u) => u.component), findings, written };

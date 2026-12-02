@@ -320,6 +320,14 @@ token. A test checks that every tool has a skill that names its command.
   (`src/globals.ts`, a text heuristic).
 - npm packages are not supported in functions yet. A bare import (`"zod"`, `"node:fs"`, a
   `tsconfig` path alias) fails before anything is sent, naming the specifier and the file and line.
+  The exception is a `"use node"` file (next point).
+- A top-level file whose first statement is `"use node"` is left out of that script. Those files
+  are bundled together as one ES module for Node (`platform: "node"`: npm packages bundled in,
+  `node:*` left external, up to 4 MiB), and sent as `"node"` on the `app` unit. Each export is an
+  action that runs on a Node worker, so the engine needs `VITRAL_NODE=spawn-unsafe` (a deploy to an
+  engine without Node fails with `node_runtime_unavailable`). A file without the directive cannot
+  import one: the CLI names the importing file and line. See
+  [docs/node-actions.md](../docs/node-actions.md).
 - No source maps. Bundling errors (syntax, a missing file) show the source file and line. Errors
   the engine finds while evaluating the bundle (a `ReferenceError` at top level, a missing
   `access` in `enforce`) are printed as the engine returns them.
