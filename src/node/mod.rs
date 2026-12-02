@@ -8,4 +8,5 @@
 pub mod config;
 pub mod frame;
 pub mod invocation;
+pub mod resolve;
 pub mod worker;

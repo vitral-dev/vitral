@@ -1,6 +1,7 @@
-//! `VITRAL_NODE`, `VITRAL_NODE_WORKERS` and `VITRAL_NODE_EGRESS`.
+//! `VITRAL_NODE`, `VITRAL_NODE_BIN`, `VITRAL_NODE_WORKERS` and `VITRAL_NODE_EGRESS`.
 
 use std::fmt;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -14,7 +15,8 @@ pub enum Mode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Egress {
-    /// Outbound requests go through the engine's guard.
+    /// Outbound requests will go through the engine's guard, once the proxy lands. Until then
+    /// workers connect directly.
     Guarded,
     /// Outbound requests go straight out, unguarded.
     Direct,
@@ -25,6 +27,9 @@ pub struct NodeConfig {
     pub mode: Mode,
     pub workers: usize,
     pub egress: Egress,
+    /// `VITRAL_NODE_BIN`: the `node` to start, as an absolute path. Unset means the first `node` on
+    /// the engine's `PATH`.
+    pub node_bin: Option<PathBuf>,
 }
 
 pub const DEFAULT_WORKERS: usize = 4;
@@ -43,7 +48,18 @@ impl std::error::Error for ConfigError {}
 
 impl NodeConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        // A value that is not UTF-8 is set and wrong, not unset.
+        for name in [
+            "VITRAL_NODE",
+            "VITRAL_NODE_BIN",
+            "VITRAL_NODE_WORKERS",
+            "VITRAL_NODE_EGRESS",
+        ] {
+            if std::env::var_os(name).is_some_and(|v| v.to_str().is_none()) {
+                return Err(ConfigError(format!("{name} is not valid UTF-8")));
+            }
+        }
+        Self::from_lookup(|name| std::env::var_os(name).and_then(|v| v.into_string().ok()))
     }
 
     /// Pure over a lookup so tests need no process environment. An unset or empty variable takes
@@ -85,10 +101,20 @@ impl NodeConfig {
                 )));
             }
         };
+        let node_bin = match get("VITRAL_NODE_BIN") {
+            None => None,
+            Some(v) if PathBuf::from(&v).is_absolute() => Some(PathBuf::from(v)),
+            Some(v) => {
+                return Err(ConfigError(format!(
+                    "VITRAL_NODE_BIN={v:?} is not valid: use an absolute path, or leave it unset to use `node` from PATH"
+                )));
+            }
+        };
         Ok(NodeConfig {
             mode,
             workers,
             egress,
+            node_bin,
         })
     }
 }
@@ -114,7 +140,8 @@ mod tests {
             NodeConfig {
                 mode: Mode::Off,
                 workers: 4,
-                egress: Egress::Guarded
+                egress: Egress::Guarded,
+                node_bin: None,
             }
         );
         assert_eq!(parse(&[("VITRAL_NODE", "")]).unwrap().mode, Mode::Off);
@@ -168,5 +195,18 @@ mod tests {
             Egress::Direct
         );
         assert!(parse(&[("VITRAL_NODE_EGRESS", "open")]).is_err());
+    }
+
+    #[test]
+    fn node_bin_must_be_absolute() {
+        assert_eq!(
+            parse(&[("VITRAL_NODE_BIN", "/opt/node/bin/node")])
+                .unwrap()
+                .node_bin,
+            Some(PathBuf::from("/opt/node/bin/node"))
+        );
+        assert_eq!(parse(&[("VITRAL_NODE_BIN", " ")]).unwrap().node_bin, None);
+        assert!(parse(&[("VITRAL_NODE_BIN", "node")]).is_err());
+        assert!(parse(&[("VITRAL_NODE_BIN", "./node")]).is_err());
     }
 }

@@ -25,7 +25,7 @@ error.
 |---|---|
 | unset (or empty) | No Node. The engine starts either way. |
 | `sidecar` | The production form: a separate runner program connects to the engine, in its own container or under its own OS user. Parsed today; using it returns "not implemented yet". |
-| `spawn-unsafe` | The engine starts `node` itself, from `PATH`, as child processes. **Local development only.** |
+| `spawn-unsafe` | The engine starts `node` itself, as child processes. **Local development only.** It uses the first `node` on the engine's `PATH`, or the absolute path in `VITRAL_NODE_BIN`. |
 
 Why `spawn-unsafe` is unsafe: the child runs under the engine's own OS user. Node code can read
 everything that user can read, which includes the engine's environment (`/proc/<pid>/environ`:
@@ -39,6 +39,7 @@ Other settings:
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `VITRAL_NODE_BIN` | first `node` on `PATH` | `spawn-unsafe` only: absolute path of the `node` to start. |
 | `VITRAL_NODE_WORKERS` | `4` | Worker processes, 1 to 64. One invocation at a time per process. |
 | `VITRAL_NODE_EGRESS` | `guarded` | `guarded` or `direct`. See [Outbound network](#outbound-network). |
 
@@ -49,6 +50,11 @@ binary. A worker is a `node` process started with a **cleared environment**, so 
 not in its `process.env`. It runs one invocation at a time, so a timeout can kill it cleanly and its
 CPU and memory belong to one call. It is reused warm and is replaced when it times out, leaves
 work behind (below), has been sent a stale callback, or has served 500 invocations.
+
+The worker's environment is cleared, so the engine looks `node` up itself, in its own `PATH`, and starts
+that absolute path (it logs which one it chose). A `node` older than 22 is refused at start. A worker
+leads its own process group: when the engine kills it, processes the action started go with it. On
+Linux the worker also dies if the engine does, however that happens.
 
 ## Protocol
 
@@ -92,10 +98,12 @@ id with it. Callbacks still being served when the result arrives are dropped wit
 
 ## Secrets
 
-| | `sidecar` | `spawn-unsafe` |
+`sidecar` is the target design and is not implemented yet; its column says what it will guarantee.
+
+| | `sidecar` (target) | `spawn-unsafe` |
 |---|---|---|
-| `VITRAL_MASTER_KEY`, database URL, admin token | Never reachable: another container or OS user, and not in the worker's environment | Not in the worker's environment, but readable by Node code through the engine's OS user |
-| The app's own variables | Sent with each `invoke`, only the app unit's | Same |
+| `VITRAL_MASTER_KEY`, database URL, admin token | Will never be reachable: another container or OS user, and not in the worker's environment | Not in the worker's environment, but readable by Node code through the engine's OS user |
+| The app's own variables | Will be sent with each `invoke`, only the app unit's | Sent with each `invoke`, only the app unit's |
 | Variables of an isolated component | Never | Never |
 
 ## Outbound network
@@ -107,8 +115,8 @@ apply by itself.
   route `fetch`, `http` and `https` through a proxy inside the engine (with `NODE_USE_ENV_PROXY`).
   Even then it is advisory: the proxy only sees connections that choose to use it, and a raw
   socket or a custom agent bypasses it.
-- **`sidecar` container:** enforced by the network. The container's only peer is the engine, so
-  nothing else is reachable, and raw TCP such as SMTP or Postgres is blocked.
+- **`sidecar` container (target):** will be enforced by the network. The container's only peer will be the engine, so
+  nothing else will be reachable, and raw TCP such as SMTP or Postgres will be blocked.
 - `VITRAL_NODE_EGRESS=direct` is for a single-owner self-host that needs SMTP or a database
   driver: no guard at all.
 
