@@ -192,6 +192,25 @@ describe("skills", () => {
   });
 });
 
+const NPM_INSTALL = /npm (install|i|add) (-g )?@vitral-dev\/cli|npx @vitral-dev\/cli|npx vitral mcp|bunx vitral mcp|npm install -g vitral/g;
+const WARNING = /\b(do not|don't|never)\b/i;
+
+/**
+ * The npm install commands a text gives as instructions. A command that follows "do not", "don't" or
+ * "never" in the same line and sentence is a warning against it, not an instruction, and is ignored.
+ */
+function npmInstallClaims(text: string): string[] {
+  const claims: string[] = [];
+  for (const line of text.split("\n")) {
+    for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+      for (const match of sentence.matchAll(NPM_INSTALL)) {
+        if (!WARNING.test(sentence.slice(0, match.index))) claims.push(match[0]);
+      }
+    }
+  }
+  return claims;
+}
+
 describe("docs", () => {
   const docs = [
     { file: "cli/README.md", text: read("cli/README.md") },
@@ -216,7 +235,17 @@ describe("docs", () => {
 
   test("they do not claim the package is on npm", () => {
     for (const { file, text } of [...docs, { file: "README.md", text: read("README.md") }, { file: "skills/README.md", text: read("skills/README.md") }]) {
-      expect({ file, bad: /npm (install|i|add) (-g )?@vitral-dev\/cli|npx @vitral-dev\/cli|npx vitral mcp|bunx vitral mcp|npm install -g vitral/.test(text) }).toEqual({ file, bad: false });
+      expect({ file, bad: npmInstallClaims(text) }).toEqual({ file, bad: [] });
     }
+  });
+
+  test("a warning against installing from npm passes, a plain instruction fails", () => {
+    const warning = "Build it from this repository; do not `npm install @vitral-dev/cli` or `npx vitral mcp`.";
+    expect(npmInstallClaims(warning)).toEqual([]);
+    expect(npmInstallClaims("Don't run npx @vitral-dev/cli here.\nNever use bunx vitral mcp.")).toEqual([]);
+    expect(npmInstallClaims("Install it with `npm install @vitral-dev/cli`.")).toEqual(["npm install @vitral-dev/cli"]);
+    // The warning covers its own sentence only: a later sentence is an instruction again.
+    expect(npmInstallClaims("Do not use npm. Run `npx vitral mcp` to start.")).toEqual(["npx vitral mcp"]);
+    expect(npmInstallClaims(`${warning}\nnpm i -g @vitral-dev/cli`)).toEqual(["npm i -g @vitral-dev/cli"]);
   });
 });
