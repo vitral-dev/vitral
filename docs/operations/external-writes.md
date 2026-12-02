@@ -26,7 +26,9 @@ reserved names are never captured. The other variables are in
 At start-up, when the feature is on, the engine installs (or upgrades) a few objects in its own
 schema, under an advisory lock so that two engines starting together do not collide:
 
-- two staging tables (`ext_pending`, `ext_mark`), unlogged and empty outside a transaction;
+- two staging tables (`ext_pending`, `ext_mark`), unlogged and empty outside a transaction, and a
+  one-row table (`ext_reconcile_state`) that remembers how far the rebuild of derived data got
+  (see [Indexes, search and vectors](#indexes-search-and-vectors));
 - SQL functions, and four statement-level triggers on `documents` (insert, update, delete,
   truncate; all `ENABLE ALWAYS`) plus one deferred constraint trigger on `ext_mark`;
 - two columns on `commits` (`origin`, `wide`), added with constant defaults when the schema is
@@ -38,8 +40,9 @@ fingerprinted (allowlist, caps, function bodies and privileges), so a boot with 
 runs no DDL, and an upgrade of the capture code is applied at the next start.
 
 Before any trigger exists, the install checks that the SQL key used for locking equals the
-engine's (`tenant_key`). On a mismatch it refuses to start and leaves nothing installed (the whole
-install rolls back). The check also runs at every start when nothing needs installing: if it fails
+engine's (`tenant_key`). On a mismatch it refuses to start and rolls the install back: on a first
+install nothing is left installed, and on an upgrade (the fingerprint changed) the previous install
+stays in place and keeps running as it was. The check also runs at every start when nothing needs installing: if it fails
 because the keys differ, the capture objects are removed and the engine refuses to start. If the
 check cannot run (a connection error, a missing function), the engine refuses to start too but
 leaves the objects installed.
@@ -62,6 +65,11 @@ checks the schema's privileges and **refuses to start** if `PUBLIC` or another r
 naming the holders; an existing install is left in place. Run `REVOKE CREATE ON SCHEMA <schema>
 FROM PUBLIC` (and from those roles). A new PostgreSQL 15+ cluster does not grant `PUBLIC` `CREATE`
 on `public`, but a cluster upgraded from PostgreSQL 14 or older keeps it: revoke it before enabling.
+Two limits of that check: it runs **at start-up only**, so a `GRANT CREATE` made while the engine is
+running is not seen until the next start (and while a refused start waits for the revoke, the kept
+install's functions are still exposed); and the schema's owner is trusted **together with the
+members of the owner role** (on PostgreSQL 15+ the owner of `public` is `pg_database_owner`, whose
+member is the database owner), because they can create objects there anyway.
 
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
 The staging tables and the two `commits` columns stay. If the objects are owned by a role other
@@ -101,6 +109,61 @@ layer the COMMIT-time step discards what it staged if the same transaction alrea
 commit. (A session that merely uses that application name hides its writes; it is a convention,
 not a security boundary.)
 
+## Indexes, search and vectors
+
+The engine's own writes maintain `index_entries` (for `withIndex`), `search_index` and `vectors`.
+A raw write does not, so with the feature on a background task of the engine rebuilds them for the
+rows external commits changed. It always reads the row **as it is now** (never the change record,
+which has long values trimmed), under the same row lock an engine write takes, so it cannot
+overwrite a newer engine write with an older state and always ends at the latest row.
+
+- **What is rebuilt.** For every document an `origin = 'ext'` commit lists: its index keys, its
+  search text and its vectors, for the tables that declare an index, a `searchIndex` or a
+  `vectorIndex`. A row that no longer exists loses its entries. Tables that declare none are not
+  touched. Work is done in short transactions of at most 100 documents, sorted by table and id.
+- **Coarse changes.** A statement over `VITRAL_EXT_STMT_ROW_CAP`, a transaction over the row cap, a
+  tenant mismatch and `TRUNCATE` list no rows. The task then walks that table's documents (or only
+  that tenant's) by id in batches of 100 and deletes the entries whose document is gone, in
+  bounded statements. `TRUNCATE` and a commit the engine cannot decode rebuild every table that
+  declares something. The cost is proportional to the table, not to the statement: a writer that
+  keeps committing coarse changes to a big table keeps this task busy.
+- **When readers see it.** The external commit re-runs subscribers as soon as it is numbered, but
+  the entries may not be there yet. Each batch therefore also writes one commit of its own
+  (`origin = 'ext-reconcile'`), in the same transaction as the entries, with one coarse change per
+  table and tenant it touched; subscribers of that table and tenant re-run again, against the new
+  entries. So an index, search or vector subscriber can see **one result from stale entries**
+  between the two commits and then converges. Reads by id, `where` lists and tenant lists are right
+  from the first re-run. The extra commit takes the same advisory locks an engine commit takes, so a
+  mutation that read an index before a batch and commits after it conflicts and runs again. While a
+  coarse rebuild of a big table is in progress, an index read can see a table that is only partly
+  rebuilt; its last step re-runs the subscribers.
+- **Expected delay.** The sequencer's tick (up to about a second) to number the external commit,
+  then the task is woken by that numbering (it also polls every second), then one batch. Typically
+  a second or two end to end; a large transaction takes as long as its batches. `/metrics` has
+  `ext_reconcile_lag` (a histogram: from the external commit being written to its documents being
+  up to date).
+- **Rows the engine would refuse.** A raw write can store what an engine write would reject. An
+  invalid vector (wrong dimension, not numbers, missing, or out of range for `halfvec`) gets **no
+  `vectors` row** (the old one is removed, so a search never finds a stale vector); the rest of that
+  document (index keys, search text, other vectors) is still synced, the batch goes on, and the
+  document is counted in `ext_reconcile_invalid_docs` and logged. If the database refuses a
+  document's entries for another reason (text too long for a `tsvector`, for example) the batch is
+  tried again with each document alone, and that document's entries are all removed and counted the
+  same way. The row itself stays in `documents`.
+- **Restarts.** The task stores the number of the last external commit it handled
+  (`ext_reconcile_state`) and resumes from it; at start-up it catches up. The work is idempotent, so
+  a crash only repeats some of it. If it has not completed a pass for 20 hours (the engine keeps
+  commit records for 24 hours, so older ones may be gone), it does not trust the cursor: it rebuilds
+  every table that declares an index, a search or a vector (`ext_reconcile_gaps` counts it). With the
+  feature off nothing of this runs and nothing is written.
+- **One worker.** The task holds a session-level advisory lock (one connection) so that two engines
+  on the same database do not both work; the other waits and takes over if the first stops. The
+  documented deployment is one engine replica.
+
+Counters in `/metrics`: `ext_reconciled_docs`, `ext_reconcile_invalid_docs`, `ext_reconcile_batches`,
+`ext_reconcile_resyncs`, `ext_reconcile_errors` (a failed pass, retried after two seconds) and
+`ext_reconcile_gaps`.
+
 ## Guarantees
 
 - **Tenants.** A row-level or coarse change of tenant A re-runs no tenant B subscription that
@@ -113,6 +176,8 @@ not a security boundary.)
   lock and waits for any engine commit.
 - **Latency.** The change is numbered by the sequencer's one-second tick, then the subscriptions
   re-run: typically under about a second plus the re-run. There is no `NOTIFY` in the trigger.
+  Subscribers that read through an index, a search or a vector re-run once more after the entries
+  are rebuilt (see above).
 
 ## What the writer must know
 
@@ -140,10 +205,11 @@ not a security boundary.)
 
 ## What it does not do
 
-- **Derived data is not rebuilt.** Index entries (`withIndex`), the search index and vectors are
-  maintained by the engine's own writes. A row written from psql leaves them stale, and the
-  subscriptions that read through them re-run against the stale entries. Reads by id, `where`
-  lists and tenant lists are correct. Until a rebuild step exists, use it for tables read that way.
+- **Derived data lags a little and is rebuilt after the fact** (above): between the external commit
+  and the rebuild, an index, search or vector read returns the old entries. A write that is not
+  captured (a table outside the allowlist, or one made after `ALTER TABLE ... DISABLE TRIGGER`) is
+  not rebuilt either, and there is no endpoint yet to say "rebuild this table". The rebuild does not
+  re-check the engine's other rules (schema validation, quotas, `access`): the row stays as written.
 - Not captured: `ALTER TABLE ... DISABLE TRIGGER`, a superuser dropping the triggers, a migration
   that recreates `documents` (the next start reinstalls), rows applied by logical replication
   (it fires row triggers only), `files`, `auth_sessions` and the other engine tables.

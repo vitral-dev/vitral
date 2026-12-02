@@ -9,20 +9,20 @@ use sqlx::{Connection, PgConnection, PgPool};
 use vitral::extwrites::Config;
 use vitral::harness::{self, TestServer, WsClient};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     harness::fixtures_dir().join("external")
 }
 
-async fn start(spec: &str) -> TestServer {
+pub(crate) async fn start(spec: &str) -> TestServer {
     TestServer::start_ext(&dir(), Config::parse(spec).unwrap())
         .await
         .unwrap()
 }
 
 /// A session as psql would open it: same schema, no engine marker in `application_name`.
-async fn raw(server: &TestServer) -> PgConnection {
+pub(crate) async fn raw(server: &TestServer) -> PgConnection {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let opts = vitral::db::options_for(&url, server.schema())
         .unwrap()
@@ -30,7 +30,7 @@ async fn raw(server: &TestServer) -> PgConnection {
     PgConnection::connect_with(&opts).await.unwrap()
 }
 
-async fn run(conn: &mut PgConnection, sql: &str) {
+pub(crate) async fn run(conn: &mut PgConnection, sql: &str) {
     sqlx::raw_sql(sql)
         .execute(conn)
         .await
@@ -45,11 +45,11 @@ fn doc_sql(table: &str, id: &str, tenant: &str) -> String {
     )
 }
 
-async fn count(pool: &PgPool, sql: &str) -> i64 {
+pub(crate) async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
-async fn ext_commits(pool: &PgPool) -> i64 {
+pub(crate) async fn ext_commits(pool: &PgPool) -> i64 {
     count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext'").await
 }
 
@@ -86,7 +86,7 @@ async fn assert_staging_empty(pool: &PgPool) {
     );
 }
 
-fn ids(msg: &Value) -> Vec<String> {
+pub(crate) fn ids(msg: &Value) -> Vec<String> {
     let mut out: Vec<String> = msg["result"]
         .as_array()
         .map(|rows| {
@@ -108,11 +108,32 @@ async fn sub_list(c: &WsClient, id: &str, table: &str, tenant: &str) -> Value {
     first
 }
 
-async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
+pub(crate) async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
     let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
     c.wait_result(id, |m| ids(m) == want, WAIT)
         .await
         .unwrap_or_else(|err| panic!("{id} never showed {want:?}: {err}"));
+}
+
+/// Waits until the reconciler has handled every external commit and everything is numbered and
+/// delivered, so a count of re-runs taken afterwards does not move because of a late reconcile commit.
+async fn quiesce(server: &TestServer, c: &WsClient) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let caught_up = count(
+            server.pool(),
+            "SELECT count(*) FROM ext_reconcile_state WHERE cursor = \
+             (SELECT coalesce(max(num), 0) FROM commits WHERE origin = 'ext')",
+        )
+        .await;
+        let unnumbered = count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
+        if caught_up == 1 && unnumbered == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the reconciler never caught up");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    harness::settle_fanout(&server.engine, c).await;
 }
 
 async fn wait_runs(c: &WsClient, id: &str, at_least: usize) {
@@ -378,7 +399,9 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     run(&mut psql, &doc_sql("orders", "oa1", "A")).await;
     wait_ids(&c, "a", &["oa1"]).await;
     harness::settle_fanout(&server.engine, &c).await;
-    for id in ["b-list", "b-index", "b-get", "any"] {
+    // `any` is left out: `orders` declares an index, so the reconcile commit that follows the row
+    // change is a coarse change of (orders, A), and a read with no tenant on record re-runs for it.
+    for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(
             c.results(id).len(),
             1,
@@ -504,11 +527,11 @@ async fn a_mismatched_tenant_goes_table_wide_on_either_side() {
     assert_eq!(wide, 2);
 
     // Consistent rows stay per tenant: C does not re-run.
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     let before = c.results("c").len();
     run(&mut psql, &doc_sql("orders", "x3", "A")).await;
     wait_ids(&c, "a", &["x1", "x2", "x3"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     assert_eq!(c.results("c").len(), before);
     server.shutdown().await;
 }
@@ -1140,9 +1163,9 @@ async fn create_on_the_schema_for_public_or_another_role_refuses_the_first_enabl
             .unwrap();
         let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
         let holder = if grantee == "PUBLIC" { "PUBLIC" } else { low.role.as_str() };
+        // The holders are the part before "can CREATE": the hint further on names PUBLIC too.
         assert!(
-            err.contains(holder)
-                && err.contains(&schema)
+            err.starts_with(&format!("external writes: {holder} can CREATE in schema {schema}"))
                 && err.contains(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC")),
             "{err}"
         );
@@ -1173,7 +1196,11 @@ async fn create_granted_after_the_install_refuses_the_start_and_keeps_the_trigge
         .await
         .unwrap();
     let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
-    assert!(err.contains("PUBLIC") && err.contains("REVOKE CREATE"), "{err}");
+    assert!(
+        err.starts_with(&format!("external writes: PUBLIC can CREATE in schema {schema}"))
+            && err.contains("REVOKE CREATE"),
+        "{err}"
+    );
     assert_eq!(triggers(pool).await, 5, "the triggers stay");
     sqlx::raw_sql(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC"))
         .execute(pool)
