@@ -384,6 +384,12 @@ Clients are cached per (host, checked address), at most 256.
 Not covered: a deployment that must send traffic through an egress proxy (the guard pins the
 address, which a proxy would resolve itself), and any destination filtering by port.
 
+`"use node"` workers use the real `fetch`, `http` and `https`, not `ctx.fetch`. With
+`VITRAL_NODE_EGRESS=guarded` (the default) the engine runs a small forward proxy on a loopback port
+(`src/node/egress.rs`) and starts each worker with `HTTP_PROXY`/`HTTPS_PROXY` pointing at it. The proxy
+runs the same `netguard::check` on every destination and connects to the checked address. That is
+advisory: a raw socket or a custom agent goes around it. See [node-actions.md](node-actions.md#outbound-network).
+
 ### Web-APIs action runtime (in progress, not yet exposed)
 
 Actions that run npm SDKs (Stripe, OpenAI, Resend, Cloudflare) need the standard web APIs, which the

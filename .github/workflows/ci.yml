@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # The Node worker tests (`cargo test --lib node::`) start real `node` processes and need Node 22.
+      # The Node worker tests (`cargo test --lib node::`) start real `node` processes and need Node 22.21 or newer.
       - uses: actions/setup-node@v4
         with:
           node-version: 22

@@ -15,8 +15,8 @@ pub enum Mode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Egress {
-    /// Outbound requests will go through the engine's guard, once the proxy lands. Until then
-    /// workers connect directly.
+    /// Outbound requests go through the engine's egress proxy and its guard. Advisory in
+    /// `spawn-unsafe`: a raw socket or a custom agent bypasses it.
     Guarded,
     /// Outbound requests go straight out, unguarded.
     Direct,

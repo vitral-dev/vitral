@@ -5308,6 +5308,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "hmac",
+ "httparse",
  "ipnet",
  "jsonwebtoken",
  "libc",

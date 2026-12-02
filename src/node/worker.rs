@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::config::{Mode, NodeConfig};
+use super::config::{Egress, Mode, NodeConfig};
 use super::frame::{FrameError, MAX_FRAME_BYTES, read_frame, write_frame};
 use super::invocation::{Accept, Invocations};
 use super::resolve::resolve_node_from_env;
@@ -163,8 +163,38 @@ pub fn warn_spawn_unsafe() {
     });
 }
 
+/// The only variables a worker starts with. `guarded`: every proxy variable (both cases, as
+/// libraries differ) points at the engine's proxy, `NO_PROXY` is empty so loopback is not skipped
+/// (the proxy refuses it), and `NODE_USE_ENV_PROXY` makes `fetch`, `http` and `https` honor them.
+/// The worker talks to the engine over stdin and stdout, so nothing here is a callback address.
+/// `direct`: nothing, and no guard.
+fn egress_env(
+    egress: Egress,
+    proxy: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, NodeError> {
+    match (egress, proxy) {
+        (Egress::Direct, _) => Ok(Vec::new()),
+        (Egress::Guarded, None) => Err(NodeError::Unavailable(
+            "VITRAL_NODE_EGRESS=guarded but the egress proxy is not running".into(),
+        )),
+        (Egress::Guarded, Some(url)) => {
+            let mut vars: Vec<_> = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+                .into_iter()
+                .map(|name| (name, url.to_string()))
+                .collect();
+            vars.push(("NO_PROXY", String::new()));
+            vars.push(("no_proxy", String::new()));
+            vars.push(("NODE_USE_ENV_PROXY", "1".into()));
+            Ok(vars)
+        }
+    }
+}
+
 impl NodeWorker {
-    pub async fn spawn(cfg: &NodeConfig) -> Result<NodeWorker, NodeError> {
+    /// `proxy` is the URL of the engine's egress proxy (`EgressProxy::url`). With
+    /// `VITRAL_NODE_EGRESS=guarded` it is required, and the worker is started to use it: a worker
+    /// is never started guarded without one, so it can not silently go direct.
+    pub async fn spawn(cfg: &NodeConfig, proxy: Option<&str>) -> Result<NodeWorker, NodeError> {
         match cfg.mode {
             Mode::Off => {
                 return Err(NodeError::Unavailable("VITRAL_NODE is not set".into()));
@@ -186,6 +216,7 @@ impl NodeWorker {
         command
             .args(["--input-type=module", "-e", WORKER_SOURCE])
             .env_clear()
+            .envs(egress_env(cfg.egress, proxy)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -276,7 +307,7 @@ impl NodeWorker {
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 Err(NodeError::Spawn(format!(
-                    "the worker exited before it was ready ({status}); Node.js 22 or newer is required, see the log above"
+                    "the worker exited before it was ready ({status}); see the log above (Node.js 22 or newer is required, and 22.21 or newer with VITRAL_NODE_EGRESS=guarded)"
                 )))
             }
             Ok(Some(_)) => {
@@ -629,13 +660,13 @@ mod tests {
         NodeConfig {
             mode: Mode::SpawnUnsafe,
             workers: 1,
-            egress: super::super::config::Egress::Guarded,
+            egress: super::super::config::Egress::Direct,
             node_bin: None,
         }
     }
 
     async fn worker_with(artifact: &str) -> NodeWorker {
-        let mut w = NodeWorker::spawn(&cfg()).await.expect("spawn");
+        let mut w = NodeWorker::spawn(&cfg(), None).await.expect("spawn");
         w.load(artifact, "test-artifact").await.expect("load");
         w
     }
@@ -679,6 +710,31 @@ mod tests {
     const NO_ENV: BTreeMap<String, String> = BTreeMap::new();
 
     #[test]
+    fn the_proxy_variables_are_there_only_in_guarded_mode() {
+        let url = "http://127.0.0.1:4455";
+        let guarded: BTreeMap<_, _> = egress_env(Egress::Guarded, Some(url))
+            .unwrap()
+            .into_iter()
+            .collect();
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert_eq!(guarded[name], url, "{name}");
+        }
+        // Empty, not unset: loopback must not be skipped by the client.
+        assert_eq!(guarded["NO_PROXY"], "");
+        assert_eq!(guarded["no_proxy"], "");
+        assert_eq!(guarded["NODE_USE_ENV_PROXY"], "1");
+        assert_eq!(guarded.len(), 7, "nothing else is added: {guarded:?}");
+        // Direct keeps the cleared environment as it was, with or without a proxy around.
+        assert!(egress_env(Egress::Direct, None).unwrap().is_empty());
+        assert!(egress_env(Egress::Direct, Some(url)).unwrap().is_empty());
+        // Guarded never falls back to direct by itself.
+        assert!(matches!(
+            egress_env(Egress::Guarded, None),
+            Err(NodeError::Unavailable(_))
+        ));
+    }
+
+    #[test]
     fn worker_source_fits_in_one_argument() {
         assert!(
             WORKER_SOURCE.len() < 100 * 1024,
@@ -691,11 +747,11 @@ mod tests {
         let mut c = cfg();
         c.mode = Mode::Off;
         assert!(matches!(
-            NodeWorker::spawn(&c).await,
+            NodeWorker::spawn(&c, None).await,
             Err(NodeError::Unavailable(_))
         ));
         c.mode = Mode::Sidecar;
-        let Err(NodeError::Unavailable(m)) = NodeWorker::spawn(&c).await else {
+        let Err(NodeError::Unavailable(m)) = NodeWorker::spawn(&c, None).await else {
             panic!("expected Unavailable")
         };
         assert!(m.contains("not implemented"));
@@ -776,10 +832,10 @@ mod tests {
         if !have_node() {
             return;
         }
-        let mut w = NodeWorker::spawn(&cfg()).await.unwrap();
+        let mut w = NodeWorker::spawn(&cfg(), None).await.unwrap();
         let err = w.load("export const = ;", "bad").await.unwrap_err();
         assert!(matches!(err, NodeError::Load(_)), "{err}");
-        let mut w = NodeWorker::spawn(&cfg()).await.unwrap();
+        let mut w = NodeWorker::spawn(&cfg(), None).await.unwrap();
         let err = w
             .load("throw new Error('boom at import')", "throws")
             .await
@@ -1297,7 +1353,7 @@ mod tests {
     async fn a_node_that_is_not_there_is_a_spawn_error() {
         let mut c = cfg();
         c.node_bin = Some("/nonexistent/vitral-test/node".into());
-        let Err(NodeError::Spawn(m)) = NodeWorker::spawn(&c).await else {
+        let Err(NodeError::Spawn(m)) = NodeWorker::spawn(&c, None).await else {
             panic!("expected Spawn")
         };
         assert!(m.contains("VITRAL_NODE_BIN"), "{m}");

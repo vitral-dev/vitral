@@ -41,9 +41,18 @@
 // analysis; the worker does not validate arguments. The ctx has runQuery, runMutation and
 // runAction (each `(name, args) => Promise`) and no fetch: SDKs use Node's own fetch and http.
 //
+// With the engine's guarded egress the worker starts with HTTP_PROXY/HTTPS_PROXY and
+// NODE_USE_ENV_PROXY=1, so fetch, http and https go through the engine's proxy. It does not stop a
+// raw socket or an agent made without the proxy.
+//
 // This is not a sandbox. Code in this process can write to stdout or read stdin directly and break
 // the framing; the engine treats that as a broken worker and discards it.
 
+// Loaded here, while the worker's environment still has the proxy variables: `node:https` makes
+// its global agent when it is first imported, and `setEnv` empties process.env for each call, so
+// a first import from the action's code would find no proxy and connect directly.
+import "node:http";
+import "node:https";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -68,6 +77,17 @@ const realStderrWrite = process.stderr.write.bind(process.stderr);
 function fatal(message) {
   realStderrWrite(`vitral node worker: ${message}\n`);
   process.exit(1);
+}
+
+// Guarded egress: the engine starts the worker with NODE_USE_ENV_PROXY=1 and the proxy variables.
+// A Node that does not know the setting (before 22.21) ignores it and would connect directly, so
+// the worker refuses to run rather than run unguarded.
+const guarded = process.env.NODE_USE_ENV_PROXY === "1";
+if (guarded && !process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
+  fatal(
+    `Node.js ${process.versions.node} does not support NODE_USE_ENV_PROXY (22.21 or newer is needed), ` +
+      "so outbound requests could not go through the engine's guard. Upgrade Node.js, or set VITRAL_NODE_EGRESS=direct to run without the guard.",
+  );
 }
 
 function send(frame) {
@@ -245,9 +265,19 @@ function analyze() {
   }
 }
 
+// Proxy settings the app's own variables may not change when guarded. Node's fetch re-reads
+// NO_PROXY on every request, so an app with NO_PROXY=* (or a list naming an internal host) would
+// otherwise skip the proxy.
+const PROXY_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NODE_USE_ENV_PROXY"];
+
 function setEnv(env) {
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, env);
+  if (guarded) {
+    for (const key of PROXY_VARS) delete process.env[key];
+    process.env.NO_PROXY = "";
+    process.env.no_proxy = "";
+  }
 }
 
 async function invoke(msg) {

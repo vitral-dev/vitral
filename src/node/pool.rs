@@ -10,13 +10,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
-use super::config::{Mode, NodeConfig};
+use super::config::{Egress, Mode, NodeConfig};
+use super::egress::EgressProxy;
 use super::worker::{Declared, NodeError, NodeHost, NodeWorker, warn_spawn_unsafe};
 
 /// A bundled `"use node"` module: `hash` identifies the content, `source` is the ES module.
@@ -97,9 +98,13 @@ pub struct NodePool {
     slots: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
     spawned: AtomicU64,
+    /// The egress proxy of `guarded` mode. Started with the pool when there is a runtime to run it
+    /// on, otherwise at the first worker; it stops when the pool is dropped.
+    egress: OnceLock<Result<EgressProxy, String>>,
 }
 
 static SAID_SIDECAR: Once = Once::new();
+static SAID_DIRECT: Once = Once::new();
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
@@ -171,12 +176,51 @@ impl NodePool {
             }
             Mode::SpawnUnsafe => warn_spawn_unsafe(),
         }
-        Some(NodePool {
+        if cfg.egress == Egress::Direct {
+            SAID_DIRECT.call_once(|| {
+                eprintln!(
+                    "vitral: WARNING: VITRAL_NODE_EGRESS=direct. Node workers connect to the network directly: \
+                     nothing refuses internal addresses (localhost, private ranges, cloud metadata) for them."
+                );
+            });
+        }
+        let pool = NodePool {
             cfg: cfg.clone(),
             slots: Arc::new(Semaphore::new(cfg.workers)),
             state: Arc::default(),
             spawned: AtomicU64::new(0),
-        })
+            egress: OnceLock::new(),
+        };
+        if cfg.egress == Egress::Guarded && tokio::runtime::Handle::try_current().is_ok() {
+            let _ = pool.egress_url();
+        }
+        Some(pool)
+    }
+
+    /// The URL workers use as their proxy, starting the proxy on first use. `None` when egress is
+    /// `direct`.
+    fn egress_url(&self) -> Result<Option<String>, NodeError> {
+        if self.cfg.egress == Egress::Direct {
+            return Ok(None);
+        }
+        let started = self.egress.get_or_init(|| {
+            let proxy = EgressProxy::start()
+                .map_err(|e| format!("could not start the egress proxy: {e}"))?;
+            eprintln!(
+                "vitral: node egress: guarded proxy on {}. In spawn-unsafe it is advisory: it only sees connections that go through it, and a raw socket or a custom agent bypasses it.",
+                proxy.addr()
+            );
+            Ok(proxy)
+        });
+        match started {
+            Ok(proxy) => Ok(Some(proxy.url())),
+            Err(message) => Err(NodeError::Unavailable(message.clone())),
+        }
+    }
+
+    /// The egress proxy, if it runs (guarded mode, after the first worker or startup).
+    pub fn egress(&self) -> Option<&EgressProxy> {
+        self.egress.get().and_then(|r| r.as_ref().ok())
     }
 
     /// The most workers (and so calls) at one time.
@@ -207,7 +251,8 @@ impl NodePool {
             Ok(Err(_)) => return Err(NodeError::Unavailable("the node pool is closed".into())),
             Err(_) => return Err(NodeError::Busy),
         };
-        let mut worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg))
+        let proxy = self.egress_url()?;
+        let mut worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg, proxy.as_deref()))
             .await
             .map_err(|_| NodeError::Busy)??;
         self.spawned.fetch_add(1, Ordering::Relaxed);
@@ -280,7 +325,8 @@ impl NodePool {
         evicted.into_iter().for_each(drop);
         // The call did not start by its deadline (slow slot, slow start): the same answer as no
         // slot in time, not the action's own timeout.
-        let worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg))
+        let proxy = self.egress_url()?;
+        let worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg, proxy.as_deref()))
             .await
             .map_err(|_| NodeError::Busy)??;
         self.spawned.fetch_add(1, Ordering::Relaxed);
