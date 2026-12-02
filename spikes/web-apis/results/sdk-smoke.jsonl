@@ -1,0 +1,4 @@
+{"sdk":"stripe","pass":true,"eval_ms":8.502585,"call_ms":22.277770999999998,"detail":"GET /v1/balance auth=ok body=0B ua=Stripe/v1 NodeBindings/23.2.0 js={\"ok\":true,\"object\":\"balance\",\"amount\":100}","profile":"release"}
+{"sdk":"openai","pass":true,"eval_ms":43.510116000000004,"call_ms":13.493951000000001,"detail":"GET /v1/models auth=ok body=0B ua=OpenAI/JS 7.67.0 js={\"ok\":true,\"object\":\"list\",\"n\":1}","profile":"release"}
+{"sdk":"resend","pass":true,"eval_ms":4.881418,"call_ms":16.26237,"detail":"POST /emails auth=ok body=77B ua=resend-node:6.41.0 js={\"ok\":true,\"id\":\"em_1\",\"error\":null}","profile":"release"}
+{"sdk":"cloudflare","pass":true,"eval_ms":29.922733,"call_ms":32.810532,"detail":"GET /accounts auth=ok body=0B ua=Cloudflare2/JS 7.3.0 js={\"ok\":true,\"n\":0}","profile":"release"}

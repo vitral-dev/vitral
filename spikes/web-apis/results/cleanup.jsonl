@@ -1,0 +1,14 @@
+{"what":"cancel in place: cancelAll() time","value":"0.94 ms","detail":"clears timers, aborts the in-flight fetch","profile":"release"}
+{"what":"cancel in place: slow socket closed at mock","value":"3 ms after cancel","detail":"AbortController -> CancelHandle drops the request future","profile":"release"}
+{"what":"cancel in place: event loop quiescent","value":"0.3 ms","detail":"run_event_loop returns once nothing is pending","profile":"release"}
+{"what":"cancel in place: callbacks run afterwards","value":"events=[\"fetch-err:AbortError\"] pings=0","detail":"only fetch-err:AbortError expected, 0 pings","profile":"release"}
+{"what":"cancel in place: isolate still usable","value":"Ok(\"pong\")","detail":"a new fetch in the same isolate after cancelAll","profile":"release"}
+{"what":"cancel in place: globals the call wrote","value":"__ev still defined: [\"fetch-err:AbortError\"]","detail":"cancelAll stops pending async work only; state written to globals stays (the engine's RESET_JS is not applied here)","profile":"release"}
+{"what":"cancel in place: AbortSignal.timeout(300) after cancelAll","value":"fired anyway: true","detail":"deno_web's own timer is not in the glue's tracked set; recycling the isolate is what stops it","profile":"release"}
+{"what":"recycle: drop(isolate) time","value":"0.48 ms","detail":"JsRuntime dropped with a timeout, interval and fetch pending","profile":"release"}
+{"what":"recycle: slow socket closed at mock","value":"3 ms after drop","detail":"dropping the runtime drops the resource table","profile":"release"}
+{"what":"recycle: callbacks run afterwards","value":"0 pings in 700 ms","detail":"timers live inside the runtime, so none can fire","profile":"release"}
+{"what":"recycle: replacement isolate creation","value":"8.4 ms","detail":"see `startup` for the distribution","profile":"release"}
+{"what":"CPED via AsyncVariable (JS), A/B interleaved [probe isolate keeps Deno.core: not the production setup]","value":"14 keys, all correct: true","detail":"{\"A:microtask\":\"A\",\"A:then\":\"A\",\"A:await\":\"A\",\"B:microtask\":\"B\",\"B:then\":\"B\",\"B:await\":\"B\",\"A:timeout\":\"A\",\"A:fetch\":\"A\",\"B:fetch\":\"B\",\"A:fetch-body\":\"A\",\"B:fetch-body\":\"B\",\"B:timeout\":\"B\",\"A:await-timer\":\"A\",\"B:await-timer\":\"B\"}","profile":"release"}
+{"what":"CPED set from Rust (scope.set_continuation_preserved_embedder_data) [one call, no interleaving; Deno.core kept to read it back]","value":"all continuations see the token: true","detail":"{\"then\":\"call-42\",\"fetch\":\"call-42\",\"timer\":\"call-42\"}","profile":"release"}
+{"what":"heap cap (128 MiB) with the web extensions","value":"terminated=true cap_hit=true after 105 ms","detail":"near-heap-limit callback from src/isolate.rs works unchanged","profile":"release"}
