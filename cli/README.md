@@ -42,7 +42,7 @@ means the same thing here. They differ in how they work:
 |---|---|---|
 | Talks to | the database (`DATABASE_URL`) | a running engine over HTTP (admin token) |
 | `vitral env list\|get\|set\|unset` | `get` prints the value | `get` masks the value unless `--reveal-env-values` on a local engine; `vitral env remove` is also spelled `vitral env unset` |
-| `vitral logs` | `--function -f`, `--tenant -t`, `--level -l`, `--since -s`, `--limit -n`, `--follow`, `--json` (one JSON object per line) | the same flags and line format, no `--follow`; `--json` prints one document `{"logs": […], "lastId": …}`; `--after <id>` pages forward |
+| `vitral logs` | `--function -f`, `--tenant -t`, `--level -l`, `--since -s`, `--limit -n`, `--follow`, `--json` (one JSON object per line) | the same flags and line format, and `--follow` (no short flag: `-f` is `--function`) in a terminal; with `--follow`, `--json` is one JSON object per line, as in the operations CLI; without it `--json` prints one document `{"logs": […], "lastId": …}`; `--after <id>` pages forward |
 | `vitral keys` | `create`, `list`, `revoke` | `list` only, without the key prefix |
 
 ## Requirements
@@ -149,7 +149,7 @@ same arguments, apply the same safety rules and return the same data. Nothing el
 | `vitral query <table> [--filter col:op[:value]]… [--sort col[:asc\|:desc]] [--count estimate\|exact] [--limit …] [--cursor …]` | Filtered, sorted rows and an optional count. Filters are ANDed; ops: `eq neq gt gte lt lte in contains starts_with is_null not_null is_true is_false` | `POST …/rows` and `POST …/count` |
 | `vitral functions [--unit U] [--kind K] [--visibility V]` | What the engine runs now: name, kind, visibility, unit, `access`, and for public functions the TypeScript types of the arguments and the result | `GET /admin/functions` |
 | `vitral run <function> [--args JSON] [--idempotency-key K]` | Call a public query or mutation. **A mutation changes data.** Needs a server key | `GET /admin/functions` (to find the kind), then `POST /api/query` or `POST /api/mutation` |
-| `vitral logs [--function F] [--tenant T] [--level L] [--since 2h] [--limit N] [--after ID]` | Function `console.*` lines, as the engine binary's `vitral logs` | `GET /admin/logs` |
+| `vitral logs [--function F] [--tenant T] [--level L] [--since 2h] [--limit N] [--after ID] [--follow]` | Function `console.*` lines, as the engine binary's `vitral logs`. `--follow` keeps printing new lines until Ctrl-C (terminal only; the MCP tool refuses it) | `GET /admin/logs` (`?follow=1` for `--follow`) |
 | `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
 | `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
 | `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
@@ -196,7 +196,20 @@ the environment over flags, which other users of the machine can see in the proc
 - `run` uses `POST /api/query` and `POST /api/mutation`. The engine does not run actions over HTTP
   (`POST /api/action` answers 400): an action runs as a job scheduled by a mutation, so `run` refuses
   one and says to call that mutation. Only `public` functions can be called.
-- `logs` has no `--follow` (the route streams); call again with `--after <lastId>`.
+- `vitral logs --follow` streams `GET /admin/logs?follow=1` (NDJSON: the last `--limit` lines, then each
+  new one, polled by the engine every half second). It prints each line as it arrives (no `last id:`
+  trailer); lines appear about 2 s after they are written, because while following the engine sends
+  only rows older than 2 s so none is skipped. It runs until Ctrl-C (SIGINT or SIGTERM, exit 0), until the engine closes the stream
+  (exit 0), or until stdout is a closed pipe (`vitral logs --follow | head`, exit 0). An error line
+  from the engine (`{"error":"internal error"}`) or a dropped connection exits 1; the line is never
+  printed as a log line. With `--json` each line is one JSON object (a failure ends the output with a
+  one-line `{"error": …}` object). It has no timeout and no cap on the whole stream; a single line is
+  limited to 4 MiB. The safety rules are the ones of a one-shot `logs`: a remote engine needs both
+  `--dangerously-allow-remote-engine` and `--allow-remote-data`, checked before the stream is opened.
+- `follow` exists in the MCP tool's schema so the surfaces list the same fields, but the MCP server
+  refuses `follow: true` at once, before any request: a tool call must return, and stdout carries the
+  protocol and nothing else. Over MCP, call `logs` again with `after` set to the last `lastId`; to
+  watch live, run `vitral logs --follow` in a terminal.
 - `keys list` is the only key operation: creating or revoking a key puts a secret in the output or
   cannot be undone, so use the engine binary's own `vitral keys` for that.
 

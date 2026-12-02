@@ -8,13 +8,14 @@ import type { Readable, Writable } from "node:stream";
 
 import { componentLines, type Deps, defaultDeps, displayPath, type Mode, runOnce, successLine } from "./commands.ts";
 import { type Config, type Env, parseArgs, USAGE_HEAD, USAGE_TAIL, UsageError } from "./config.ts";
-import type { Transport } from "./http.ts";
+import type { StreamTransport, Transport } from "./http.ts";
 import { ProjectSession } from "./project.ts";
 import { Debouncer, DeployQueue } from "./queue.ts";
 import { Reporter, type Stream } from "./report.ts";
 import { commandSummary, missingStdin, parseToolArgs, type ToolParsed } from "./tools/args.ts";
 import { ToolError } from "./tools/errors.ts";
-import { formatResult, runTool, startupWarnings } from "./tools/index.ts";
+import { formatResult, runTool, type Runtime, startupWarnings } from "./tools/index.ts";
+import type { AnyTool } from "./tools/types.ts";
 import { VERSION } from "./version.ts";
 import { type Watcher, watchConfig, watchTree } from "./watch.ts";
 
@@ -126,8 +127,72 @@ export interface MainOptions {
   dev?: Omit<DevOptions, "stop"> & { stop?: Promise<unknown> };
   /** How the engine tools reach the engine; tests inject a fake one. */
   transport?: Transport;
+  /** How a streaming tool (`vitral logs --follow`) reaches the engine; tests inject a fake one. */
+  streamTransport?: StreamTransport;
   /** Resolves when `vitral mcp start` should stop (it also stops when stdin closes). */
   mcpStop?: Promise<unknown>;
+  /**
+   * Resolves when a streaming command (`vitral logs --follow`) should stop. Without it the command
+   * stops on SIGINT or SIGTERM. A stream also ends when the engine closes it or stdout is gone.
+   */
+  followStop?: Promise<unknown>;
+}
+
+/** Writes the items of a streaming command as they arrive, and stops the stream when it cannot. */
+class FollowOutput {
+  private readonly abort = new AbortController();
+  private readonly onSignal = () => this.abort.abort();
+  private readonly onStdoutError = (err: Error) => this.writeFailed(err);
+  private failure: Error | undefined;
+  /** stdout was closed by the reader (`vitral logs --follow | head`): not an error. */
+  brokenPipe = false;
+
+  constructor(
+    private readonly io: Io,
+    private readonly format: (item: unknown) => string,
+    private readonly json: boolean,
+    stop: Promise<unknown> | undefined,
+  ) {
+    if (stop === undefined) {
+      process.on("SIGINT", this.onSignal);
+      process.on("SIGTERM", this.onSignal);
+    } else {
+      void stop.then(() => this.abort.abort());
+    }
+    // A pipe that closes reports EPIPE as an event on the stream, not as an exception of `write`.
+    (this.io.stdout as { on?: (event: string, listener: (err: Error) => void) => unknown }).on?.("error", this.onStdoutError);
+  }
+
+  get signal(): AbortSignal {
+    return this.abort.signal;
+  }
+
+  private writeFailed(err: Error): void {
+    if ((err as NodeJS.ErrnoException).code === "EPIPE") this.brokenPipe = true;
+    else this.failure ??= err;
+    this.abort.abort();
+  }
+
+  /** One item, one write: nothing is held back. */
+  emit = (item: unknown): void => {
+    if (this.abort.signal.aborted) return;
+    try {
+      this.io.stdout.write(`${this.json ? JSON.stringify(item) : this.format(item)}\n`);
+    } catch (err) {
+      this.writeFailed(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  /** Ends the command: throws what stopped it, other than a closed pipe. */
+  finish(): void {
+    if (this.failure !== undefined) throw new ToolError(`cannot write to stdout: ${this.failure.message}`);
+  }
+
+  dispose(): void {
+    process.off("SIGINT", this.onSignal);
+    process.off("SIGTERM", this.onSignal);
+    (this.io.stdout as { off?: (event: string, listener: (err: Error) => void) => unknown }).off?.("error", this.onStdoutError);
+  }
 }
 
 /** `vitral --help`: the project commands, then the engine tools from the registry. */
@@ -151,13 +216,15 @@ async function readStdin(stdin: Io["stdin"]): Promise<string | undefined> {
 async function toolCommand(parsed: Extract<ToolParsed, { kind: "tool" }>, io: Io, options: MainOptions): Promise<number> {
   const { tool, settings, json } = parsed;
   const input = { ...parsed.input };
+  const streams = tool.cli.stream !== undefined && input[tool.cli.stream.field] === true;
   const fail = (err: unknown): number => {
     if (!(err instanceof Error)) throw err;
     const usage = err instanceof UsageError;
     if (!usage && !(err instanceof ToolError)) throw err;
     if (json) {
       const code = err instanceof ToolError ? err.code : "usage";
-      io.stdout.write(`${JSON.stringify({ error: { message: err.message, code, status: err instanceof ToolError ? err.status : 0 } }, null, 2)}\n`);
+      // A stream's stdout is one JSON object per line, so its error is one line too.
+      io.stdout.write(`${JSON.stringify({ error: { message: err.message, code, status: err instanceof ToolError ? err.status : 0 } }, null, streams ? undefined : 2)}\n`);
     } else {
       io.stderr.write(`vitral ${tool.cli.command}: ${err.message}\n`);
     }
@@ -177,11 +244,34 @@ async function toolCommand(parsed: Extract<ToolParsed, { kind: "tool" }>, io: Io
       }
     }
     for (const warning of startupWarnings(settings, "cli")) io.stderr.write(`vitral: warning: ${warning}\n`);
-    const result = await runTool(tool, input, { settings, ...(options.transport === undefined ? {} : { transport: options.transport }) });
+    const runtime: Runtime = {
+      settings,
+      ...(options.transport === undefined ? {} : { transport: options.transport }),
+      ...(options.streamTransport === undefined ? {} : { streamTransport: options.streamTransport }),
+    };
+    if (tool.cli.stream !== undefined && streams) return await streamCommand(tool, input, runtime, io, json, options.followStop);
+    const result = await runTool(tool, input, runtime);
     io.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatResult(tool, result)}\n`);
     return 0;
   } catch (err) {
     return fail(err);
+  }
+}
+
+/**
+ * Runs a tool that streams (`vitral logs --follow`): each item is printed as it arrives, and the
+ * command ends on Ctrl-C (SIGINT/SIGTERM), when the engine closes the stream, or when stdout is a
+ * closed pipe. All three exit 0; a failure (the engine's error line, a dropped connection) throws.
+ * The final result is not printed: the items already were, and a trailer would look like one.
+ */
+async function streamCommand(tool: AnyTool, input: Record<string, unknown>, runtime: Runtime, io: Io, json: boolean, stop: Promise<unknown> | undefined): Promise<number> {
+  const out = new FollowOutput(io, tool.cli.stream!.format, json, stop);
+  try {
+    await runTool(tool, input, { ...runtime, follow: { signal: out.signal, emit: out.emit } });
+    out.finish();
+    return 0;
+  } finally {
+    out.dispose();
   }
 }
 

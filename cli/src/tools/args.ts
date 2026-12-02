@@ -217,6 +217,13 @@ export function parseToolArgs(argv: readonly string[], env: Env): ToolParsed | n
     }
     const common = (COMMON_VALUE_FLAGS as readonly string[]).includes(name);
     const spec = specs[name];
+    // A tool's own boolean flag (`--follow`) takes no value, and the word after it is not its value.
+    if (!common && spec?.type === "boolean") {
+      if (eq !== -1) throw new UsageError(`--${name} takes no value`);
+      if (own[spec.field] !== undefined) throw new UsageError(`--${name} was given twice`);
+      own[spec.field] = [true];
+      continue;
+    }
     if (!common && spec === undefined) throw new UsageError(`unknown option: --${name}`);
     let value: string | undefined;
     if (eq !== -1) value = arg.slice(eq + 1);

@@ -46,16 +46,25 @@ agent skills ([skills/](../skills/README.md)).
 | `vitral query <table> [--filter col:op[:value]] [--sort col[:dir]] [--count mode]` | `POST …/rows`, `POST …/count` | admin token |
 | `vitral functions` | `GET /admin/functions` | admin token |
 | `vitral run <function> [--args JSON]` | `POST /api/query`, `POST /api/mutation` | server key (`VITRAL_KEY`) and admin token |
-| `vitral logs [--function] [--tenant] [--level] [--since] [--limit]` | `GET /admin/logs` | admin token |
+| `vitral logs [--function] [--tenant] [--level] [--since] [--limit] [--after] [--follow]` | `GET /admin/logs` (`?follow=1` for `--follow`) | admin token |
 | `vitral metrics` | `GET /metrics` | metrics token (`VITRAL_METRICS_TOKEN`) |
 | `vitral env list`, `vitral env get <name>`, `vitral env set <name> <value\|->`, `vitral env remove <name>` | `GET /admin/env`, `GET\|PUT\|DELETE /admin/env/{name}` | admin token |
 | `vitral keys list` | `GET /admin/keys` | admin token |
 | `vitral mcp start` | all of the above, as MCP tools | the same |
 
 The vocabulary matches the operations CLI where the admin routes allow it: `vitral logs` takes
-`--function`, `--tenant`, `--level`, `--since` and `--limit` (no `--follow`), and `vitral env unset` is
-an alias of `vitral env remove`. Differences: the developer CLI masks environment values, lists keys
-without their prefix, and has no `keys create` or `keys revoke`.
+`--function`, `--tenant`, `--level`, `--since`, `--limit` and `--follow` (which has no short flag:
+`-f` is `--function`), and `vitral env unset` is an alias of `vitral env remove`. Differences: the
+developer CLI masks environment values, lists keys without their prefix, and has no `keys create` or
+`keys revoke`.
+
+`vitral logs --follow` prints the last `--limit` lines (or, with `--after`, the first `--limit` lines
+after that id), then each new one as it arrives. Lines appear about 2 s after they are written: while
+following, the engine sends only rows older than 2 s so none is skipped. It runs until Ctrl-C,
+until the engine closes the stream, or until stdout is a closed pipe (all exit 0). With `--json` it
+prints one JSON object per line. An error from the engine mid-stream or a dropped connection exits 1.
+It is for a terminal: the MCP server's `logs` tool refuses `follow: true` (a tool call must return);
+over MCP, call `logs` again with `after` set to the last `lastId`.
 
 Safety defaults, the same on every entry point: an engine that is not on this machine (URL host not
 `localhost` or a loopback address) is blocked unless `--dangerously-allow-remote-engine`; on such an

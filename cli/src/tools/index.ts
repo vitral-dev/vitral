@@ -1,7 +1,7 @@
 // The registry and the one way to run a tool. `mcp.ts` and `tools/args.ts` (the CLI) both build
 // from `TOOLS` and call `runTool`; neither defines a tool or decides what is allowed.
 import { DEFAULT_URL, normalizeUrl, type Env } from "../config.ts";
-import type { Transport } from "../http.ts";
+import type { StreamTransport, Transport } from "../http.ts";
 import { envGet, envList, envRemove, envSet } from "./env.ts";
 import { data, query } from "./data.ts";
 import { type Credentials, EngineApi } from "./engine-api.ts";
@@ -14,7 +14,7 @@ import { authorize, checkDisabled, DEFAULT_POLICY, type Policy, splitList } from
 import { scrubMessage, scrubValue } from "./secrets.ts";
 import { status } from "./status.ts";
 import { tables } from "./tables.ts";
-import type { AnyTool, ToolContext } from "./types.ts";
+import type { AnyTool, FollowSink, ToolContext } from "./types.ts";
 
 /** Every tool, in the order the help and the MCP tool list show them. */
 export const TOOLS: readonly AnyTool[] = [
@@ -107,6 +107,13 @@ export interface Runtime {
   settings: Settings;
   /** Tests inject a fake one. */
   transport?: Transport;
+  /** Tests inject a fake one for streams (`logs --follow`). */
+  streamTransport?: StreamTransport;
+  /**
+   * Where a streaming tool puts its items. Only the CLI gives one: the MCP server never does, so
+   * a tool asked to stream there refuses before it sends anything.
+   */
+  follow?: FollowSink;
 }
 
 export function credentialsOf(settings: Settings): Credentials {
@@ -139,7 +146,7 @@ export async function runTool(tool: AnyTool, rawInput: unknown, runtime: Runtime
   }
   const parsed = tool.input.safeParse(rawInput ?? {});
   if (!parsed.success) throw new InputError(`${tool.name}: ${describeIssues(parsed.error.issues)}`);
-  const base = new EngineApi(settings.url, creds, runtime.transport);
+  const base = new EngineApi(settings.url, creds, runtime.transport, null, runtime.streamTransport);
   const ctx: ToolContext = {
     api: decision.allowed ? base : base.blockedFor(decision.reason ?? "blocked"),
     url: settings.url,
@@ -148,6 +155,11 @@ export async function runTool(tool: AnyTool, rawInput: unknown, runtime: Runtime
     policy: settings.policy,
     has: { adminToken: creds.admin !== undefined, metricsToken: creds.metrics !== undefined, serverKey: creds.key !== undefined },
     secrets: new Set(),
+    // What a stream emits is scrubbed here, as the final result is below.
+    follow:
+      runtime.follow === undefined
+        ? undefined
+        : { signal: runtime.follow.signal, emit: (item) => runtime.follow!.emit(scrubValue(item, [...known, ...ctx.secrets])) },
   };
   try {
     const value = await tool.handler(ctx, parsed.data);

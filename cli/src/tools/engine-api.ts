@@ -7,7 +7,15 @@
 //   - send anything while the safety policy blocks the engine.
 // Requests carry the same headers as `deploy` (`requestHeaders`: bearer, JSON, a CLI User-Agent;
 // nothing a browser would add).
-import { type HttpResponse, nodeTransport, requestHeaders, type Transport } from "../http.ts";
+import {
+  type HttpResponse,
+  nodeStreamTransport,
+  nodeTransport,
+  requestHeaders,
+  StreamCutError,
+  type StreamTransport,
+  type Transport,
+} from "../http.ts";
 import { MissingCredentialError, SafetyError, ToolError } from "./errors.ts";
 import { scrubMessage } from "./secrets.ts";
 
@@ -67,6 +75,18 @@ export interface ApiResponse {
 
 export const REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** The longest single line of a stream. The stream as a whole has no cap and no timeout. */
+export const MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024;
+
+/** A `GET` whose answer stays open and is read line by line (`logs --follow`). */
+export interface StreamApiRequest {
+  route: string;
+  query?: Record<string, string | number | undefined>;
+  /** Called for each line, as it arrives. If it throws, the stream is closed and `stream` rethrows. */
+  onLine: (line: string) => void;
+  /** Aborting closes the stream; `stream` then returns normally. */
+  signal: AbortSignal;
+}
 
 export class EngineApi {
   constructor(
@@ -75,11 +95,12 @@ export class EngineApi {
     private readonly transport: Transport = nodeTransport,
     /** `null`: allowed. A string: the reason every request is refused. */
     private readonly blocked: string | null = null,
+    private readonly streamTransport: StreamTransport = nodeStreamTransport,
   ) {}
 
   /** The same engine, with every request refused for `reason`. */
   blockedFor(reason: string): EngineApi {
-    return new EngineApi(this.baseUrl, this.credentials, this.transport, reason);
+    return new EngineApi(this.baseUrl, this.credentials, this.transport, reason, this.streamTransport);
   }
 
   private secrets(): string[] {
@@ -131,6 +152,80 @@ export class EngineApi {
       throw this.failure(route.auth, res.status, json, res.text, req.route);
     }
     return { status: res.status, json, text: res.text };
+  }
+
+  /**
+   * Opens a `GET` on an allowed route and hands each line of the answer to `onLine` until the
+   * engine ends the stream or `signal` aborts. The same checks as `request` come first (route
+   * allow-list, the safety gate, the credential). There is no timeout: a quiet stream is not a dead
+   * one, and the engine may send nothing until the first line exists.
+   */
+  async stream(req: StreamApiRequest): Promise<void> {
+    const route = ROUTES.find((r) => r.method === "GET" && r.path.test(req.route));
+    if (route === undefined) throw new Error(`engine route not allowed: GET ${req.route}`);
+    if (this.blocked !== null) throw new SafetyError(this.blocked);
+    const token = this.tokenFor(route.auth);
+    const query = new URLSearchParams();
+    for (const [name, value] of Object.entries(req.query ?? {})) {
+      if (value !== undefined) query.set(name, String(value));
+    }
+    const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+    const headers: Record<string, string> = { ...requestHeaders(token ?? "", ""), accept: "application/x-ndjson" };
+    if (token === undefined) delete headers.authorization;
+    // An error thrown by `onLine` closes the stream, then comes out of here unchanged.
+    const stop = new AbortController();
+    const relay = () => stop.abort();
+    if (req.signal.aborted) stop.abort();
+    else req.signal.addEventListener("abort", relay, { once: true });
+    let thrown: { error: unknown } | undefined;
+    let res;
+    try {
+      res = await this.streamTransport({
+        url: `${this.baseUrl}${req.route}${suffix}`,
+        method: "GET",
+        headers,
+        body: "",
+        signal: stop.signal,
+        maxLineBytes: MAX_STREAM_LINE_BYTES,
+        onLine: (line) => {
+          if (thrown !== undefined) return;
+          try {
+            req.onLine(line);
+          } catch (error) {
+            thrown = { error };
+            stop.abort();
+          }
+        },
+      });
+    } catch (err) {
+      if (thrown !== undefined) throw thrown.error;
+      const reason = err instanceof Error ? err.message : String(err);
+      // The engine had answered: the stream was cut, which is not the same as an engine that is down.
+      if (err instanceof StreamCutError) {
+        throw new ToolError(
+          scrubMessage(`the log stream from ${this.baseUrl} was cut: ${reason}`, this.secrets()),
+          0,
+          "stream_dropped",
+        );
+      }
+      throw new ToolError(
+        scrubMessage(`cannot reach the engine at ${this.baseUrl}: ${reason}`, this.secrets()),
+        0,
+        "unreachable",
+      );
+    } finally {
+      req.signal.removeEventListener("abort", relay);
+    }
+    if (thrown !== undefined) throw thrown.error;
+    if (!res.aborted && (res.status < 200 || res.status > 299)) {
+      let json: unknown;
+      try {
+        json = JSON.parse(res.text);
+      } catch {
+        json = undefined;
+      }
+      throw this.failure(route.auth, res.status, json, res.text, req.route);
+    }
   }
 
   /** Throws `MissingCredentialError` if the credential for `auth` was not given, before any request. */

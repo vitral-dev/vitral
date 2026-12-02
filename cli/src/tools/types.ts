@@ -35,6 +35,21 @@ export interface CliSpec {
   stdin?: string;
   /** Lines of examples for `vitral <command> --help`. */
   examples?: string[];
+  /**
+   * The command can stream: with the boolean input `field` true, the CLI prints each item the
+   * handler emits as it arrives (`format` for text, the item itself as one JSON object per line
+   * with `--json`) and prints no result at the end. The MCP server cannot stream: it gives the
+   * handler no sink, and the handler must refuse.
+   */
+  stream?: { field: string; format: (item: any) => string };
+}
+
+/** Where a streaming handler puts what it reads, and how it learns the caller wants to stop. */
+export interface FollowSink {
+  /** Aborted by SIGINT/SIGTERM, a closed stdout or a test: the handler must stop and return. */
+  signal: AbortSignal;
+  /** Hands one item to the caller (already scrubbed of secrets by `runTool`). */
+  emit: (item: unknown) => void;
 }
 
 export interface FlagSpec {
@@ -65,6 +80,8 @@ export interface ToolContext {
   has: { adminToken: boolean; metricsToken: boolean; serverKey: boolean };
   /** Values that must not appear in the output (an environment value the tool handled). */
   secrets: Set<string>;
+  /** Where a streaming tool puts its items; undefined where nothing can stream (the MCP server). */
+  follow: FollowSink | undefined;
 }
 
 export interface ToolDef<S extends z.ZodType = z.ZodType, R = unknown> {

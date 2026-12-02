@@ -19,9 +19,14 @@ vitral logs --after 120 --json            # only lines newer than id 120
 
 Flags as in the engine's own `vitral logs`: `--function`, `--tenant`, `--level` (`debug log info warn
 error`, this level and above), `--since` (`30m`, `2h`, `7d` or an RFC 3339 time), `--limit` (1-1000,
-default 100). There is no `--follow`: call again with `--after <lastId>` to see new lines. Result:
-`logs` (each with `id`, `ts`, `execId`, `function`, `kind`, `tenant`, `level`, `message`, `ok`) and
-`lastId`. Lines of one call share `execId`; `ok: false` marks a call that failed.
+default 100). To see newer lines call again with `--after <lastId>`. Result: `logs` (each with
+`id`, `ts`, `execId`, `function`, `kind`, `tenant`, `level`, `message`, `ok`) and `lastId`. Lines of
+one call share `execId`; `ok: false` marks a call that failed.
+
+`vitral logs --follow` (no short flag: `-f` is `--function`) keeps printing new lines until Ctrl-C;
+with `--json` it prints one JSON object per line and no `lastId`. It is for a person watching a
+terminal. Do not use it as an agent: a command that never ends hangs your turn, and the MCP `logs`
+tool refuses `follow: true` on purpose. Poll with `--after <lastId>` (or the tool's `after`) instead.
 
 Start from `--level error --since 1h`, then narrow by `--function` and widen the level.
 
