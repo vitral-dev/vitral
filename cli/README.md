@@ -4,8 +4,17 @@ The Vitral **developer** CLI: it watches your scene files, bundles them, pushes 
 development engine, and writes the generated types. It also inspects a running engine (schema,
 data, functions, logs, metrics, environment variables) through one set of tools that is offered
 three ways: as CLI subcommands, as an [MCP server](#the-mcp-server), and as
-[agent skills](../skills/README.md). MIT licensed. Not published to npm yet (`private`, `0.0.0`):
-build it from this repository (see [Development](#development)).
+[agent skills](../skills/README.md). MIT licensed. Published to npm as `@vitral-dev/cli`:
+
+```sh
+npm i -D @vitral-dev/cli
+./node_modules/.bin/vitral --help
+npx -y @vitral-dev/cli --help      # or: npx -y @vitral-dev/cli dev
+```
+
+Use the **scoped** name. The unscoped `vitral` on npm is a different, third-party package:
+do not `npm install vitral` or run `npx vitral`.
+To work on the CLI itself, build it from this repository (see [Development](#development)).
 
 ```sh
 vitral dev       # deploy once, then again on every save
@@ -14,7 +23,7 @@ vitral codegen   # lint, bundle, ask the engine for the types (dry run), write t
 vitral status    # which engine, is it reachable, is the token accepted, what is deployed
 vitral tables    # tables and columns          vitral functions   # functions and their types
 vitral data <table>   vitral query <table> --filter …   vitral run <function>   vitral logs   vitral metrics
-vitral env list|get|set|remove                  vitral keys list
+vitral env list|get|set|remove                  vitral keys list|create|revoke   # create, revoke: opt-in, see Safety
 vitral mcp start # the same tools as an MCP server on stdio
 vitral --help
 vitral --version
@@ -32,8 +41,10 @@ your project's dependencies, not a global install:
 ./node_modules/.bin/vitral dev
 ```
 
-This package is not published to npm, so `npx` and `bunx` have nothing to fetch: build it from this
-repository and call the binary by path.
+`npx -y @vitral-dev/cli <command>` and `bunx @vitral-dev/cli <command>` fetch this package without
+installing it. Never run `npx vitral`: it resolves to the unscoped `vitral` package on npm, a
+different, third-party program, so always write the scoped name. To run a build from this
+repository instead, call the binary by path (`node cli/dist/vitral.js`).
 
 The two programs overlap in vocabulary on purpose, so a command you know from the operations CLI
 means the same thing here. They differ in how they work:
@@ -43,7 +54,7 @@ means the same thing here. They differ in how they work:
 | Talks to | the database (`DATABASE_URL`) | a running engine over HTTP (admin token) |
 | `vitral env list\|get\|set\|unset` | `get` prints the value | `get` masks the value unless `--reveal-env-values` on a local engine; `vitral env remove` is also spelled `vitral env unset` |
 | `vitral logs` | `--function -f`, `--tenant -t`, `--level -l`, `--since -s`, `--limit -n`, `--follow`, `--json` (one JSON object per line) | the same flags and line format, and `--follow` (no short flag: `-f` is `--function`) in a terminal; with `--follow`, `--json` is one JSON object per line, as in the operations CLI; without it `--json` prints one document `{"logs": […], "lastId": …}`; `--after <id>` pages forward |
-| `vitral keys` | `create`, `list`, `revoke` | `list` only, without the key prefix |
+| `vitral keys` | `create`, `list`, `revoke` | `list` always (without the key prefix); `create` and `revoke` only with `VITRAL_ALLOW_KEY_MANAGEMENT=1` (or `--allow-key-management`), for server keys (`vtk_`) |
 
 ## Requirements
 
@@ -153,9 +164,11 @@ same arguments, apply the same safety rules and return the same data. Nothing el
 | `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
 | `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
 | `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
-| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --version` prints 0.0.0, the developer CLI, before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
+| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --help` prints "Developer CLI for Vitral" before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
 | `vitral env remove <name>` | Remove a variable from the engine's table (a container variable stays). Also spelled `vitral env unset`. **Changes the engine** | `DELETE /admin/env/{name}` |
 | `vitral keys list` | Server keys: id, name, tenant scope, created, last used, revoked. Never the key, a prefix of it or its hash | `GET /admin/keys` |
+| `vitral keys create <name> [--tenant T]` | Create a server key (`vtk_`; name and tenant: 1–64 of `A-Z a-z 0-9 _ . -`). **The key is printed once** and never shown again: the engine keeps only its hash. **Changes the engine.** Only with `VITRAL_ALLOW_KEY_MANAGEMENT=1` (or `--allow-key-management`); otherwise it fails and sends nothing | `POST /admin/keys` |
+| `vitral keys revoke <name-or-id>` | Revoke a server key by its id or by the name of the active key. **Cannot be undone**; clients that use the key are refused from then on. Prints the key's metadata, never the key. Same opt-in as `keys create` | `DELETE /admin/keys/{name-or-id}` |
 | `vitral mcp start` | The same tools as an MCP server (below) | |
 
 `vitral <command> --help` shows the arguments of one command. Each tool is also an MCP tool
@@ -186,8 +199,10 @@ the environment over flags, which other users of the machine can see in the proc
   transaction as a read-only role with bound parameters, and the tool only builds a page request
   (table, columns, filters from the operator list above, one sort, a page size, a cursor): there is no
   SQL, no function name and no write in it. The routes that write (`…/writes`) and reveal masked
-  values (`…/reveal`) are not reachable from the tools, nor are deploy, key management, export or the
-  metrics reset (`src/tools/engine-api.ts` lists the only routes a tool can call, and a test pins it).
+  values (`…/reveal`) are not reachable from the tools, nor are deploy, data-browser keys
+  (`/admin/admin-keys`), export or the metrics reset (`src/tools/engine-api.ts` lists the only routes a
+  tool can call, and a test pins it). `POST /admin/keys` and `DELETE /admin/keys/{name-or-id}` are on
+  that list only when key management is on.
 - The engine has no ad-hoc read-only query route over HTTP. The SQL read logins (`vitral sql
   readers`) are Postgres logins for BI tools and the CLI never opens a database connection, so `query`
   is "filtered, sorted rows plus a count", which is what the data browser offers.
@@ -210,8 +225,14 @@ the environment over flags, which other users of the machine can see in the proc
   refuses `follow: true` at once, before any request: a tool call must return, and stdout carries the
   protocol and nothing else. Over MCP, call `logs` again with `after` set to the last `lastId`; to
   watch live, run `vitral logs --follow` in a terminal.
-- `keys list` is the only key operation: creating or revoking a key puts a secret in the output or
-  cannot be undone, so use the engine binary's own `vitral keys` for that.
+- `keys list` is always available. `keys create` and `keys revoke` (server keys, `vtk_`, through
+  `/admin/keys`) exist only with `VITRAL_ALLOW_KEY_MANAGEMENT=1` (or `--allow-key-management`): creating
+  a key puts its secret in the tool's output, and a revoked key cannot be brought back. Without the
+  opt-in the MCP server does not list them, and the CLI and `runTool` refuse them with a message that
+  names the variable and the flag. `keys create` returns the key once, in the result's `key` field
+  (and on one line of the CLI's output); nothing logs it, stores it, or puts it in the environment, and if
+  a call fails after the engine issued it, the error is scrubbed of it. Data-browser keys (`vak_`,
+  `/admin/admin-keys`) are not managed here: use the engine binary's `vitral admin-keys`.
 
 ## Safety
 
@@ -224,6 +245,7 @@ The same rules apply to the CLI subcommands and the MCP server, because both cal
 | `--dangerously-allow-remote-engine` | Allow an engine that is not on this machine. `env set` and `env remove`, and the tools that return no application data, now work; `run` also needs `--allow-remote-data` |
 | `--allow-remote-data` | Also allow, on such an engine, the tools that return application data: `data`, `query`, `run` and `logs`. It needs the flag above too: reading rows or logs, which can hold personal data, from a remote engine takes both |
 | `--reveal-env-values` | `env get` shows the value instead of `••••` and its length. Honored for a local engine only; ignored (with a warning) for any other |
+| `--allow-key-management` | Offer `keys create` and `keys revoke` (`keys_create`, `keys_revoke` over MCP). Off by default. The same switch is the environment variable `VITRAL_ALLOW_KEY_MANAGEMENT`, which is on only when its value is exactly `1` or `true` (any case): unset, empty, `0`, `false`, `yes` or any other text leaves it off. `status` reports it; the MCP server says at startup whether it is off or on |
 | `--disable-tools a,b` | Tools that must not run. A tool name (`run`, `env_set`) or a prefix that disables a group (`env` disables `env_list`, `env_get`, `env_set` and `env_remove`). A name that matches no tool is a usage error, so a typo cannot leave a tool on. The MCP server does not list them |
 
 Notes:
@@ -250,7 +272,8 @@ VITRAL_ADMIN_TOKEN=… vitral mcp start --url http://127.0.0.1:8080 --disable-to
 ```
 
 Register it in an MCP client as a stdio server whose command runs the built CLI with `mcp start`
-(the package is not published: build it with `bun run build`, which writes `cli/dist/vitral.js`).
+(from a project that installed `@vitral-dev/cli` that is `./node_modules/.bin/vitral`; from a checkout of
+this repository, build it with `bun run build`, which writes `cli/dist/vitral.js`).
 The shape is the usual `mcpServers` entry; use your client's own configuration file:
 
 ```json
@@ -269,8 +292,9 @@ The shape is the usual `mcpServers` entry; use your client's own configuration f
 ```
 
 Add `VITRAL_METRICS_TOKEN` and `VITRAL_KEY` to `env` to enable `metrics` and `run`. Each tool carries
-`readOnlyHint` and `destructiveHint` annotations from its safety definition (`env_set`, `env_remove`
-and `run` are the tools that change something), and a result larger than 400,000 characters is cut
+`readOnlyHint` and `destructiveHint` annotations from its safety definition (`env_set`, `env_remove`,
+`run`, and with key management on `keys_create` and `keys_revoke`, are the tools that change
+something), and a result larger than 400,000 characters is cut
 with a note. A failure is an error result with the same message the CLI prints, never a protocol error.
 
 ## Skills

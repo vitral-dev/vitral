@@ -40,7 +40,10 @@ export class Client {
     const engine = options.engine ?? fakeEngine();
     this.done = startMcp({
       runtime: {
-        settings: settings({ ...(options.url === undefined ? {} : { url: options.url }), ...(options.policy === undefined ? {} : { policy: options.policy }) }),
+        // Key management is ON unless the test says `allowKeyManagement: false`: the helper's default
+        // serves the whole registry (parity.test.ts compares the listing with `TOOL_NAMES`). The
+        // product's default is off; the tests that cover it pass `allowKeyManagement: false`.
+        settings: settings({ ...(options.url === undefined ? {} : { url: options.url }), policy: { allowKeyManagement: true, ...options.policy } }),
         transport: engine.transport,
         // Given, so a test can show that a refused `follow` never reaches it either.
         streamTransport: engine.stream,

@@ -9,7 +9,7 @@ import type { AnyTool, FlagSpec } from "./types.ts";
 
 /** Flags every tool command and `mcp start` take. */
 const COMMON_VALUE_FLAGS = ["url", "token", "metrics-token", "key", "disable-tools"] as const;
-const COMMON_BOOLEAN_FLAGS = ["dangerously-allow-remote-engine", "allow-remote-data", "reveal-env-values"] as const;
+const COMMON_BOOLEAN_FLAGS = ["dangerously-allow-remote-engine", "allow-remote-data", "reveal-env-values", "allow-key-management"] as const;
 
 export const COMMON_HELP = `Connection (env in brackets):
   --url <url>            Engine URL                     [VITRAL_URL, default http://127.0.0.1:8080]
@@ -22,6 +22,8 @@ Safety:
   --allow-remote-data                 Also allow reading rows, query results and logs from it
                                       (needs the flag above too)
   --reveal-env-values                 Show environment values (local engines only; masked otherwise)
+  --allow-key-management              Offer keys create / keys revoke (server API keys). Off by default;
+                                      same as VITRAL_ALLOW_KEY_MANAGEMENT=1 or true
   --disable-tools <a,b>               Tools that must not run (a tool name, or a prefix like env)
 
 Output:

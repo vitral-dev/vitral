@@ -10,6 +10,9 @@
 //! `commits` row (`origin = 'ext'`). Numbering, fan-out, `catch_up` and optimistic validation then
 //! treat it like any other commit, and it rolls back together with the data.
 //!
+//! Derived data (`index_entries`, `search_index`, `vectors`) is not touched by a raw write; the
+//! engine's reconciler (`extreconcile.rs`) rebuilds it from the current rows afterwards.
+//!
 //! The objects live in the engine's own schema and are created by [`ensure`] at boot, only when
 //! the feature is on. When it is off, [`ensure`] removes them if a previous run left them.
 
@@ -230,6 +233,13 @@ create unlogged table if not exists ext_pending (
 create index if not exists ext_pending_xid on ext_pending (xid);
 create unlogged table if not exists ext_mark (xid xid8 not null default pg_current_xact_id());
 create index if not exists ext_mark_xid on ext_mark (xid);
+-- Where the reconciler (`extreconcile.rs`) got to: the last `commits.num` it handled. A logged
+-- table, so a crash does not send it back to the start.
+create table if not exists ext_reconcile_state (
+  id boolean primary key default true check (id),
+  cursor bigint not null default 0,
+  scanned_at timestamptz not null default now()
+);
 "#;
 
 /// FNV-1a over the UTF-8 bytes, as a signed 32-bit integer: the same value as
@@ -603,6 +613,21 @@ pub async fn ensure_with(
             Err(fail) => Err(fail.msg),
         };
     }
+    // Before anything is installed or started: the capture functions are `SECURITY DEFINER` with
+    // the schema on their `search_path`, so a role that can create objects there could plant an
+    // overload that runs as this role. An existing install is left alone (not dropped); the start
+    // is refused.
+    let holders = create_holders(pool, &schema).await?;
+    if !holders.is_empty() {
+        let schema = quote_ident(&schema);
+        let list = holders.join(", ");
+        return Err(format!(
+            "external writes: {list} can CREATE in schema {schema}, and the capture functions \
+             run as the engine role with that schema on their search_path, so such a role could \
+             plant an overload that runs as the engine; refusing to enable the capture. Run \
+             `REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC` (and from the other roles listed)"
+        ));
+    }
     let (pre, rest) = install_parts(&schema, cfg);
     let print = fingerprint(&format!("{pre}{rest}"));
     let job = Job::Install {
@@ -613,12 +638,39 @@ pub async fn ensure_with(
     };
     run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
     // An unchanged install skips the check above, but the Rust key may have changed since: check
-    // again, and take the capture out rather than leave it running on mismatched locks.
-    if let Err(err) = probe_with(pool, rust_key).await {
-        let _ = run_locked(pool, &Job::Remove, rust_key).await;
-        return Err(err);
+    // again. A mismatch takes the capture out rather than leave it running on mismatched locks; any
+    // other error (a pool timeout, a dropped connection, a missing function) fails the start but
+    // leaves the capture as it is: it says nothing about the key.
+    match probe_job(pool, rust_key).await {
+        Ok(()) => Ok(()),
+        Err(JobError::Key(msg)) => match run_locked(pool, &Job::Remove, rust_key).await {
+            Ok(()) => Err(format!("{msg} (the capture objects were removed)")),
+            // The capture is still installed, on mismatched locks: say so.
+            Err(fail) => Err(format!(
+                "{msg} (removing the capture objects failed: {}; the triggers are still installed: \
+                 drop the `vitral_ext_*` triggers and functions as their owner)",
+                fail.msg
+            )),
+        },
+        Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
     }
-    Ok(())
+}
+
+/// Roles, other than this one and the schema's owner, that may create objects in `schema`
+/// (`PUBLIC` included; grantee 0 is PUBLIC, which is not a role).
+async fn create_holders(pool: &PgPool, schema: &str) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(array_agg(DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' \
+                ELSE pg_get_userbyid(a.grantee)::text END), ARRAY[]::text[]) \
+         FROM pg_namespace n \
+         CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a \
+         WHERE n.nspname = $1 AND a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
+           AND (a.grantee = 0 OR pg_get_userbyid(a.grantee) <> current_user)",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))
 }
 
 async fn installed_triggers(pool: &PgPool, schema: &str) -> Result<i64, String> {
@@ -819,17 +871,16 @@ async fn check_key(
     Ok(())
 }
 
+async fn probe_job(pool: &PgPool, rust_key: fn(&str) -> i32) -> Result<(), JobError> {
+    let mut conn = pool.acquire().await?;
+    check_key(&mut conn, rust_key).await
+}
+
 async fn probe_with(pool: &PgPool, rust_key: fn(&str) -> i32) -> Result<(), String> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|err| format!("{err} in: external writes"))?;
-    check_key(&mut conn, rust_key)
-        .await
-        .map_err(|err| match err {
-            JobError::Key(msg) => format!("{msg} (the capture objects were removed)"),
-            JobError::Db(err) => format!("{err} in: external writes"),
-        })
+    probe_job(pool, rust_key).await.map_err(|err| match err {
+        JobError::Key(msg) => msg,
+        JobError::Db(err) => format!("{err} in: external writes"),
+    })
 }
 
 /// Checks the SQL tenant key against the Rust one on a pooled connection.

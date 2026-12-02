@@ -317,6 +317,51 @@ sent as JSON). There are no durable steps or retries. Credentials:
 [tenant limit](operations/limits.md), 500 without details if the handler fails, 503
 `server busy` when no isolate is free. Runs are capped at 30 s.
 
+### Outbound requests
+
+Every request that user code sends (today `ctx.fetch`) goes through one Rust module,
+`src/outbound.rs`, with the address rules in `src/netguard.rs`. Nothing is enforced in JavaScript.
+On every hop, including each redirect that is followed:
+
+- Only `http` and `https`. `user:pass@` in the URL is a per-caller option: `ctx.fetch` turns it into an
+  `Authorization: Basic` header on the first hop (as it always did) and strips it from the URL; the
+  default is to refuse it, and a `Location` that carries it is always refused.
+- The host is resolved once and the connection is pinned to the address that was checked, so a DNS
+  change between the check and the connect has no effect. If any resolved address is blocked, the
+  request is refused. IP literals in any spelling the URL parser normalises (`127.1`, `0x7f.1`,
+  `2130706433`, `http://0/`, a trailing dot, bracketed or IPv4-mapped IPv6) are checked as addresses.
+  `localhost` and `*.localhost` are refused by name, without asking the resolver. A name that does
+  not resolve and a name that resolves to a blocked address get the same message. The client's own
+  resolver always fails, so a lookup the pin did not cover can never reach the system resolver.
+- Blocked: loopback, private, link-local (including 169.254.169.254), CGNAT, multicast, reserved and
+  broadcast IPv4; `0.0.0.0/8`; the IETF and documentation blocks (`192.0.0.0/24`, `192.0.2.0/24`,
+  `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `192.88.99.0/24`); in IPv6 loopback, unspecified,
+  unique-local, link-local, site-local, multicast, `100::/64`, `2001::/23` (Teredo, benchmarking, ORCHID),
+  `2001:db8::/32`, `3fff::/20`, `5f00::/16`, and IPv4 addresses embedded through IPv4-mapped, compatible,
+  NAT64 and 6to4 forms (checked as IPv4). The test and development switch
+  `netguard::allow_loopback` lets through loopback only.
+- No proxies (the environment's `*_PROXY` variables are ignored), no cookies, no automatic redirects,
+  HTTP/1 only, one connection per request.
+- `Host` always comes from the URL; `CONNECT`, `TRACE` and `TRACK` are refused in any letter case.
+  Headers the caller sets that frame or manage the connection (`Content-Length`, `Transfer-Encoding`,
+  `Connection`, `Upgrade`, `TE`, `Keep-Alive`, `Expect`, `Trailer`, `Proxy-*`) are dropped.
+
+Redirects are `follow`, `manual` or `error`. `ctx.fetch` uses `manual`: a 3xx is returned to the
+action as it is. When following, `303` becomes a bodiless `GET` (a `HEAD` stays `HEAD`), `301`/`302`
+turn a `POST` into a `GET`, `307`/`308` repeat the request, a relative `Location` is resolved against
+the current URL, and a missing or invalid `Location` is an error. On a hop to another origin
+`Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization`, `X-Api-Key` and `X-Auth-Token` are
+dropped. At most 20 redirects.
+
+Limits: 30 s for the whole request, all hops and the body read included; 10 s to connect; a
+response body of at most 1 MiB, enforced from `Content-Length` and again while streaming; a request
+body of at most 10 MiB; response headers of at most 64 KiB (hyper also bounds the header parse
+itself, to 100 headers). Errors are short and do not include the addresses a name resolved to.
+Clients are cached per (host, checked address), at most 256.
+
+Not covered: a deployment that must send traffic through an egress proxy (the guard pins the
+address, which a proxy would resolve itself), and any destination filtering by port.
+
 ### Other endpoints
 
 | route | what |

@@ -7,8 +7,9 @@ connection, and without weakening optimistic concurrency?
 **Short answer.** Yes for the invalidation itself, with triggers. Statement-level triggers stage
 what a statement changed; a deferred constraint trigger writes one `commits` row per transaction at
 COMMIT, under the engine's own advisory locks. The engine's numbering, fan-out and validation then
-work unchanged. What the spike does **not** do is rebuild the derived tables (`index_entries`,
-`search_index`, `vectors`), so `withIndex`, search and vector reads re-run but read stale entries.
+work unchanged. A background task of the engine then rebuilds the derived tables (`index_entries`,
+`search_index`, `vectors`) of the changed documents from their current rows and writes one more
+commit, so `withIndex`, search and vector subscribers re-run a second time against fresh entries.
 
 The feature is **off by default** and opt-in per table (`VITRAL_EXTERNAL_WRITES`). With it off the
 engine installs nothing, and a previous install is removed at start-up. User documentation is in
@@ -19,13 +20,14 @@ holds only these notes: the code is in the engine.
 
 | Piece | Where |
 |---|---|
-| Config (`VITRAL_EXTERNAL_WRITES`, three caps), generated SQL objects, idempotent install under an advisory lock with `lock_timeout` retries, removal when off (a permission error on removal is logged and start-up continues), tenant-key parity check that runs inside the install before any trigger exists (and again at every start, removing the objects on failure). `SECURITY DEFINER` functions pin `search_path = pg_catalog, <schema>, pg_temp` and qualify their relations; `EXECUTE` is revoked from `PUBLIC` on every function | `src/extwrites.rs` |
+| Config (`VITRAL_EXTERNAL_WRITES`, three caps), generated SQL objects, idempotent install under an advisory lock with `lock_timeout` retries, removal when off (a permission error on removal is logged and start-up continues), tenant-key parity check that runs inside the install before any trigger exists (and again at every start: a key mismatch removes the objects, any other error fails the start and leaves them), and a refusal to enable while `PUBLIC` or another non-engine role holds `CREATE` on the engine schema (`SECURITY DEFINER` overload risk; reachable on clusters upgraded from PostgreSQL 14 or older). `SECURITY DEFINER` functions pin `search_path = pg_catalog, <schema>, pg_temp` and qualify their relations; `EXECUTE` is revoked from `PUBLIC` on every function | `src/extwrites.rs` |
 | `commits.origin` and `commits.wide` (constant defaults); the three tenant-scoped predicates over `commits` now read `wide OR tenants && ...` (query tag, "no lower in-scope commit" guard, mutation validation) | `schema.sql`, `src/query.rs` (2), `src/mutate.rs` (1) |
 | Coarse changes: `{"$unknown": true}` before/after means "rows not listed"; `id: "*"`; `tenantId: "*"` means every tenant; `table: "*"` means every table, but only together with the coarse marker (a table literally named `*` is an ordinary table) | `src/anno.rs` (`hit`, `ChangeIndex`, `is_global`) |
 | Optional `tenant` on `Read::Point` and `Read::Index`, filled by `Session::read` from the hint it already receives; a coarse change of tenant A matches those reads only when their tenant is A or unknown | `src/anno.rs`, `src/db.rs` and the four call sites that build the reads (no behavior change for them) |
 | Engine pools carry `application_name = vitral-engine` when the feature is on (the triggers skip those sessions); the option builder (`pool_options`) is unit-tested | `src/db.rs` |
 | `Engine::boot_with_ext` and `TestServer::start_ext`: explicit configuration, since tests share a process | `src/subscribe.rs`, `src/harness.rs` |
-| Tests | `tests/it/external_writes.rs` (28, one ignored probe), `tests/external_writes_locks.rs` and `tests/external_writes_tag.rs` (own binaries: they hold the engine's scope lock / the sequencer's database-wide lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
+| Reconciler: walks `origin = 'ext'` commits after a persisted cursor (`ext_reconcile_state`), re-reads each listed row `FOR UPDATE` and runs a full `search::sync_document_lenient` (index, search, vector) per document under a savepoint, 100 documents per transaction; coarse and global changes rebuild per table (documents by id in batches, then orphaned entries deleted in bounded statements); one `ext-reconcile` commit per batch, in the same transaction and under the engine's tenant locks, re-runs the subscribers; advisory lock for one worker; a 20 h gap check; counters and a lag histogram in `/metrics` | `src/extreconcile.rs`, `src/search.rs` (`sync_document_lenient`), `src/sequence.rs` (wake-up), `src/metrics.rs`, `src/extwrites.rs` (state table) |
+| Tests | `tests/it/external_writes.rs` (31, one ignored probe), `tests/it/external_writes_reconcile.rs` (10; the two vector tests need pgvector), `tests/external_writes_locks.rs` and `tests/external_writes_tag.rs` (own binaries: they hold the engine's scope lock / the sequencer's database-wide lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
 
 ### How a write travels
 
@@ -102,6 +104,23 @@ holds only these notes: the code is in the engine.
   staging insert inside an `EXCEPTION` block, no tenant on the reads, unqualified relations with
   `pg_temp` first on the search path (the captures are lost to the planted tables).
 
+### Derived tables (reconciler)
+
+- A raw `INSERT`, `UPDATE` or `DELETE` of a table that declares an index, a search index or a
+  vector index updates `index_entries`, `search_index` and `vectors`; a `withIndex` query and a
+  search query converge to the right rows (the old key or text is gone), tenant B subscribers are
+  not re-run by tenant A's work.
+- A statement over the row cap and `TRUNCATE` converge through a per-table rebuild (documents by
+  id, then entries whose document is gone).
+- An invalid vector (wrong dimension) gets no `vectors` row (also when the row had a valid one
+  before), is counted (`ext_reconcile_invalid_docs`), and the other documents of the batch and the
+  rest of that document (index keys, search text) are still written.
+- The cursor persists; a second engine started after the first stopped catches up on the writes
+  made in between; replaying everything from cursor 0 leaves the entries identical.
+- Engine writes are not walked, tables without derived structures write no extra commit, only one
+  engine per schema holds the advisory lock (the other takes over when the first stops), and with
+  the feature off nothing runs and no state table exists.
+
 ## Measured costs
 
 Method: the ignored test `cost_probe` (`cargo test --test it cost_probe -- --ignored --nocapture`),
@@ -125,9 +144,38 @@ tick plus the re-run.
 
 ## Gaps
 
-1. **Derived tables are not maintained** (above). A write from psql leaves `index_entries`,
-   `search_index` and `vectors` stale. `commits.changed` is trimmed, so it cannot rebuild them;
-   the live row has to be re-read.
+1. ~~Derived tables are not maintained.~~ **Done** (reconciler, above). What remains of it:
+   - A subscriber of an index, search or vector read can see one result from stale entries between
+     the external commit and the reconcile commit, then converges. Reconciling before the external
+     commit is announced would remove that window, at the price of coupling fan-out to the task.
+   - Every batch's commit is coarse per (table, tenant): it also re-runs point and list readers of
+     that table and tenant, which did not need it.
+   - A coarse change costs a pass over the table's documents and over its orphaned entries; no
+     throttle, so a writer that keeps committing coarse changes to a big table keeps the task busy.
+     While a big rebuild runs, an index read can see a table that is partly rebuilt.
+   - A document the database cannot index for a reason about the document itself (text over the
+     `tsvector` limit, an index key over the btree limit) loses all of its entries; it is logged and
+     counted as invalid. The next external write of the row repairs it. Any other error in the
+     isolated retry (a timeout, a lost connection) stops the pass and it is retried, cursor
+     unmoved.
+   - Each document of a batch runs in its own savepoint, so a batch of 100 that writes can overflow
+     the backend's subtransaction cache (64) while it is open. Only the isolated retry needs them.
+   - The gap rule looks at when the last pass ended, not at how old the oldest unhandled commit is: a
+     task that is alive but more than 24 hours behind does not trip it.
+   - Upgrading from a release that had the capture but no reconciler: the first start creates the
+     cursor at 0 and only the last 24 hours of external commits are walked. Rows written raw before
+     that keep stale entries until they are written again (or the table is touched by a coarse
+     change).
+   - An engine that is not the reconciler tries the lock on every wake of its sequencer, which
+     opens a connection each time under write load.
+   - The counters are process-wide, so the tests that read them can only assert lower bounds.
+   - The takeover test checks that one engine holds the lock at a time, not that the second one
+     holds it after the first stops.
+   - Reconcile always does a full rewrite (vectors included, which churns the HNSW index): it
+     cannot tell what changed.
+   - Not measured under load; the 20-hour gap rule and the 100-document batch size are untuned.
+   - Needs an engine process: a write made while no engine runs is picked up at the next start (up
+     to 24 hours of commit history; older triggers a full rebuild), not before.
 2. No debounce, no engine-side delay for table-wide or global changes, no flood alert. A writer that
    commits table-wide changes in a loop re-runs every subscriber of the table each time and, because
    each such COMMIT takes the exclusive scope lock, repeatedly stops all engine commits.

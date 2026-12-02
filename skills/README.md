@@ -27,20 +27,28 @@ them. Pick one: they reach the same engine with the same safety rules.
 ## Which `vitral`?
 
 The skills say `vitral`. That is the **developer CLI** built from this repository, not the engine
-binary of the same name (`vitral keys`, `vitral export`, ... in the engine image). The package is not
-published to npm: build it and run it from the checkout.
+binary of the same name (`vitral keys`, `vitral export`, ... in the engine image). Install it from
+npm, in the project the agent works in:
+
+```sh
+npm i -D @vitral-dev/cli
+./node_modules/.bin/vitral --version     # prints 0.1.0
+npx -y @vitral-dev/cli --version         # the same, without installing
+```
+
+Use the scoped name `@vitral-dev/cli`: the unscoped `vitral` on npm is a different, third-party
+package, so never `npx vitral`. To run the CLI from a checkout of this repository instead, build it:
 
 ```sh
 cd cli
 bun install --frozen-lockfile
 bun run build                    # writes cli/dist/vitral.js (Node 22 or newer)
 
-node /path/to/vitral/cli/dist/vitral.js --version     # prints 0.0.0
+node /path/to/vitral/cli/dist/vitral.js --version     # prints 0.1.0
 ```
 
-Put a `vitral` on the `PATH` that runs that file (a shell alias or a one-line wrapper script), or, in
-a project that installed the built tarball (`scripts/sdk/pack.sh` makes one), use
-`./node_modules/.bin/vitral`. `vitral --help` starts with "Developer CLI for Vitral": if it does not,
+Put a `vitral` on the `PATH` that runs that file (a shell alias or a one-line wrapper script), or use
+`./node_modules/.bin/vitral` in a project that installed the package. `vitral --help` prints "Developer CLI for Vitral": if it does not,
 you are running the engine binary.
 
 ## Credentials and safety

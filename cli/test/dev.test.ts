@@ -446,7 +446,7 @@ describe("main", () => {
     expect(missing.stderr.text()).toContain("missing admin token");
     const version = io();
     expect(await main(["-V"], version)).toBe(0);
-    expect(version.stdout.text()).toBe("0.0.0\n");
+    expect(version.stdout.text()).toBe("0.1.0\n");
     const help = io();
     expect(await main(["--help"], help)).toBe(0);
     expect(help.stdout.text()).toContain("Usage: vitral <command>");

@@ -3,7 +3,10 @@
 //   - send the admin token to `/api` or the server key to `/admin` (the credential comes from the
 //     route, not from the caller);
 //   - reach a route that writes data or reveals values (`/admin/data/.../writes`, `/reveal`), reset
-//     the metrics (`POST /metrics`), run an action, deploy, or manage keys;
+//     the metrics (`POST /metrics`), run an action, or deploy;
+//   - create or revoke a server key (`POST /admin/keys`, `DELETE /admin/keys/{nameOrId}`) unless the
+//     API was built with key management on (`VITRAL_ALLOW_KEY_MANAGEMENT`); data-browser keys
+//     (`/admin/admin-keys`) are never reachable;
 //   - send anything while the safety policy blocks the engine.
 // Requests carry the same headers as `deploy` (`requestHeaders`: bearer, JSON, a CLI User-Agent;
 // nothing a browser would add).
@@ -56,6 +59,16 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", path: /^\/api\/(query|mutation)$/, auth: "key" },
 ];
 
+/**
+ * The routes that issue and revoke server keys. They are not in `ROUTES`: an `EngineApi` has them
+ * only when it is built with key management on. The name or id is 1-64 of `A-Za-z0-9_.-` and is
+ * never `.` or `..`; a key itself (`vtk_` plus 64 hex characters) is too long to match.
+ */
+export const KEY_MANAGEMENT_ROUTES: readonly Route[] = [
+  { method: "POST", path: /^\/admin\/keys$/, auth: "admin" },
+  { method: "DELETE", path: /^\/admin\/keys\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,64}$/, auth: "admin" },
+];
+
 export interface ApiRequest {
   method: Method;
   /** The path, with parts already percent-encoded. */
@@ -96,11 +109,17 @@ export class EngineApi {
     /** `null`: allowed. A string: the reason every request is refused. */
     private readonly blocked: string | null = null,
     private readonly streamTransport: StreamTransport = nodeStreamTransport,
+    /** Also allow `POST /admin/keys` and `DELETE /admin/keys/{nameOrId}`. Off unless the policy says so. */
+    private readonly allowKeyManagement: boolean = false,
   ) {}
+
+  private routes(): readonly Route[] {
+    return this.allowKeyManagement ? [...ROUTES, ...KEY_MANAGEMENT_ROUTES] : ROUTES;
+  }
 
   /** The same engine, with every request refused for `reason`. */
   blockedFor(reason: string): EngineApi {
-    return new EngineApi(this.baseUrl, this.credentials, this.transport, reason, this.streamTransport);
+    return new EngineApi(this.baseUrl, this.credentials, this.transport, reason, this.streamTransport, this.allowKeyManagement);
   }
 
   private secrets(): string[] {
@@ -110,7 +129,7 @@ export class EngineApi {
   }
 
   async request(req: ApiRequest): Promise<ApiResponse> {
-    const route = ROUTES.find((r) => r.method === req.method && r.path.test(req.route));
+    const route = this.routes().find((r) => r.method === req.method && r.path.test(req.route));
     // A tool asking for a route that is not listed is a bug in the tool, never a user mistake.
     if (route === undefined) throw new Error(`engine route not allowed: ${req.method} ${req.route}`);
     if (this.blocked !== null) throw new SafetyError(this.blocked);
@@ -161,7 +180,7 @@ export class EngineApi {
    * one, and the engine may send nothing until the first line exists.
    */
   async stream(req: StreamApiRequest): Promise<void> {
-    const route = ROUTES.find((r) => r.method === "GET" && r.path.test(req.route));
+    const route = this.routes().find((r) => r.method === "GET" && r.path.test(req.route));
     if (route === undefined) throw new Error(`engine route not allowed: GET ${req.route}`);
     if (this.blocked !== null) throw new SafetyError(this.blocked);
     const token = this.tokenFor(route.auth);

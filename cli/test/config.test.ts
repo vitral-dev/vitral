@@ -86,9 +86,9 @@ describe("parseArgs", () => {
     }
   });
 
-  test("the version is 0.0.0 and matches package.json", () => {
+  test("the version is 0.1.0 and matches package.json", () => {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    expect(VERSION).toBe("0.0.0");
+    expect(VERSION).toBe("0.1.0");
     expect(pkg.version).toBe(VERSION);
   });
 });

@@ -10,7 +10,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 
 import type { Stream } from "./report.ts";
 import { runTool, startupWarnings, type Runtime, TOOLS } from "./tools/index.ts";
-import { isDisabled } from "./tools/safety.ts";
+import { isOffered } from "./tools/safety.ts";
 import { VERSION } from "./version.ts";
 
 /** Longest tool result sent: a page of rows with long cells could otherwise fill a context window. */
@@ -38,11 +38,14 @@ function text(value: string, isError = false): ToolResult {
   return isError ? { content: [{ type: "text", text: clipped }], isError: true } : { content: [{ type: "text", text: clipped }] };
 }
 
-/** The MCP server for `runtime`. Tools named in `--disable-tools` are not registered at all. */
+/**
+ * The MCP server for `runtime`. A tool named in `--disable-tools`, or one that manages keys while
+ * key management is off, is not registered at all: it is not listed and cannot be called.
+ */
 export function createMcpServer(runtime: Runtime, log: (line: string) => void = () => {}): McpServer {
   const server = new McpServer({ name: "vitral", version: VERSION }, { instructions: INSTRUCTIONS });
   for (const tool of TOOLS) {
-    if (isDisabled(tool.name, runtime.settings.policy.disabledTools)) continue;
+    if (!isOffered(tool, runtime.settings.policy)) continue;
     server.registerTool(
       tool.name,
       {
@@ -98,7 +101,7 @@ export async function startMcp(options: McpOptions): Promise<number> {
     server.server.onclose = () => resolvePromise();
   });
   await server.connect(new StdioServerTransport(options.stdin, options.stdout));
-  const enabled = TOOLS.filter((tool) => !isDisabled(tool.name, runtime.settings.policy.disabledTools)).length;
+  const enabled = TOOLS.filter((tool) => isOffered(tool, runtime.settings.policy)).length;
   say(`serving ${enabled} tools for ${runtime.settings.url} on stdio`);
   await Promise.race([closed, options.stop ?? new Promise(() => {})]);
   await server.close().catch(() => {});

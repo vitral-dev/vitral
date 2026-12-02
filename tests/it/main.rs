@@ -38,6 +38,7 @@ mod concurrency;
 mod crypto;
 mod effects;
 mod external_writes;
+mod external_writes_reconcile;
 mod files;
 mod http_api;
 mod http_routes;

@@ -48,6 +48,9 @@ pub struct Kick {
     /// per step) and without waiting behind mutations in the main pool.
     seq_pool: std::sync::OnceLock<PgPool>,
     background: Notify,
+    /// Wakes the external-writes reconciler when a step numbered commits (`extreconcile.rs`).
+    /// Nobody waits on it while the feature is off.
+    reconcile: Notify,
     done: Mutex<(HashMap<i64, i64>, VecDeque<i64>)>,
 }
 
@@ -64,8 +67,15 @@ impl Kick {
             pass: tokio::sync::Semaphore::new(IN_FLIGHT),
             seq_pool: std::sync::OnceLock::new(),
             background: Notify::new(),
+            reconcile: Notify::new(),
             done: Mutex::new((HashMap::new(), VecDeque::new())),
         }
+    }
+
+    /// Completes when a step of this process numbered commits (the reconciler also polls: a step
+    /// run by another process does not wake this one).
+    pub fn reconcile_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.reconcile.notified()
     }
 
     /// Wakes up this process's delivery.
@@ -103,6 +113,7 @@ impl Kick {
         }
         // The step's NOTIFY arrives too, but local delivery has no reason to wait for it.
         self.live.notify_one();
+        self.reconcile.notify_one();
         let Ok(mut done) = self.done.lock() else {
             return;
         };

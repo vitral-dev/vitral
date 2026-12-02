@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
-import { InputError, MissingCredentialError, ToolError } from "../src/tools/errors.ts";
+import { InputError, MissingCredentialError, SafetyError, ToolError } from "../src/tools/errors.ts";
 import { parseFilter, parseSort, plainCell } from "../src/tools/data.ts";
 import { parseApiTypes, splitTypeArgs } from "../src/tools/functions.ts";
 import { runTool, TOOLS } from "../src/tools/index.ts";
 import { flattenMetrics } from "../src/tools/logs.ts";
-import { ENV_SECRET, fakeEngine, KEY, settings } from "./fake-engine.ts";
+import { ENV_SECRET, fakeEngine, KEY, NEW_KEY, settings, TOKEN } from "./fake-engine.ts";
 
 function tool(name: string) {
   const found = TOOLS.find((t) => t.name === name);
@@ -375,6 +375,230 @@ describe("keys_list", () => {
     const text = JSON.stringify(value);
     expect(text).not.toContain("deadbeef");
     expect(text).not.toContain("prefix");
+  });
+
+  test("is unchanged by the opt-in: same rows with key management on", async () => {
+    const off = await call("keys_list");
+    const on = await call("keys_list", {}, fakeEngine(), { policy: { allowKeyManagement: true } });
+    expect(on.value).toEqual(off.value);
+  });
+});
+
+const ON = { policy: { allowKeyManagement: true } };
+
+describe("keys_create", () => {
+  test("sends POST /admin/keys with {name} and returns the plaintext once, in `key`", async () => {
+    const { value, engine } = await call("keys_create", { name: "deploy-bot" }, fakeEngine(), ON);
+    expect(engine.seen).toHaveLength(1);
+    expect(engine.seen[0]).toMatchObject({ method: "POST", route: "/admin/keys", body: { name: "deploy-bot" } });
+    expect(engine.seen[0]!.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    // The key is in the result as the engine sent it, not "[redacted]": it is not added to ctx.secrets on success.
+    expect(value).toEqual({ id: "k3", name: "deploy-bot", tenant: "*", key: NEW_KEY });
+    // No prefix, no hash, nothing else of the engine's answer.
+    expect(JSON.stringify(value)).not.toContain("prefix");
+    expect(JSON.stringify(value)).not.toContain("[redacted]");
+  });
+
+  test("sends {name, tenant} for a tenant key, and the new key shows up in the list without its secret", async () => {
+    const engine = fakeEngine();
+    const { value } = await call("keys_create", { name: "acme-ci", tenant: "acme" }, engine, ON);
+    expect(engine.seen[0]!.body).toEqual({ name: "acme-ci", tenant: "acme" });
+    expect(value).toMatchObject({ name: "acme-ci", tenant: "acme", key: NEW_KEY });
+    const listed = (await call("keys_list", {}, engine)).value;
+    expect(listed.keys.map((k: { name: string }) => k.name)).toEqual(["ci", "old", "acme-ci"]);
+    expect(JSON.stringify(listed)).not.toContain(NEW_KEY);
+  });
+
+  test("a bad name or tenant is refused before anything is sent", async () => {
+    const engine = fakeEngine();
+    for (const input of [{}, { name: "" }, { name: "has space" }, { name: "x".repeat(65) }, { name: "ok", tenant: "" }, { name: "ok", tenant: "no/slash" }, { name: "ok", tenant: "t".repeat(65) }, { name: 5 }]) {
+      const err = await call("keys_create", input, engine, ON).catch((e) => e);
+      expect({ input, error: err instanceof InputError }).toEqual({ input, error: true });
+      expect(err.message).not.toContain(NEW_KEY);
+    }
+    expect(engine.seen).toEqual([]);
+    // An unknown field is dropped, as for every tool, and never forwarded.
+    await call("keys_create", { name: "ok", extra: 1 }, engine, ON);
+    expect(engine.seen.map((s) => s.body)).toEqual([{ name: "ok" }]);
+  });
+
+  test("a taken name (409) and an engine's refusal (400) are mapped clearly, with no key anywhere", async () => {
+    const engine = fakeEngine();
+    const taken = await call("keys_create", { name: "ci" }, engine, ON).catch((e) => e);
+    expect(taken).toBeInstanceOf(ToolError);
+    expect(taken.status).toBe(409);
+    expect(taken.message).toContain('a key named "ci" is already active');
+    engine.override.set("POST /admin/keys", { status: 400, body: { error: "invalid name" } });
+    const refused = await call("keys_create", { name: "fine" }, engine, ON).catch((e) => e);
+    expect(refused.status).toBe(400);
+    expect(refused.message).toContain("the engine refused the name or tenant: invalid name");
+    engine.override.set("POST /admin/keys", { status: 413, body: { error: "body too large" } });
+    const big = await call("keys_create", { name: "fine" }, engine, ON).catch((e) => e);
+    expect(big.status).toBe(413);
+    for (const err of [taken, refused, big]) expect(`${err.message}\n${err.stack}`).not.toContain(NEW_KEY);
+  });
+
+  test("a rejected admin token and a missing one fail without a key", async () => {
+    const rejected = await call("keys_create", { name: "a" }, fakeEngine({ adminToken: "another-admin-token-0123456789" }), ON).catch((e) => e);
+    expect(rejected.status).toBe(401);
+    expect(rejected.message).toContain("rejected the admin token");
+    const engine = fakeEngine();
+    const none = await call("keys_create", { name: "a" }, engine, { ...ON, token: undefined as unknown as string }).catch((e) => e);
+    expect(none).toBeInstanceOf(MissingCredentialError);
+    expect(engine.seen).toEqual([]);
+  });
+
+  test("a 201 that is rejected afterwards never puts the key in the message, the stack or the scrubbed context", async () => {
+    const KEY2 = NEW_KEY;
+    const bodies: [string, unknown][] = [
+      ["not an object", [KEY2]],
+      ["no id", { name: "a", prefix: "vtk_fake", key: KEY2 }],
+      ["an empty id", { id: "", name: "a", key: KEY2 }],
+      ["no key", { id: "k9", name: "a", prefix: "vtk_fake" }],
+      ["a key that is not a string", { id: "k9", name: "a", key: { value: KEY2 } }],
+      ["another name", { id: "k9", name: KEY2, key: KEY2 }],
+      ["another name, longer than a name", { id: "k9", name: `${KEY2}${KEY2}`, key: KEY2 }],
+      ["text, not JSON", `created: ${KEY2}`],
+    ];
+    for (const [why, body] of bodies) {
+      const engine = fakeEngine();
+      engine.override.set("POST /admin/keys", { status: 201, body });
+      const err = await call("keys_create", { name: "a" }, engine, ON).catch((e) => e);
+      expect({ why, isError: err instanceof ToolError }).toEqual({ why, isError: true });
+      expect({ why, text: `${err.message}\n${err.stack}` }).toEqual({ why, text: expect.not.stringContaining(KEY2) });
+    }
+  });
+
+  test("when the engine echoes the key as the name, the error does not repeat the name, nor any 60- or 64-character prefix of the key", async () => {
+    const engine = fakeEngine();
+    expect(NEW_KEY).toHaveLength(68);
+    engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY, key: NEW_KEY } });
+    const err = await call("keys_create", { name: "a" }, engine, ON).catch((e) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect(err.message).toContain("a different name");
+    expect(err.message).toContain("keys_list");
+    for (const text of [err.message, err.stack]) {
+      expect(text).not.toContain(NEW_KEY);
+      expect(text).not.toContain(NEW_KEY.slice(0, 64));
+      expect(text).not.toContain(NEW_KEY.slice(0, 60));
+    }
+  });
+
+  test("a transport failure after the request was sent says the key may exist; a 409 and a 400 do not", async () => {
+    const engine = fakeEngine();
+    engine.down.value = true;
+    const lost = await call("keys_create", { name: "a" }, engine, ON).catch((e) => e);
+    expect(lost).toBeInstanceOf(ToolError);
+    expect(lost.status).toBe(0);
+    expect(lost.message).toContain("cannot reach the engine at http://127.0.0.1:8080: connect ECONNREFUSED");
+    expect(lost.message).toContain("may have been created");
+    expect(lost.message).toContain("keys_list");
+    expect(lost.message).toContain("keys_revoke");
+    const live = fakeEngine();
+    const taken = await call("keys_create", { name: "ci" }, live, ON).catch((e) => e);
+    live.override.set("POST /admin/keys", { status: 400, body: { error: "invalid name" } });
+    const refused = await call("keys_create", { name: "fine" }, live, ON).catch((e) => e);
+    for (const err of [taken, refused]) expect(err.message).not.toContain("may have been created");
+  });
+
+  test("the plaintext is not put in the environment, and the success result is the only place it appears", async () => {
+    const before = JSON.stringify(process.env);
+    const engine = fakeEngine();
+    const { value } = await call("keys_create", { name: "env-check" }, engine, ON);
+    expect(JSON.stringify(process.env)).toBe(before);
+    expect(JSON.stringify(process.env)).not.toContain(NEW_KEY);
+    expect(engine.seen.map((s) => JSON.stringify(s.body ?? "") + s.route).join("\n")).not.toContain(NEW_KEY);
+    expect(value.key).toBe(NEW_KEY);
+  });
+
+  test("the CLI text shows the key once and says it will not be shown again", async () => {
+    const { value } = await call("keys_create", { name: "once" }, fakeEngine(), ON);
+    const text = tool("keys_create").format(value);
+    expect(text.split(NEW_KEY)).toHaveLength(2);
+    expect(text).toContain(`key: ${NEW_KEY}`);
+    expect(text).toContain("only time the key is shown");
+    expect(text).toContain("vitral keys revoke once");
+  });
+});
+
+describe("keys_revoke", () => {
+  test("sends DELETE /admin/keys/<name> and returns the list-shaped metadata, with no prefix, hash or key", async () => {
+    const { value, engine } = await call("keys_revoke", { nameOrId: "ci" }, fakeEngine(), ON);
+    expect(engine.seen).toHaveLength(1);
+    expect(engine.seen[0]).toMatchObject({ method: "DELETE", route: "/admin/keys/ci" });
+    expect(engine.seen[0]!.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(value).toEqual({ id: "k1", name: "ci", project: "p", tenant: "*", createdAt: "2026-11-01T00:00:00Z", revokedAt: "2026-12-02T01:00:00Z", lastUsedAt: null, active: false });
+    expect(JSON.stringify(value)).not.toContain("prefix");
+    expect(JSON.stringify(value)).not.toContain("deadbeef");
+    expect(tool("keys_revoke").format(value)).toContain("cannot be undone");
+  });
+
+  test("by id; revoking again by id does not change the date", async () => {
+    const engine = fakeEngine();
+    const first = (await call("keys_revoke", { nameOrId: "k1" }, engine, ON)).value;
+    const again = (await call("keys_revoke", { nameOrId: "k1" }, engine, ON)).value;
+    expect(first.revokedAt).toBe(again.revokedAt);
+    expect(engine.seen.map((s) => s.route)).toEqual(["/admin/keys/k1", "/admin/keys/k1"]);
+    // An id of a key revoked long ago answers with its own date.
+    expect((await call("keys_revoke", { nameOrId: "k2" }, engine, ON)).value.revokedAt).toBe("2026-11-02T00:00:00Z");
+  });
+
+  test("a name with dots, dashes and underscores is sent as it is; the path is percent-encoded", async () => {
+    const engine = fakeEngine();
+    engine.keys.push({ id: "k7", project: "p", name: "a.b-c_D9", prefix: "vtk_x", tenant: "*", createdAt: null, revokedAt: null, lastUsedAt: null });
+    await call("keys_revoke", { nameOrId: "a.b-c_D9" }, engine, ON);
+    expect(engine.seen[0]!.route).toBe("/admin/keys/a.b-c_D9");
+    expect(encodeURIComponent("a.b-c_D9")).toBe("a.b-c_D9");
+  });
+
+  test("404 and 409 are mapped clearly", async () => {
+    const engine = fakeEngine();
+    const missing = await call("keys_revoke", { nameOrId: "ghost" }, engine, ON).catch((e) => e);
+    expect(missing).toBeInstanceOf(ToolError);
+    expect(missing.status).toBe(404);
+    expect(missing.message).toBe('no key has the name or id "ghost" (keys_list shows them)');
+    // One key's id is another active key's name.
+    engine.keys.push({ id: "k5", project: "p", name: "k1", prefix: "vtk_y", tenant: "*", createdAt: null, revokedAt: null, lastUsedAt: null });
+    const ambiguous = await call("keys_revoke", { nameOrId: "k1" }, engine, ON).catch((e) => e);
+    expect(ambiguous.status).toBe(409);
+    expect(ambiguous.message).toContain("is ambiguous");
+    expect(ambiguous.message).toContain("revoke by id");
+    // An unmounted route (404 with no message) is not "no such key".
+    engine.override.set("DELETE /admin/keys/x", { status: 404, body: "" });
+    const off = await call("keys_revoke", { nameOrId: "x" }, engine, ON).catch((e) => e);
+    expect(off.message).toContain("VITRAL_ADMIN_TOKEN");
+  });
+
+  test("refuses ., .., an empty value, a path, an over-long value and a key itself, before any URL is built", async () => {
+    const engine = fakeEngine();
+    const cut = `vtk_${"0f".repeat(16)}`;
+    for (const nameOrId of [".", "..", "", "a/b", "../keys", "a b", "%2e%2e", "a%2Fb", "a?x=1", "x".repeat(65), KEY, `vak_${"ab".repeat(32)}`, cut, `vak_${"ab".repeat(16)}`, `vtk_${"0f".repeat(4)}`, `vak_${"AB".repeat(5)}`, "name\n"]) {
+      const err = await call("keys_revoke", { nameOrId }, engine, ON).catch((e) => e);
+      const shown = nameOrId.length > 20 ? "(long)" : nameOrId;
+      expect({ nameOrId: shown, error: err instanceof InputError }).toEqual({ nameOrId: shown, error: true });
+      // The message never repeats what was given (it might be a key).
+      if (nameOrId.length > 5) expect(err.message).not.toContain(nameOrId);
+    }
+    expect((await call("keys_revoke", {}, engine, ON).catch((e) => e)) instanceof InputError).toBe(true);
+    expect(engine.seen).toEqual([]);
+    // A name that merely starts with vtk_ is a name.
+    const named = await call("keys_revoke", { nameOrId: "vtk_ci" }, engine, ON).catch((e) => e);
+    expect(named.status).toBe(404);
+    // So does a short hex tail (under 8 characters) after the prefix.
+    const short = await call("keys_revoke", { nameOrId: "vtk_abc1234" }, engine, ON).catch((e) => e);
+    expect(short.status).toBe(404);
+  });
+});
+
+describe("the key tools with the opt-in off", () => {
+  test("neither runs, and nothing reaches the engine", async () => {
+    for (const [name, input] of [["keys_create", { name: "a" }], ["keys_revoke", { nameOrId: "ci" }]] as const) {
+      const engine = fakeEngine();
+      const err = await call(name, input, engine).catch((e) => e);
+      expect(err).toBeInstanceOf(SafetyError);
+      expect(err.message).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+      expect(engine.seen).toEqual([]);
+    }
   });
 });
 

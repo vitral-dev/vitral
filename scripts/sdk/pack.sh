@@ -14,7 +14,10 @@
 # The orgs component ships inside `@vitral-dev/orgs` (client/orgs, its `./component` entry): its
 # generated server entry is checked in that tarball, and the CLI consumer installs it the same way
 # with its `sendInvitation` hook bound.
-# Publishes nothing: the packages stay `private: true` and `0.0.0` (npm refuses to publish them).
+# Publishes nothing, ever: this script only packs. The SDK packages and the members component stay
+# `private: true` and `0.0.0` (npm refuses to publish them). The developer CLI is the one package
+# meant for npm (`@vitral-dev/cli`, `0.1.0`, `publishConfig.access: public`); its manifest is
+# checked for that, and a person publishes it by hand (no publish job, no token in this repo).
 # The consumers install react, typescript, @types and esbuild from the npm registry at pinned
 # versions.
 #
@@ -31,8 +34,8 @@ out=${OUT:-$work/tarballs}
 cleanup() { rm -rf "$work/consumer" "$work/cli-consumer"; }
 trap cleanup EXIT
 
-# Never publishable by accident.
-for dir in "${packages[@]}" "$cli" "$members"; do
+# Never publishable by accident: the SDK packages and the members component stay private and 0.0.0.
+for dir in "${packages[@]}" "$members"; do
   node -e '
     const p = require(process.argv[1]);
     const bad = [];
@@ -45,6 +48,25 @@ for dir in "${packages[@]}" "$cli" "$members"; do
   ' "$repo/$dir/package.json"
   [ -f "$repo/$dir/LICENSE" ] || { echo "$dir: LICENSE missing" >&2; exit 1; }
 done
+
+# The developer CLI is the one publishable package: @vitral-dev/cli, public, with no lifecycle
+# script that could publish or build as a side effect of `npm publish` (prepublish, prepublishOnly,
+# publish, postpublish, and also prepare, prepack and postpack, which run during it too).
+node -e '
+  const p = require(process.argv[1]);
+  const bad = [];
+  if (p.name !== "@vitral-dev/cli") bad.push("name must be @vitral-dev/cli");
+  if (p.version !== "0.1.0") bad.push("version must be 0.1.0");
+  if (p.private === true) bad.push("private must not be true");
+  if (p.publishConfig?.access !== "public") bad.push("publishConfig.access must be public");
+  if (p.license !== "MIT") bad.push("license must be MIT");
+  if (p.bin?.vitral !== "dist/vitral.js") bad.push("bin.vitral must be dist/vitral.js");
+  if (JSON.stringify(p.files) !== JSON.stringify(["dist", "LICENSE", "README.md"])) bad.push("files must be dist, LICENSE, README.md");
+  if (p.repository?.url !== "git+https://github.com/vitral-dev/vitral.git" || p.repository?.directory !== "cli") bad.push("repository must be vitral-dev/vitral, directory cli");
+  for (const s of ["prepublish", "prepublishOnly", "publish", "postpublish", "prepare", "prepack", "postpack"]) if (p.scripts?.[s]) bad.push(`no ${s} script`);
+  if (bad.length) { console.error(`${process.argv[1]}: ${bad.join(", ")}`); process.exit(1); }
+' "$repo/$cli/package.json"
+[ -f "$repo/$cli/LICENSE" ] || { echo "$cli: LICENSE missing" >&2; exit 1; }
 
 (cd "$repo/scripts/sdk" && bun install --frozen-lockfile && bun build.ts)
 # The CLI is an executable, not a library: its own small build (cli/build.ts -> dist/vitral.js).
@@ -135,7 +157,7 @@ printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.s
     "$cli_tgz" "$members_tgz" "$client_tgz" "$orgs_tgz" typescript@5.9.3
   help=$(./node_modules/.bin/vitral --help)
   grep -q 'vitral <command>' <<<"$help" || { echo "vitral --help failed" >&2; exit 1; }
-  [ "$(./node_modules/.bin/vitral --version)" = "0.0.0" ] || { echo "vitral --version is not 0.0.0" >&2; exit 1; }
+  [ "$(./node_modules/.bin/vitral --version)" = "0.1.0" ] || { echo "vitral --version is not 0.1.0" >&2; exit 1; }
   # Bundles for real (esbuild from the tarball's dependency), then fails at the HTTP call: nothing
   # listens on the discard port. A bogus DATABASE_URL is set: the CLI never reads it.
   set +e

@@ -273,11 +273,12 @@ imports are bundled by the CLI; the files are committed source, with no build st
 
 ## Using it from this repository
 
-The package is not published to npm, and neither is the CLI that reads it. To use it today:
+The package is not published to npm; the CLI that reads it is. To use it today:
 
-1. Build the developer CLI from `cli/` of this repository (see [cli/README.md](../../cli/README.md)) and use it
-   as your project's `vitral` command. `@vitral-dev/cli` is a peer dependency of this package: your
-   project resolves `@vitral-dev/cli/config` from it.
+1. Install the developer CLI in your project with `npm i -D @vitral-dev/cli` (the scoped name: the
+   unscoped `vitral` on npm is a different, third-party package) and use it as your project's
+   `vitral` command (see [cli/README.md](../../cli/README.md)). `@vitral-dev/cli` is a peer
+   dependency of this package: your project resolves `@vitral-dev/cli/config` from it.
 2. Put this directory in your project's `node_modules/@vitral-dev/resend`: a symlink to
    `apps/resend`, a workspace link, or a copy of the files listed in `package.json` `files`
    (including `actions/` and `lib/`). The CLI imports `@vitral-dev/resend/component` by package name

@@ -9,20 +9,20 @@ use sqlx::{Connection, PgConnection, PgPool};
 use vitral::extwrites::Config;
 use vitral::harness::{self, TestServer, WsClient};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     harness::fixtures_dir().join("external")
 }
 
-async fn start(spec: &str) -> TestServer {
+pub(crate) async fn start(spec: &str) -> TestServer {
     TestServer::start_ext(&dir(), Config::parse(spec).unwrap())
         .await
         .unwrap()
 }
 
 /// A session as psql would open it: same schema, no engine marker in `application_name`.
-async fn raw(server: &TestServer) -> PgConnection {
+pub(crate) async fn raw(server: &TestServer) -> PgConnection {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let opts = vitral::db::options_for(&url, server.schema())
         .unwrap()
@@ -30,7 +30,7 @@ async fn raw(server: &TestServer) -> PgConnection {
     PgConnection::connect_with(&opts).await.unwrap()
 }
 
-async fn run(conn: &mut PgConnection, sql: &str) {
+pub(crate) async fn run(conn: &mut PgConnection, sql: &str) {
     sqlx::raw_sql(sql)
         .execute(conn)
         .await
@@ -45,11 +45,11 @@ fn doc_sql(table: &str, id: &str, tenant: &str) -> String {
     )
 }
 
-async fn count(pool: &PgPool, sql: &str) -> i64 {
+pub(crate) async fn count(pool: &PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
-async fn ext_commits(pool: &PgPool) -> i64 {
+pub(crate) async fn ext_commits(pool: &PgPool) -> i64 {
     count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext'").await
 }
 
@@ -86,7 +86,7 @@ async fn assert_staging_empty(pool: &PgPool) {
     );
 }
 
-fn ids(msg: &Value) -> Vec<String> {
+pub(crate) fn ids(msg: &Value) -> Vec<String> {
     let mut out: Vec<String> = msg["result"]
         .as_array()
         .map(|rows| {
@@ -108,11 +108,32 @@ async fn sub_list(c: &WsClient, id: &str, table: &str, tenant: &str) -> Value {
     first
 }
 
-async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
+pub(crate) async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
     let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
     c.wait_result(id, |m| ids(m) == want, WAIT)
         .await
         .unwrap_or_else(|err| panic!("{id} never showed {want:?}: {err}"));
+}
+
+/// Waits until the reconciler has handled every external commit and everything is numbered and
+/// delivered, so a count of re-runs taken afterwards does not move because of a late reconcile commit.
+async fn quiesce(server: &TestServer, c: &WsClient) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let caught_up = count(
+            server.pool(),
+            "SELECT count(*) FROM ext_reconcile_state WHERE cursor = \
+             (SELECT coalesce(max(num), 0) FROM commits WHERE origin = 'ext')",
+        )
+        .await;
+        let unnumbered = count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
+        if caught_up == 1 && unnumbered == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the reconciler never caught up");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    harness::settle_fanout(&server.engine, c).await;
 }
 
 async fn wait_runs(c: &WsClient, id: &str, at_least: usize) {
@@ -377,14 +398,18 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     // Row level: one row.
     run(&mut psql, &doc_sql("orders", "oa1", "A")).await;
     wait_ids(&c, "a", &["oa1"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
-    for id in ["b-list", "b-index", "b-get", "any"] {
+    quiesce(&server, &c).await;
+    for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(
             c.results(id).len(),
             1,
             "{id} re-ran for a tenant A row change"
         );
     }
+    // The row change itself does not re-run a read with no tenant on record; the reconcile commit
+    // that follows it (a coarse change of (orders, A), as the table has an index) does, once.
+    let after_row = c.results("any").len();
+    assert_eq!(after_row, 2, "{:?}", c.messages("any"));
 
     // Coarse: one statement over the cap (three rows).
     let many: Vec<String> = (2..=6).map(|i| format!("('orders', 'oa{i}', 'A', '{{\"id\":\"oa{i}\",\"tenantId\":\"A\",\"status\":\"open\"}}', 1)")).collect();
@@ -397,7 +422,7 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     )
     .await;
     wait_ids(&c, "a", &["oa1", "oa2", "oa3", "oa4", "oa5", "oa6"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(
             c.results(id).len(),
@@ -415,7 +440,7 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     assert_eq!(coarse[0]["id"], "*");
     assert_eq!(coarse[0]["tenantId"], "A");
     // The documented over-invalidation: no tenant on record, so it re-runs (and sees nothing).
-    wait_runs(&c, "any", 2).await;
+    wait_runs(&c, "any", after_row + 1).await;
     let last = c.results("any").pop().unwrap();
     assert!(last["result"].is_null(), "{last}");
     server.shutdown().await;
@@ -504,11 +529,11 @@ async fn a_mismatched_tenant_goes_table_wide_on_either_side() {
     assert_eq!(wide, 2);
 
     // Consistent rows stay per tenant: C does not re-run.
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     let before = c.results("c").len();
     run(&mut psql, &doc_sql("orders", "x3", "A")).await;
     wait_ids(&c, "a", &["x1", "x2", "x3"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     assert_eq!(c.results("c").len(), before);
     server.shutdown().await;
 }
@@ -1020,7 +1045,7 @@ async fn a_role_without_grants_cannot_call_the_capture_helpers() {
         assert_eq!(db.code().as_deref(), Some("42501"), "{call}: {err}");
         assert!(db.message().contains("permission denied for function"), "{call}: {err}");
     }
-    // The held-lock attack from the review (`SET CONSTRAINTS ALL IMMEDIATE`, then a wide stage)
+    // The held-lock attack (`SET CONSTRAINTS ALL IMMEDIATE`, then a wide stage)
     // gets the same answer and takes no lock.
     let mut tx = psql.begin().await.unwrap();
     sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await.unwrap();
@@ -1121,6 +1146,100 @@ async fn a_tenant_key_mismatch_on_an_existing_install_removes_it() {
         .unwrap_err();
     assert!(err.contains("refusing to enable") && err.contains("removed"), "{err}");
     nothing_installed(pool).await;
+    server.shutdown().await;
+}
+
+/// Starting with `CREATE` on the engine's schema granted to PUBLIC (or to another role) is
+/// refused before anything is installed; after the revoke it installs.
+#[tokio::test]
+async fn create_on_the_schema_for_public_or_another_role_refuses_the_first_enable() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    let pool = server.pool();
+    let schema = format!("\"{}\"", server.schema());
+    let on = Config::parse("orders").unwrap();
+    let low = Low::create(&server, "creator", true, false).await;
+    for grantee in ["PUBLIC".to_string(), format!("\"{}\"", low.role)] {
+        sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO {grantee}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+        let holder = if grantee == "PUBLIC" { "PUBLIC" } else { low.role.as_str() };
+        // The holders are the part before "can CREATE": the hint further on names PUBLIC too.
+        assert!(
+            err.starts_with(&format!("external writes: {holder} can CREATE in schema {schema}"))
+                && err.contains(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC")),
+            "{err}"
+        );
+        nothing_installed(pool).await;
+        sqlx::raw_sql(&format!("REVOKE CREATE ON SCHEMA {schema} FROM {grantee}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    low.drop_it(pool).await;
+    server.shutdown().await;
+}
+
+/// `CREATE` granted after the capture is installed refuses the start but leaves the triggers
+/// where they are; the revoke lets the next start through, and with the feature off the grant
+/// does not stop the start.
+#[tokio::test]
+async fn create_granted_after_the_install_refuses_the_start_and_keeps_the_triggers() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = format!("\"{}\"", server.schema());
+    let on = Config::parse("orders").unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+    assert!(
+        err.starts_with(&format!("external writes: PUBLIC can CREATE in schema {schema}"))
+            && err.contains("REVOKE CREATE"),
+        "{err}"
+    );
+    assert_eq!(triggers(pool).await, 5, "the triggers stay");
+    sqlx::raw_sql(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &Config::off()).await.unwrap();
+    nothing_installed(pool).await;
+    server.shutdown().await;
+}
+
+/// An error of the post-install check that is not a key mismatch (here: the key function is
+/// missing) fails the start but never drops the capture.
+#[tokio::test]
+async fn a_transient_error_in_the_key_check_fails_the_start_and_keeps_the_triggers() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let on = Config::parse("orders").unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql("ALTER FUNCTION vitral_tenant_key(text) RENAME TO vitral_tenant_key_away")
+        .execute(pool)
+        .await
+        .unwrap();
+    let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+    assert!(!err.contains("removed"), "{err}");
+    assert_eq!(triggers(pool).await, 5, "the triggers stay");
+    sqlx::raw_sql("ALTER FUNCTION vitral_tenant_key_away(text) RENAME TO vitral_tenant_key")
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
     server.shutdown().await;
 }
 

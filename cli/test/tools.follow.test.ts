@@ -493,7 +493,7 @@ describe("over real HTTP", () => {
     expect(s.url).toBe("/admin/logs?function=addNote&limit=100&follow=1");
     expect(s.headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(s.headers.accept).toBe("application/x-ndjson");
-    expect(s.headers["user-agent"]).toMatch(/^vitral-cli\/0\.0\.0 (node|bun)\//);
+    expect(s.headers["user-agent"]).toMatch(/^vitral-cli\/0\.1\.0 (node|bun)\//);
     for (const header of ["origin", "cookie", "referer", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"]) expect(s.headers[header]).toBeUndefined();
   });
 
