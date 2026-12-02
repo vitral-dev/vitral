@@ -10,9 +10,10 @@ FROM rust:${RUST_VERSION}-${DEBIAN} AS build
 # machine: --build-arg CARGO_BUILD_JOBS=8.
 ARG CARGO_BUILD_JOBS=2
 WORKDIR /src
-# Only what the binary build needs. `schema.sql` is pulled in with include_str!.
+# Only what the binary build needs. `schema.sql` and `runner/worker.mjs` are pulled in with include_str!.
 COPY Cargo.toml Cargo.lock schema.sql ./
 COPY src ./src
+COPY runner ./runner
 # rusty_v8 downloads its prebuilt library from GitHub during the build.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

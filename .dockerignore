@@ -1,4 +1,4 @@
-# The image build only needs Cargo.toml, Cargo.lock, schema.sql and src/.
+# The image build only needs Cargo.toml, Cargo.lock, schema.sql, src/ and runner/.
 target
 .git
 .github

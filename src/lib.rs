@@ -50,6 +50,7 @@ pub mod metrics;
 pub mod migrations;
 pub mod mutate;
 pub mod netguard;
+pub mod node;
 pub mod pressure;
 pub mod query;
 pub mod quota;

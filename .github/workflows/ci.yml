@@ -89,6 +89,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The Node worker tests (`cargo test --lib node::`) start real `node` processes and need Node 22.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: Swatinem/rust-cache@v2
         with:
           # Do not restore target/: a stale debug cache plus a full

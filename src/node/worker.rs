@@ -1,0 +1,1083 @@
+//! The engine's handle on one Node worker process (`spawn-unsafe`): start it, load an artifact,
+//! analyze it, run invocations and serve its callbacks. `runner/worker.mjs` is the other end; the
+//! protocol is described at the top of that file.
+//!
+//! One invocation at a time. A deadline, a protocol error or a dead process ends the worker; the
+//! pool above (a later change) replaces it. A worker that finished normally can still be marked
+//! for recycling: it left work behind, was sent a stale callback, or served enough invocations.
+
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::sync::Once;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
+
+use super::config::{Mode, NodeConfig};
+use super::frame::{FrameError, read_frame, write_frame};
+use super::invocation::{Accept, Invocations};
+
+/// The worker script, passed to `node -e`: no file to place or clean up, and nothing on disk the
+/// worker's user could replace. It stays well under the 128 KiB Linux allows for one argument.
+const WORKER_SOURCE: &str = include_str!("../../runner/worker.mjs");
+
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Importing the artifact runs its top-level code.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const ANALYZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest stderr line copied to the engine log.
+const STDERR_LINE_MAX: usize = 2000;
+
+#[derive(Debug)]
+pub enum NodeError {
+    /// `VITRAL_NODE` is unset, or names a mode that cannot start a worker here.
+    Unavailable(String),
+    Spawn(String),
+    /// The artifact did not load (a syntax error, a throw at import).
+    Load(String),
+    /// The action threw or rejected. The worker is healthy.
+    Handler(String),
+    /// The deadline passed. The process was killed.
+    Timeout,
+    /// The process ended, or was already dead.
+    Exited,
+    /// The worker broke the protocol. The process was killed.
+    Protocol(String),
+    Frame(FrameError),
+}
+
+impl std::fmt::Display for NodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodeError::Unavailable(m) => write!(f, "node actions are unavailable: {m}"),
+            NodeError::Spawn(m) => write!(f, "could not start the node worker: {m}"),
+            NodeError::Load(m) => write!(f, "could not load the node artifact: {m}"),
+            NodeError::Handler(m) => f.write_str(m),
+            NodeError::Timeout => f.write_str("the node action timed out"),
+            NodeError::Exited => f.write_str("the node worker is not running"),
+            NodeError::Protocol(m) => write!(f, "node worker protocol error: {m}"),
+            NodeError::Frame(e) => write!(f, "node worker {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+impl From<FrameError> for NodeError {
+    fn from(e: FrameError) -> Self {
+        NodeError::Frame(e)
+    }
+}
+
+impl NodeError {
+    /// Whether the worker's state is unknown after this error, so it must not be used again.
+    fn poisons(&self) -> bool {
+        !matches!(
+            self,
+            NodeError::Handler(_) | NodeError::Frame(FrameError::TooLarge(_))
+        )
+    }
+}
+
+/// What a callback from Node asks of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Query,
+    Mutation,
+    Action,
+}
+
+impl Op {
+    fn parse(s: &str) -> Option<Op> {
+        match s {
+            "query" => Some(Op::Query),
+            "mutation" => Some(Op::Mutation),
+            "action" => Some(Op::Action),
+            _ => None,
+        }
+    }
+}
+
+/// The engine side of an invocation: where `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`
+/// and the logs of the live invocation go. Node has no `ctx.fetch`: its SDKs use the real fetch.
+///
+/// Calls may be concurrent (`Promise.all`); each is its own future and is dropped, unanswered, when
+/// the invocation ends first.
+pub trait NodeHost: Send + Sync {
+    fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    /// A line of the live invocation. `level` is the console method that produced it.
+    fn log(&self, level: &str, message: &str);
+}
+
+pub struct NodeWorker {
+    child: Child,
+    stdin: ChildStdin,
+    frames: mpsc::Receiver<Result<Value, FrameError>>,
+    reader: JoinHandle<()>,
+    inv: Invocations,
+    loaded: bool,
+    dead: bool,
+}
+
+/// A callback being served: the worker's `seq` and the host's answer.
+type Served<'a> = BoxFuture<'a, (Option<u64>, Result<Value, String>)>;
+
+static WARN_UNSAFE: Once = Once::new();
+
+/// Said once per process, at the first worker.
+pub fn warn_spawn_unsafe() {
+    WARN_UNSAFE.call_once(|| {
+        eprintln!(
+            "vitral: WARNING: VITRAL_NODE=spawn-unsafe. Node code runs under the engine's own OS user and can \
+             read everything the engine can read, including VITRAL_MASTER_KEY and DATABASE_URL, and with them \
+             every secret of every tenant. For local development only: never use it in production."
+        );
+    });
+}
+
+impl NodeWorker {
+    pub async fn spawn(cfg: &NodeConfig) -> Result<NodeWorker, NodeError> {
+        match cfg.mode {
+            Mode::Off => {
+                return Err(NodeError::Unavailable("VITRAL_NODE is not set".into()));
+            }
+            Mode::Sidecar => {
+                return Err(NodeError::Unavailable(
+                    "VITRAL_NODE=sidecar is not implemented yet".into(),
+                ));
+            }
+            Mode::SpawnUnsafe => warn_spawn_unsafe(),
+        }
+        // A cleared environment: the engine's variables (master key, database URL) stay out of
+        // reach of the process environment. `node` is found through the engine's own PATH.
+        let mut child = Command::new("node")
+            .args(["--input-type=module", "-e", WORKER_SOURCE])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| NodeError::Spawn(format!("`node` did not start: {e}")))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        // Keeps draining stderr so the worker never blocks on a full pipe; it ends with the process.
+        tokio::spawn(async move {
+            let mut line = Vec::new();
+            let mut skipping = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        log_stderr(&line, skipping);
+                        line.clear();
+                        skipping = false;
+                    } else if line.len() < STDERR_LINE_MAX {
+                        line.push(b);
+                    } else {
+                        skipping = true;
+                    }
+                }
+            }
+            if !line.is_empty() {
+                log_stderr(&line, skipping);
+            }
+        });
+        // Frames are read in a task and received from a channel: reading a frame is not
+        // cancel-safe, and the invocation loop has to wait on frames and on callbacks at once.
+        let (tx, frames) = mpsc::channel(64);
+        let reader = tokio::spawn(async move {
+            loop {
+                match read_frame(&mut stdout).await {
+                    Ok(Some(frame)) => {
+                        if tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let mut worker = NodeWorker {
+            child,
+            stdin,
+            frames,
+            reader,
+            inv: Invocations::new(),
+            loaded: false,
+            dead: false,
+        };
+        match timeout(SPAWN_TIMEOUT, worker.frames.recv()).await {
+            Ok(Some(Ok(f))) if f["type"] == "ready" => Ok(worker),
+            Ok(None) => {
+                // The worker's own stderr message (Node too old, for one) is in the engine log.
+                let status = worker
+                    .child
+                    .wait()
+                    .await
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                Err(NodeError::Spawn(format!(
+                    "the worker exited before it was ready ({status}); Node.js 22 or newer is required, see the log above"
+                )))
+            }
+            Ok(Some(_)) => {
+                worker.kill().await;
+                Err(NodeError::Spawn(
+                    "the worker did not start with a ready frame".into(),
+                ))
+            }
+            Err(_) => {
+                worker.kill().await;
+                Err(NodeError::Spawn(
+                    "the worker did not become ready in time".into(),
+                ))
+            }
+        }
+    }
+
+    /// Loads a bundled ES module. `hash` names it on disk and must be a plain token.
+    pub async fn load(&mut self, artifact: &str, hash: &str) -> Result<(), NodeError> {
+        let reply = self
+            .request(
+                json!({"type": "load", "artifact": artifact, "hash": hash}),
+                "loaded",
+                LOAD_TIMEOUT,
+            )
+            .await?;
+        if reply["ok"] == true {
+            self.loaded = true;
+            Ok(())
+        } else {
+            Err(NodeError::Load(error_message(&reply)))
+        }
+    }
+
+    /// The action exports of the loaded module: `(name, access)`, `access` as the module declared it.
+    pub async fn analyze(&mut self) -> Result<Vec<(String, Value)>, NodeError> {
+        let reply = self
+            .request(json!({"type": "analyze"}), "analysis", ANALYZE_TIMEOUT)
+            .await?;
+        if reply["ok"] != true {
+            return Err(NodeError::Load(error_message(&reply)));
+        }
+        let actions = reply["actions"]
+            .as_array()
+            .ok_or_else(|| NodeError::Protocol("analysis without actions".into()))?;
+        actions
+            .iter()
+            .map(|a| {
+                let name = a["name"]
+                    .as_str()
+                    .ok_or_else(|| NodeError::Protocol("action without a name".into()))?;
+                Ok((name.to_string(), a["access"].clone()))
+            })
+            .collect()
+    }
+
+    /// Runs action `name`. `env` is the app's variables: they are `process.env` for this call and
+    /// nothing else is. At `deadline` the process is killed and the worker is dead.
+    pub async fn invoke(
+        &mut self,
+        name: &str,
+        args: &Value,
+        env: &BTreeMap<String, String>,
+        deadline: Instant,
+        host: &dyn NodeHost,
+    ) -> Result<Value, NodeError> {
+        if self.dead {
+            return Err(NodeError::Exited);
+        }
+        if !self.loaded {
+            return Err(NodeError::Protocol("invoke before load".into()));
+        }
+        // Whatever an earlier invocation left in the pipe is stale by now.
+        self.refuse_stale().await;
+        if self.dead {
+            return Err(NodeError::Exited);
+        }
+        let id = self
+            .inv
+            .begin()
+            .map_err(|e| NodeError::Protocol(e.to_string()))?;
+        let frame = json!({"type": "invoke", "id": id, "name": name, "args": args, "env": env});
+        let out = match timeout_at(deadline, self.run(frame, host)).await {
+            Ok(out) => out,
+            Err(_) => Err(NodeError::Timeout),
+        };
+        if out.as_ref().is_err_and(NodeError::poisons) {
+            self.kill().await;
+        }
+        // Revokes the id. From here a frame carrying it is stale.
+        self.inv.end();
+        out
+    }
+
+    /// Reads whatever the worker sent while no invocation was live and refuses all of it: callbacks
+    /// get an error reply, everything is counted, and the worker is marked for recycling. Call it
+    /// between invocations; `invoke` does it first.
+    pub async fn refuse_stale(&mut self) {
+        loop {
+            match self.frames.try_recv() {
+                Ok(Ok(frame)) => {
+                    let id = frame["id"].as_str().unwrap_or("");
+                    let _ = self.inv.accept(id);
+                    if frame["type"] == "call" {
+                        let reply = reply_frame(
+                            frame["seq"].as_u64(),
+                            Err("the invocation is over".into()),
+                        );
+                        if write_frame(&mut self.stdin, &reply).await.is_err() {
+                            self.dead = true;
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.dead = true;
+                    self.inv.mark_recycle();
+                    return;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    /// The worker must be replaced rather than reused.
+    pub fn should_recycle(&self) -> bool {
+        self.dead || self.inv.should_recycle()
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    /// Frames refused for a stale or unknown invocation id.
+    pub fn refused(&self) -> u64 {
+        self.inv.refused()
+    }
+
+    pub fn served(&self) -> u64 {
+        self.inv.served()
+    }
+
+    pub async fn kill(&mut self) {
+        self.dead = true;
+        self.inv.mark_recycle();
+        self.inv.end();
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.reader.abort();
+    }
+
+    /// One request and its one answer, outside an invocation.
+    async fn request(
+        &mut self,
+        frame: Value,
+        expect: &str,
+        limit: Duration,
+    ) -> Result<Value, NodeError> {
+        if self.dead {
+            return Err(NodeError::Exited);
+        }
+        self.refuse_stale().await;
+        let out = timeout(limit, async {
+            write_frame(&mut self.stdin, &frame).await?;
+            match self.frames.recv().await {
+                None => Err(NodeError::Exited),
+                Some(Err(e)) => Err(e.into()),
+                Some(Ok(f)) if f["type"] == expect => Ok(f),
+                Some(Ok(f)) => Err(NodeError::Protocol(format!(
+                    "expected {expect}, got {}",
+                    f["type"]
+                ))),
+            }
+        })
+        .await
+        .unwrap_or(Err(NodeError::Timeout));
+        if out.as_ref().is_err_and(NodeError::poisons) {
+            self.kill().await;
+        }
+        out
+    }
+
+    /// Sends the invoke frame, then serves the worker's frames until the result arrives.
+    async fn run(&mut self, frame: Value, host: &dyn NodeHost) -> Result<Value, NodeError> {
+        let Self {
+            stdin, frames, inv, ..
+        } = self;
+        write_frame(stdin, &frame).await?;
+        let mut in_flight: FuturesUnordered<Served<'_>> = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                got = frames.recv() => {
+                    let frame = match got {
+                        None => return Err(NodeError::Exited),
+                        Some(Err(e)) => return Err(e.into()),
+                        Some(Ok(f)) => f,
+                    };
+                    // Every frame says which invocation it belongs to, and only the live one counts.
+                    if inv.accept(frame["id"].as_str().unwrap_or("")) == Accept::Refused {
+                        if frame["type"] == "call" {
+                            let reply = reply_frame(frame["seq"].as_u64(), Err("the invocation is over".into()));
+                            write_frame(stdin, &reply).await?;
+                        }
+                        continue;
+                    }
+                    match frame["type"].as_str().unwrap_or("") {
+                        "log" => {
+                            host.log(frame["level"].as_str().unwrap_or("log"), frame["message"].as_str().unwrap_or(""));
+                        }
+                        "call" => {
+                            let seq = frame["seq"].as_u64();
+                            let payload = &frame["payload"];
+                            match (Op::parse(frame["op"].as_str().unwrap_or("")), payload["name"].as_str()) {
+                                (Some(op), Some(name)) if seq.is_some() => {
+                                    let (name, args) = (name.to_string(), payload["args"].clone());
+                                    in_flight.push(Box::pin(async move { (seq, host.call(op, name, args).await) }));
+                                }
+                                _ => {
+                                    let reply = reply_frame(seq, Err("malformed callback".into()));
+                                    write_frame(stdin, &reply).await?;
+                                }
+                            }
+                        }
+                        "result" => {
+                            // Callbacks still in flight are dropped with `in_flight`, and their replies
+                            // with them. Either that or the worker's own report means leftover work.
+                            if frame["pending"].as_bool().unwrap_or(true) || !in_flight.is_empty() {
+                                inv.mark_recycle();
+                            }
+                            return if frame["ok"] == true {
+                                Ok(frame["value"].clone())
+                            } else {
+                                Err(NodeError::Handler(error_message(&frame)))
+                            };
+                        }
+                        other => return Err(NodeError::Protocol(format!("unexpected {other:?} frame in an invocation"))),
+                    }
+                }
+                Some((seq, res)) = in_flight.next(), if !in_flight.is_empty() => {
+                    write_frame(stdin, &reply_frame(seq, res)).await?;
+                }
+            }
+        }
+    }
+}
+
+fn reply_frame(seq: Option<u64>, res: Result<Value, String>) -> Value {
+    match res {
+        Ok(value) => json!({"type": "reply", "seq": seq, "ok": true, "value": value}),
+        Err(message) => {
+            json!({"type": "reply", "seq": seq, "ok": false, "error": {"message": message}})
+        }
+    }
+}
+
+fn error_message(frame: &Value) -> String {
+    frame["error"]["message"]
+        .as_str()
+        .unwrap_or("unknown error")
+        .to_string()
+}
+
+fn log_stderr(line: &[u8], truncated: bool) {
+    let text = String::from_utf8_lossy(line);
+    eprintln!(
+        "vitral: node worker: {text}{}",
+        if truncated { "… (truncated)" } else { "" }
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The real-process tests need `node`; without it they say so and pass.
+    fn have_node() -> bool {
+        let ok = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("skipping: `node` is not on PATH");
+        }
+        ok
+    }
+
+    fn cfg() -> NodeConfig {
+        NodeConfig {
+            mode: Mode::SpawnUnsafe,
+            workers: 1,
+            egress: super::super::config::Egress::Guarded,
+        }
+    }
+
+    async fn worker_with(artifact: &str) -> NodeWorker {
+        let mut w = NodeWorker::spawn(&cfg()).await.expect("spawn");
+        w.load(artifact, "test-artifact").await.expect("load");
+        w
+    }
+
+    fn soon(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[derive(Default)]
+    struct TestHost {
+        calls: Mutex<Vec<(Op, String, Value)>>,
+        logs: Mutex<Vec<(String, String)>>,
+    }
+
+    impl NodeHost for TestHost {
+        fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((op, name.clone(), args.clone()));
+                match name.as_str() {
+                    "fail" => Err("denied".into()),
+                    "slow" => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(json!({"op": format!("{op:?}"), "name": name, "args": args})),
+                }
+            })
+        }
+        fn log(&self, level: &str, message: &str) {
+            self.logs
+                .lock()
+                .unwrap()
+                .push((level.into(), message.into()));
+        }
+    }
+
+    const NO_ENV: BTreeMap<String, String> = BTreeMap::new();
+
+    #[test]
+    fn worker_source_fits_in_one_argument() {
+        assert!(
+            WORKER_SOURCE.len() < 100 * 1024,
+            "node -e takes at most 128 KiB in one argument"
+        );
+    }
+
+    #[tokio::test]
+    async fn off_and_sidecar_do_not_spawn() {
+        let mut c = cfg();
+        c.mode = Mode::Off;
+        assert!(matches!(
+            NodeWorker::spawn(&c).await,
+            Err(NodeError::Unavailable(_))
+        ));
+        c.mode = Mode::Sidecar;
+        let Err(NodeError::Unavailable(m)) = NodeWorker::spawn(&c).await else {
+            panic!("expected Unavailable")
+        };
+        assert!(m.contains("not implemented"));
+    }
+
+    #[tokio::test]
+    async fn load_analyze_invoke() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            export const hello = { handler: async (ctx, args) => ({ hi: args.who }), access: "public", args: {} };
+            export const sync = { handler: () => 42 };
+            export const nothing = { handler: () => {} };
+            export const notAnAction = { handler: "no" };
+            export const value = 3;
+            "#,
+        )
+        .await;
+        let mut actions = w.analyze().await.unwrap();
+        actions.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            actions,
+            vec![
+                ("hello".to_string(), json!("public")),
+                ("nothing".to_string(), Value::Null),
+                ("sync".to_string(), Value::Null),
+            ]
+        );
+        let host = TestHost::default();
+        let out = w
+            .invoke(
+                "hello",
+                &json!({"who": "you"}),
+                &NO_ENV,
+                soon(10_000),
+                &host,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"hi": "you"}));
+        assert_eq!(
+            w.invoke("sync", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!(42)
+        );
+        assert_eq!(
+            w.invoke("nothing", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            Value::Null
+        );
+        // Clean invocations leave nothing behind: the worker's own pipes are not leftover work.
+        assert!(!w.should_recycle());
+        assert_eq!(w.served(), 3);
+        assert!(matches!(
+            w.invoke("missing", &json!({}), &NO_ENV, soon(10_000), &host).await,
+            Err(NodeError::Handler(m)) if m.contains("no action named")
+        ));
+        assert!(matches!(
+            w.invoke("notAnAction", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await,
+            Err(NodeError::Handler(_))
+        ));
+        assert!(!w.is_dead());
+    }
+
+    #[tokio::test]
+    async fn a_bad_artifact_does_not_load() {
+        if !have_node() {
+            return;
+        }
+        let mut w = NodeWorker::spawn(&cfg()).await.unwrap();
+        let err = w.load("export const = ;", "bad").await.unwrap_err();
+        assert!(matches!(err, NodeError::Load(_)), "{err}");
+        let mut w = NodeWorker::spawn(&cfg()).await.unwrap();
+        let err = w
+            .load("throw new Error('boom at import')", "throws")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NodeError::Load(m) if m.contains("boom at import")));
+        // Nothing loaded: nothing to invoke.
+        let host = TestHost::default();
+        assert!(
+            w.invoke("x", &json!({}), &NO_ENV, soon(1000), &host)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throwing_handler_is_ok_false_with_its_message() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            export const boom = { handler: async () => { throw new Error("it broke"); } };
+            export const reject = { handler: () => Promise.reject("plain string") };
+            export const fine = { handler: () => "still here" };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        assert!(
+            matches!(w.invoke("boom", &json!({}), &NO_ENV, soon(10_000), &host).await, Err(NodeError::Handler(m)) if m == "it broke")
+        );
+        assert!(
+            matches!(w.invoke("reject", &json!({}), &NO_ENV, soon(10_000), &host).await, Err(NodeError::Handler(m)) if m == "plain string")
+        );
+        // A throw is the action's own failure: the worker serves the next call.
+        assert!(!w.should_recycle());
+        assert_eq!(
+            w.invoke("fine", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("still here")
+        );
+    }
+
+    #[tokio::test]
+    async fn callbacks_round_trip_through_the_host() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            export const flow = { handler: async (ctx, args) => {
+              const q = await ctx.runQuery("things:list", { n: args.n });
+              const m = await ctx.runMutation("things:add", { v: 1 });
+              const [a, b] = await Promise.all([ctx.runAction("other:act", {}), ctx.runQuery("things:one")]);
+              const denied = await ctx.runMutation("fail", {}).catch((e) => e.message);
+              return { q, m, a, b, denied, hasFetch: typeof ctx.fetch };
+            } };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        let out = w
+            .invoke("flow", &json!({"n": 5}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            out["q"],
+            json!({"op": "Query", "name": "things:list", "args": {"n": 5}})
+        );
+        assert_eq!(out["m"]["op"], "Mutation");
+        assert_eq!(out["a"]["op"], "Action");
+        assert_eq!(
+            out["b"]["args"],
+            json!({}),
+            "missing args are an empty object"
+        );
+        assert_eq!(out["denied"], "denied");
+        assert_eq!(
+            out["hasFetch"], "undefined",
+            "Node actions use the real fetch, not ctx.fetch"
+        );
+        assert_eq!(host.calls.lock().unwrap().len(), 5);
+        assert!(!w.should_recycle());
+    }
+
+    #[tokio::test]
+    async fn a_callback_left_in_flight_recycles_the_worker() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const leave = { handler: async (ctx) => { ctx.runQuery("slow", {}).catch(() => {}); return "gone"; } };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        assert_eq!(
+            w.invoke("leave", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("gone")
+        );
+        assert!(
+            w.should_recycle(),
+            "an unanswered callback is leftover work"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_callback_is_refused_and_the_worker_is_recycled() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            export const late = { handler: async (ctx) => {
+              setTimeout(() => ctx.runMutation("m:late", { as: "someone else" }).catch(() => {}), 50);
+              return "returned";
+            } };
+            export const next = { handler: async () => "next caller" };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        assert_eq!(
+            w.invoke("late", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("returned")
+        );
+        assert!(w.should_recycle(), "the live timer is reported as pending");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.refuse_stale().await;
+        assert_eq!(w.refused(), 1);
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "the stale callback never reached the host"
+        );
+        // Even on a worker that is used again, the late call cannot be taken for the next caller.
+        assert_eq!(
+            w.invoke("next", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("next caller")
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(w.should_recycle());
+    }
+
+    #[tokio::test]
+    async fn a_callback_that_arrives_during_the_next_invocation_is_refused() {
+        if !have_node() {
+            return;
+        }
+        // The stale callback lands while another invocation is live on the same worker.
+        let mut w = worker_with(
+            r#"
+            export const late = { handler: async (ctx) => {
+              setTimeout(() => ctx.runMutation("m:late", {}).catch(() => {}), 100);
+              return 1;
+            } };
+            export const wait = { handler: async (ctx) => {
+              await new Promise((r) => setTimeout(r, 300));
+              return ctx.runQuery("q:mine", {});
+            } };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        w.invoke("late", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        let out = w
+            .invoke("wait", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(out["name"], "q:mine");
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the live invocation's own callback was served"
+        );
+        drop(calls);
+        assert_eq!(w.refused(), 1);
+        assert!(w.should_recycle());
+    }
+
+    #[tokio::test]
+    async fn the_deadline_kills_a_busy_loop() {
+        if !have_node() {
+            return;
+        }
+        let mut w =
+            worker_with(r#"export const spin = { handler: () => { while (true) {} } };"#).await;
+        let host = TestHost::default();
+        let started = std::time::Instant::now();
+        let err = w
+            .invoke("spin", &json!({}), &NO_ENV, soon(300), &host)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NodeError::Timeout), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(w.is_dead() && w.should_recycle());
+        assert!(matches!(
+            w.invoke("spin", &json!({}), &NO_ENV, soon(300), &host)
+                .await,
+            Err(NodeError::Exited)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_worker_sees_only_the_env_it_is_sent() {
+        if !have_node() {
+            return;
+        }
+        // SAFETY: set before any worker is spawned; no other test reads this variable.
+        unsafe { std::env::set_var("VITRAL_TEST_ENGINE_ONLY", "engine-secret") };
+        let mut w = worker_with(
+            r#"export const env = { handler: () => ({
+              engineOnly: process.env.VITRAL_TEST_ENGINE_ONLY ?? null,
+              sent: process.env.APP_KEY ?? null,
+              keys: Object.keys(process.env).sort(),
+            }) };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        let mut env = BTreeMap::new();
+        env.insert("APP_KEY".to_string(), "from-invoke".to_string());
+        let out = w
+            .invoke("env", &json!({}), &env, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            json!({"engineOnly": null, "sent": "from-invoke", "keys": ["APP_KEY"]})
+        );
+        // The next call gets its own variables, not the previous call's.
+        let out = w
+            .invoke("env", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"engineOnly": null, "sent": null, "keys": []}));
+    }
+
+    #[tokio::test]
+    async fn console_output_becomes_log_frames_and_framing_survives() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const chatty = { handler: async () => {
+              console.log("hello", { a: 1 }, 7);
+              console.info("info line");
+              console.warn("warn line");
+              console.error(new Error("an error").message);
+              console.debug("debug line");
+              process.stdout.write("raw stdout\n");
+              console.log("x".repeat(200000));
+              console.log("multi\nline");
+              return "ok";
+            } };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        assert_eq!(
+            w.invoke("chatty", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("ok")
+        );
+        {
+            let logs = host.logs.lock().unwrap();
+            let levels: Vec<&str> = logs.iter().map(|(l, _)| l.as_str()).collect();
+            assert_eq!(
+                levels,
+                ["log", "info", "warn", "error", "debug", "log", "log", "log"]
+            );
+            assert_eq!(logs[0].1, "hello { a: 1 } 7");
+            assert_eq!(logs[5].1, "raw stdout");
+            assert_eq!(logs[6].1.len(), 200000);
+            assert_eq!(logs[7].1, "multi\nline");
+        }
+        assert!(!w.should_recycle());
+        // Still in sync after all of it.
+        assert!(
+            w.invoke("chatty", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn node_built_ins_import_from_an_artifact() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            import { readFileSync } from "node:fs";
+            import net from "node:net";
+            import { createRequire } from "node:module";
+            import crypto from "node:crypto";
+            const require = createRequire(import.meta.url);
+            export const builtins = { handler: () => ({
+              fs: typeof readFileSync,
+              net: typeof net.connect,
+              require: typeof require("node:os").hostname,
+              crypto: crypto.createHash("sha256").update("a").digest("hex").length,
+              url: import.meta.url.startsWith("file://"),
+              fetch: typeof fetch,
+            }) };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        let out = w
+            .invoke("builtins", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            json!({"fs": "function", "net": "function", "require": "function", "crypto": 64, "url": true, "fetch": "function"})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unawaited_rejection_recycles_instead_of_crashing() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const oops = { handler: () => { Promise.reject(new Error("nobody awaits me")); return "returned"; } };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        assert_eq!(
+            w.invoke("oops", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("returned")
+        );
+        assert!(w.should_recycle());
+        assert!(!w.is_dead());
+    }
+
+    #[tokio::test]
+    async fn an_oversize_result_is_an_error_not_a_broken_pipe() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const big = { handler: () => "a".repeat(20 * 1024 * 1024) };
+               export const ok = { handler: () => 1 };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        let err = w
+            .invoke("big", &json!({}), &NO_ENV, soon(20_000), &host)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, NodeError::Handler(m) if m.contains("limit")),
+            "{err}"
+        );
+        assert_eq!(
+            w.invoke("ok", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!(1)
+        );
+        // And a request too large for the engine to send is refused before it reaches the worker.
+        let huge = Value::String("b".repeat(17 * 1024 * 1024));
+        let err = w
+            .invoke("ok", &huge, &NO_ENV, soon(20_000), &host)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NodeError::Frame(FrameError::TooLarge(_))),
+            "{err}"
+        );
+        assert!(!w.is_dead());
+        assert_eq!(
+            w.invoke("ok", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_invoke_while_one_is_live_is_a_protocol_error() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(r#"export const slow = { handler: () => new Promise((r) => setTimeout(() => r(1), 500)) };"#).await;
+        let invoke =
+            |id: &str| json!({"type": "invoke", "id": id, "name": "slow", "args": {}, "env": {}});
+        write_frame(&mut w.stdin, &invoke("one")).await.unwrap();
+        write_frame(&mut w.stdin, &invoke("two")).await.unwrap();
+        // The worker exits instead of running two at once; the stream ends with no result.
+        let ended = timeout(Duration::from_secs(5), async {
+            while let Some(f) = w.frames.recv().await {
+                assert_ne!(
+                    f.as_ref().map(|f| f["type"].clone()).unwrap_or_default(),
+                    "result"
+                );
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the worker should have exited");
+    }
+}
