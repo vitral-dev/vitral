@@ -1,0 +1,29 @@
+{
+  "name": "orgs",
+  "package": "@vitral-dev/orgs",
+  "version": "0.0.0",
+  "schemaVersion": 1,
+  "mode": "library",
+  "engine": { "requires": ["components-v1"] },
+  "tables": { "members": "shared" },
+  "legacyNames": [],
+  "hooks": [
+    {
+      "name": "sendInvitation",
+      "kind": "internalAction",
+      "optional": false,
+      "args": {
+        "tenantId": "string",
+        "invitationId": "string",
+        "token": "string",
+        "email": "string",
+        "orgName": "string",
+        "inviterName": "string",
+        "role": "string",
+        "expiresAt": "number",
+        "resend": "boolean"
+      }
+    }
+  ],
+  "conflicts": ["members"]
+}

@@ -1,0 +1,25 @@
+{
+  // Type-checks the "./component" entry's public types (component.d.ts) as a project's
+  // vitral.config.ts uses them. `@vitral-dev/cli/config` maps to the CLI's sources (an install
+  // resolves it to the CLI's dist/config.d.ts). The client helpers ("." entry) are checked by
+  // scripts/sdk/build.ts; tests and build-component.ts are run by bun, not checked here.
+  //
+  //   bunx -p typescript@5.9.3 tsc -p client/orgs/tsconfig.component.json
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    // DOM only for `URL` in the CLI's define.ts sources (its built config.d.ts needs neither).
+    "lib": ["ES2022", "DOM"],
+    "types": [],
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": false,
+    "paths": {
+      "@vitral-dev/cli/config": ["../../cli/src/define.ts"],
+      "@vitral-dev/orgs/component": ["./component.d.ts"]
+    }
+  },
+  "files": ["component.d.ts", "component-types.check.ts"]
+}

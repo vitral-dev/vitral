@@ -51,8 +51,9 @@ Full contract (authorization, bootstrapping the first admin, limits):
 
 `vitral.component.json`: name (namespace) `members`, mode `library`, `schemaVersion` 1, no extra
 tables (the table is named exactly like the namespace), the four `legacyNames` above, and
-`conflicts: ["orgs"]`: the orgs library writes the same `members` rows and replaces this one, so
-the two cannot be installed together.
+`conflicts: ["orgs"]`: the orgs component (`@vitral-dev/orgs/component`, see
+[docs/operations/orgs.md](../../docs/operations/orgs.md#installing-as-a-component)) writes the same
+`members` rows and replaces this one, so the two cannot be installed together.
 
 ## Development (in this repository)
 

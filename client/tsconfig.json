@@ -18,5 +18,16 @@
     }
   },
   "include": ["vitral.ts", "react.tsx", "http.ts", "auth", "orgs"],
-  "exclude": ["**/*.test.ts", "**/test/**", "**/dist/**"]
+  // The orgs component files are not client code: server.ts is a scene (generated), the descriptor
+  // types need @vitral-dev/cli, and build-component.ts runs under bun. tsconfig.component.json
+  // checks the descriptor types.
+  "exclude": [
+    "**/*.test.ts",
+    "**/test/**",
+    "**/dist/**",
+    "orgs/server.ts",
+    "orgs/component.d.ts",
+    "orgs/component-types.check.ts",
+    "orgs/build-component.ts"
+  ]
 }
