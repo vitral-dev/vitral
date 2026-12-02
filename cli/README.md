@@ -1,13 +1,21 @@
 # @vitral-dev/cli
 
 The Vitral **developer** CLI: it watches your scene files, bundles them, pushes them to a
-development engine, and writes the generated types. MIT licensed. Not published to npm yet
-(`private`, `0.0.0`).
+development engine, and writes the generated types. It also inspects a running engine (schema,
+data, functions, logs, metrics, environment variables) through one set of tools that is offered
+three ways: as CLI subcommands, as an [MCP server](#the-mcp-server), and as
+[agent skills](../skills/README.md). MIT licensed. Not published to npm yet (`private`, `0.0.0`):
+build it from this repository (see [Development](#development)).
 
 ```sh
 vitral dev       # deploy once, then again on every save
 vitral deploy    # lint, bundle, deploy once, write the types
 vitral codegen   # lint, bundle, ask the engine for the types (dry run), write them
+vitral status    # which engine, is it reachable, is the token accepted, what is deployed
+vitral tables    # tables and columns          vitral functions   # functions and their types
+vitral data <table>   vitral query <table> --filter …   vitral run <function>   vitral logs   vitral metrics
+vitral env list|get|set|remove                  vitral keys list
+vitral mcp start # the same tools as an MCP server on stdio
 vitral --help
 vitral --version
 ```
@@ -21,14 +29,26 @@ program with the same name, and whichever comes first on your `PATH` wins. Run t
 your project's dependencies, not a global install:
 
 ```sh
-npx vitral dev            # npm
-bunx vitral dev           # bun
 ./node_modules/.bin/vitral dev
 ```
 
+This package is not published to npm, so `npx` and `bunx` have nothing to fetch: build it from this
+repository and call the binary by path.
+
+The two programs overlap in vocabulary on purpose, so a command you know from the operations CLI
+means the same thing here. They differ in how they work:
+
+| | operations CLI (engine binary) | this developer CLI |
+|---|---|---|
+| Talks to | the database (`DATABASE_URL`) | a running engine over HTTP (admin token) |
+| `vitral env list\|get\|set\|unset` | `get` prints the value | `get` masks the value unless `--reveal-env-values` on a local engine; `vitral env remove` is also spelled `vitral env unset` |
+| `vitral logs` | `--function -f`, `--tenant -t`, `--level -l`, `--since -s`, `--limit -n`, `--follow`, `--json` (one JSON object per line) | the same flags and line format, no `--follow`; `--json` prints one document `{"logs": […], "lastId": …}`; `--after <id>` pages forward |
+| `vitral keys` | `create`, `list`, `revoke` | `list` only, without the key prefix |
+
 ## Requirements
 
-- Node 22 or newer (or Bun). `esbuild` is the only dependency.
+- Node 22 or newer (or Bun). Dependencies: `esbuild`, the MCP SDK (`@modelcontextprotocol/server`)
+  and `zod`, all in `dependencies`, so a tarball install brings them.
 - An engine started for development with `VITRAL_SCENES_SOURCE=push` and `VITRAL_ADMIN_TOKEN`
   (16+ characters). See [docs/operations/admin.md](../docs/operations/admin.md#development-deploy).
   Push mode is **development only**: a deploy drops the indexes your new code no longer declares.
@@ -55,6 +75,9 @@ in the process list. Requests carry only that header, `Content-Type: application
 anything that looks like a browser, so the CLI uses `node:http`, not `fetch`, which adds
 `Sec-Fetch-Mode: cors`). Exit codes: `0` success (or a clean Ctrl-C of `dev`), `1` failure, `2`
 usage error (unknown option, missing token).
+
+The engine tools take more credentials and flags; see [Engine tools](#engine-tools) and
+[Safety](#safety).
 
 ## Commands
 
@@ -111,6 +134,139 @@ now (that is `GET /admin/functions`).
 This is the safe `codegen` for developers. The engine binary's `vitral codegen <dir>` needs
 `DATABASE_URL`, boots a full engine on that database and reconciles indexes for the scenes it
 loads; do not point it at a database another deployment uses.
+
+## Engine tools
+
+One definition per tool lives in `src/tools/` (name, input schema, handler, safety). The CLI
+subcommands, the MCP server and the skills are all built from that registry, so they accept the
+same arguments, apply the same safety rules and return the same data. Nothing else defines a tool.
+
+| Command | What it does | Engine request |
+|---|---|---|
+| `vitral status` | Engine URL, on this machine or not, reachable, admin token accepted, scenes source (`push` = development engine), what is deployed, components, which flags are in force | `GET /health`, `GET /admin/functions`, `GET /admin/components` |
+| `vitral tables [table]` | Tables with columns, types, the filter operators each column takes, indexes, estimated rows. No rows | `GET /admin/data/tables` |
+| `vitral data <table> [--limit N] [--cursor C] [--tenant T] [--columns a,b]` | One page of rows (read-only). `--limit` is 50, 100, 250 or 500 (default 50) | `POST /admin/data/tables/{table}/rows` |
+| `vitral query <table> [--filter col:op[:value]]… [--sort col[:asc\|:desc]] [--count estimate\|exact] [--limit …] [--cursor …]` | Filtered, sorted rows and an optional count. Filters are ANDed; ops: `eq neq gt gte lt lte in contains starts_with is_null not_null is_true is_false` | `POST …/rows` and `POST …/count` |
+| `vitral functions [--unit U] [--kind K] [--visibility V]` | What the engine runs now: name, kind, visibility, unit, `access`, and for public functions the TypeScript types of the arguments and the result | `GET /admin/functions` |
+| `vitral run <function> [--args JSON] [--idempotency-key K]` | Call a public query or mutation. **A mutation changes data.** Needs a server key | `GET /admin/functions` (to find the kind), then `POST /api/query` or `POST /api/mutation` |
+| `vitral logs [--function F] [--tenant T] [--level L] [--since 2h] [--limit N] [--after ID]` | Function `console.*` lines, as the engine binary's `vitral logs` | `GET /admin/logs` |
+| `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
+| `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
+| `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
+| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --version` prints 0.0.0, the developer CLI, before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
+| `vitral env remove <name>` | Remove a variable from the engine's table (a container variable stays). Also spelled `vitral env unset`. **Changes the engine** | `DELETE /admin/env/{name}` |
+| `vitral keys list` | Server keys: id, name, tenant scope, created, last used, revoked. Never the key, a prefix of it or its hash | `GET /admin/keys` |
+| `vitral mcp start` | The same tools as an MCP server (below) | |
+
+`vitral <command> --help` shows the arguments of one command. Each tool is also an MCP tool
+with the same name (`env get` is `env_get`) and the same arguments.
+
+**Output.** Human-readable by default. `--json` prints the tool's result as one JSON document (what
+the skills use) and, on failure, `{"error": {"message", "code", "status"}}` on stdout with the same
+exit code. Exit codes: `0` success, `1` the tool failed (the engine refused, could not be reached,
+the safety policy said no), `2` a mistake in the command line, the input or a missing credential.
+
+**Credentials.**
+
+| Flag | Environment | Used by |
+|---|---|---|
+| `--url <url>` | `VITRAL_URL` (default `http://127.0.0.1:8080`) | all |
+| `--token <token>` | `VITRAL_ADMIN_TOKEN` | everything that talks to `/admin` |
+| `--metrics-token <token>` | `VITRAL_METRICS_TOKEN` | `metrics`. It is the engine's metrics token, not the admin token; the engine has `/metrics` only when that variable is set (16+ characters) |
+| `--key <key>` | `VITRAL_KEY` | `run`. A server key (`vtk_…`): the engine's `/api` routes do not accept the admin token |
+
+Each credential is sent only to the routes that take it (the admin token to `/admin`, the metrics
+token to `/metrics`, the key to `/api`) and never appears in output, errors or logs: results and
+error messages are scrubbed of any credential and of any environment value the tool handled (a value shorter than 8 characters is not scrubbed: it would match ordinary text). The one exception is `--reveal-env-values` on a local engine, which prints the value on purpose. Prefer
+the environment over flags, which other users of the machine can see in the process list.
+
+**How the tools read data.**
+
+- `data` and `query` use the data browser's read routes. The engine runs each request in a read-only
+  transaction as a read-only role with bound parameters, and the tool only builds a page request
+  (table, columns, filters from the operator list above, one sort, a page size, a cursor): there is no
+  SQL, no function name and no write in it. The routes that write (`…/writes`) and reveal masked
+  values (`…/reveal`) are not reachable from the tools, nor are deploy, key management, export or the
+  metrics reset (`src/tools/engine-api.ts` lists the only routes a tool can call, and a test pins it).
+- The engine has no ad-hoc read-only query route over HTTP. The SQL read logins (`vitral sql
+  readers`) are Postgres logins for BI tools and the CLI never opens a database connection, so `query`
+  is "filtered, sorted rows plus a count", which is what the data browser offers.
+- `functions` reads the argument and return types from the `api` declarations the engine generates
+  for its live registry (`GET /admin/functions`), one line per public function.
+- `run` uses `POST /api/query` and `POST /api/mutation`. The engine does not run actions over HTTP
+  (`POST /api/action` answers 400): an action runs as a job scheduled by a mutation, so `run` refuses
+  one and says to call that mutation. Only `public` functions can be called.
+- `logs` has no `--follow` (the route streams); call again with `--after <lastId>`.
+- `keys list` is the only key operation: creating or revoking a key puts a secret in the output or
+  cannot be undone, so use the engine binary's own `vitral keys` for that.
+
+## Safety
+
+The same rules apply to the CLI subcommands and the MCP server, because both call one function
+(`authorize` in `src/tools/safety.ts`) before a tool runs. Defaults are the safe ones.
+
+| Flag | Effect |
+|---|---|
+| (none) | Only an engine **on this machine** is used: the URL host is `localhost` or a loopback address. Any other engine is blocked, every tool included, and nothing is sent to it. `vitral status` still runs and says why, without a request |
+| `--dangerously-allow-remote-engine` | Allow an engine that is not on this machine. `env set` and `env remove`, and the tools that return no application data, now work; `run` also needs `--allow-remote-data` |
+| `--allow-remote-data` | Also allow, on such an engine, the tools that return application data: `data`, `query`, `run` and `logs`. It needs the flag above too: reading rows or logs, which can hold personal data, from a remote engine takes both |
+| `--reveal-env-values` | `env get` shows the value instead of `••••` and its length. Honored for a local engine only; ignored (with a warning) for any other |
+| `--disable-tools a,b` | Tools that must not run. A tool name (`run`, `env_set`) or a prefix that disables a group (`env` disables `env_list`, `env_get`, `env_set` and `env_remove`). A name that matches no tool is a usage error, so a typo cannot leave a tool on. The MCP server does not list them |
+
+Notes:
+
+- "On this machine" is decided from the URL alone, and a name that merely resolves to 127.0.0.1 does
+  not count. It stops you pointing a tool at the wrong engine; it does not prove the engine is a
+  development one (an SSH tunnel to production looks local). Use `--disable-tools` and a token that
+  only exists on development engines for that.
+- `http://` to an engine that is not local sends the admin token in clear: the tools warn about it.
+- Environment values are masked in `env get`, and `env list` never has them. A value passed to
+  `env set` is not echoed, and is scrubbed from the result and from errors.
+- Function logs are written by the application, so they count as data for `--allow-remote-data`
+  (the engine already removes environment values from them).
+
+## The MCP server
+
+`vitral mcp start` serves the same tools over the Model Context Protocol on stdio, built with the
+official SDK (`@modelcontextprotocol/server`). It reads protocol messages on stdin and writes
+**only** protocol messages on stdout; diagnostics go to stderr. It stops when the client closes
+stdin. It takes the credential and safety flags above (not `--json`):
+
+```sh
+VITRAL_ADMIN_TOKEN=… vitral mcp start --url http://127.0.0.1:8080 --disable-tools run,env
+```
+
+Register it in an MCP client as a stdio server whose command runs the built CLI with `mcp start`
+(the package is not published: build it with `bun run build`, which writes `cli/dist/vitral.js`).
+The shape is the usual `mcpServers` entry; use your client's own configuration file:
+
+```json
+{
+  "mcpServers": {
+    "vitral": {
+      "command": "node",
+      "args": ["/path/to/vitral/cli/dist/vitral.js", "mcp", "start"],
+      "env": {
+        "VITRAL_URL": "http://127.0.0.1:8080",
+        "VITRAL_ADMIN_TOKEN": "<the engine's admin token>"
+      }
+    }
+  }
+}
+```
+
+Add `VITRAL_METRICS_TOKEN` and `VITRAL_KEY` to `env` to enable `metrics` and `run`. Each tool carries
+`readOnlyHint` and `destructiveHint` annotations from its safety definition (`env_set`, `env_remove`
+and `run` are the tools that change something), and a result larger than 400,000 characters is cut
+with a note. A failure is an error result with the same message the CLI prints, never a protocol error.
+
+## Skills
+
+[`skills/`](../skills/README.md) at the repository root has one `SKILL.md` per workflow
+(`vitral-inspect-schema`, `vitral-browse-data`, `vitral-run-function`, `vitral-logs-metrics`,
+`vitral-manage-env`) for agents that run shell commands rather than speak MCP. Each calls the
+commands above with `--json`, states the same safety defaults and never asks the agent to print a
+token. A test checks that every tool has a skill that names its command.
 
 ## Bundling
 
@@ -305,6 +461,12 @@ bun test                          # no engine or Postgres needed
 ./node_modules/.bin/tsc -p tsconfig.json
 bun run build                     # dist/vitral.js (Node 22+), dist/config.js + config.d.ts
 ```
+
+`bun test` runs the engine tools, the MCP server (in process and as a spawned `bun src/main.ts mcp
+start`) and the parity checks against a fake engine (`test/fake-engine.ts`). One file,
+`test/tools.integration.test.ts`, runs them against the real engine: it needs
+`target/debug/vitral` (`cargo build`) and Postgres (`VITRAL_TEST_PG=postgres://user:pass@host:port`,
+as the client's tests), and skips itself without either. The `rust` CI job runs it.
 
 `scripts/sdk/pack.sh` packs the tarball and runs it from a fresh project (see
 [scripts/sdk/README.md](../scripts/sdk/README.md)). Nothing is published.

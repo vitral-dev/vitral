@@ -1,4 +1,5 @@
-// The engine's development admin routes: `POST /admin/deploy` and `POST /admin/codegen`.
+// The engine's development admin routes: `POST /admin/deploy` and `POST /admin/codegen`. The same
+// transport carries the requests of the developer tools (`tools/engine-api.ts`).
 //
 // It uses `node:http` / `node:https`, not `fetch`: Node's `fetch` adds `Sec-Fetch-Mode: cors`, and
 // the engine refuses any request that looks like it comes from a browser (`Origin`,
@@ -11,8 +12,14 @@ import { VERSION } from "./version.ts";
 
 export interface HttpRequest {
   url: string;
+  /** `POST` when absent: that is all `deploy` and `codegen` ever send. */
+  method?: string;
   headers: Record<string, string>;
   body: string;
+  /** Fails the request when the engine does not answer in this long. */
+  timeoutMs?: number;
+  /** Fails the request when the answer is larger than this. */
+  maxResponseBytes?: number;
 }
 
 export interface HttpResponse {
@@ -20,22 +27,43 @@ export interface HttpResponse {
   text: string;
 }
 
-/** Sends one POST. Tests inject a fake one. */
+/** Sends one request. Tests inject a fake one. */
 export type Transport = (request: HttpRequest) => Promise<HttpResponse>;
 
 export const nodeTransport: Transport = (request) =>
   new Promise<HttpResponse>((resolvePromise, reject) => {
     const url = new URL(request.url);
     const send = url.protocol === "https:" ? https.request : http.request;
-    const req = send(url, { method: "POST", headers: request.headers }, (res) => {
+    let failed = false;
+    // Rejects once and drops the socket; whatever the socket still emits is then ignored.
+    const fail = (err: Error) => {
+      failed = true;
+      reject(err);
+      req.destroy();
+    };
+    const req = send(url, { method: request.method ?? "POST", headers: request.headers }, (res) => {
       const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => chunks.push(chunk));
-      res.on("error", reject);
-      res.on("end", () =>
-        resolvePromise({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
-      );
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (request.maxResponseBytes !== undefined && size > request.maxResponseBytes) {
+          fail(new Error(`the answer is larger than ${request.maxResponseBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("error", fail);
+      res.on("end", () => {
+        if (failed) return;
+        resolvePromise({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+      });
     });
-    req.on("error", reject);
+    if (request.timeoutMs !== undefined) {
+      req.setTimeout(request.timeoutMs, () => fail(new Error(`no answer within ${request.timeoutMs} ms`)));
+    }
+    req.on("error", (err) => {
+      if (!failed) reject(err);
+    });
     req.end(request.body);
   });
 
