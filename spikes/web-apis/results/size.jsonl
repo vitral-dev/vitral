@@ -1,0 +1,20 @@
+{"what":"binary_bytes_unstripped:bare","value":67654136,"command":"stat -c %s \"$CARGO_TARGET_DIR/release/bare\"","profile":"release"}
+{"what":"binary_bytes_stripped:bare","value":50476824,"command":"t=$(mktemp -d \"$CARGO_TARGET_DIR/size.XXXXXX\") && strip -o \"$t/x\" \"$CARGO_TARGET_DIR/release/bare\" && stat -c %s \"$t/x\"; rm -r \"$t\"","profile":"release"}
+{"what":"binary_bytes_unstripped:vitral-spike-web-apis","value":95443472,"command":"stat -c %s \"$CARGO_TARGET_DIR/release/vitral-spike-web-apis\"","profile":"release"}
+{"what":"binary_bytes_stripped:vitral-spike-web-apis","value":72050552,"command":"t=$(mktemp -d \"$CARGO_TARGET_DIR/size.XXXXXX\") && strip -o \"$t/x\" \"$CARGO_TARGET_DIR/release/vitral-spike-web-apis\" && stat -c %s \"$t/x\"; rm -r \"$t\"","profile":"release"}
+{"what":"lock_packages_spike","value":477,"command":"grep -c '^\\[\\[package\\]\\]' Cargo.lock","note":"includes the spike package itself","profile":"release"}
+{"what":"lock_packages_engine","value":486,"command":"grep -c '^\\[\\[package\\]\\]' ../../Cargo.lock","profile":"release"}
+{"what":"lock_crate_names_not_in_engine_lock","value":122,"command":"names() { sed -n 's/^name = \"\\(.*\\)\"$/\\1/p' \"$1\" | sort -u; }; comm -23 <(names Cargo.lock) <(names ../../Cargo.lock) | wc -l","note":"crate names only; a different version of a shared crate is not counted","profile":"release"}
+{"what":"lock_entries:rustls:spike","value":1,"command":"grep -c '^name = \"rustls\"$' Cargo.lock","profile":"release"}
+{"what":"lock_entries:rustls:engine","value":0,"command":"grep -c '^name = \"rustls\"$' ../../Cargo.lock","profile":"release"}
+{"what":"lock_entries:aws-lc-sys:spike","value":2,"command":"grep -c '^name = \"aws-lc-sys\"$' Cargo.lock","profile":"release"}
+{"what":"lock_entries:aws-lc-sys:engine","value":0,"command":"grep -c '^name = \"aws-lc-sys\"$' ../../Cargo.lock","profile":"release"}
+{"what":"lock_entries:native-tls:spike","value":0,"command":"grep -c '^name = \"native-tls\"$' Cargo.lock","profile":"release"}
+{"what":"lock_entries:native-tls:engine","value":1,"command":"grep -c '^name = \"native-tls\"$' ../../Cargo.lock","profile":"release"}
+{"what":"bundle_lines:streams","value":87,"command":"grep -cE 'ReadableStream|WritableStream|TransformStream' bundles/out/<bundle>.js","bundles_with_a_match":3,"per_bundle":{"stripe":1,"openai":71,"resend":0,"cloudflare":15},"profile":"release"}
+{"what":"bundle_lines:FormData","value":33,"command":"grep -cE 'FormData' bundles/out/<bundle>.js","bundles_with_a_match":3,"per_bundle":{"stripe":0,"openai":16,"resend":6,"cloudflare":11},"profile":"release"}
+{"what":"bundle_lines:AbortController_Signal","value":14,"command":"grep -cE 'AbortController|AbortSignal' bundles/out/<bundle>.js","bundles_with_a_match":3,"per_bundle":{"stripe":2,"openai":11,"resend":0,"cloudflare":1},"profile":"release"}
+{"what":"bundle_lines:crypto","value":28,"command":"grep -cE 'crypto\\.subtle|getRandomValues|randomUUID|SubtleCrypto' bundles/out/<bundle>.js","bundles_with_a_match":3,"per_bundle":{"stripe":14,"openai":10,"resend":0,"cloudflare":4},"profile":"release"}
+{"what":"bundle_lines:Blob_TextCoders","value":40,"command":"grep -cE '\\bBlob\\b|TextEncoder|TextDecoder' bundles/out/<bundle>.js","bundles_with_a_match":4,"per_bundle":{"stripe":7,"openai":16,"resend":12,"cloudflare":5},"profile":"release"}
+{"what":"bundle_lines:Headers_URL","value":79,"command":"grep -cE '\\bHeaders\\b|new URL|URLSearchParams' bundles/out/<bundle>.js","bundles_with_a_match":4,"per_bundle":{"stripe":1,"openai":40,"resend":24,"cloudflare":14},"profile":"release"}
+{"what":"clean_release_build_seconds","value":79,"command":"s=$(mktemp -d) && start=$(date +%s) && CARGO_TARGET_DIR=\"$s\" cargo build --release --quiet && end=$(date +%s); rm -r \"$s\"; echo $((end - start))","cores":8,"note":"one run, dependencies already in the cargo registry cache; includes fetching the prebuilt V8 archive; empty or non-numeric means the build failed","profile":"release"}

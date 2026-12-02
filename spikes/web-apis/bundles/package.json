@@ -1,0 +1,13 @@
+{
+  "name": "vitral-spike-web-apis-bundles",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Throwaway inputs for the web-APIs spike: SDKs bundled for a web-standard isolate.",
+  "dependencies": {
+    "cloudflare": "7.3.0",
+    "openai": "7.67.0",
+    "resend": "6.41.0",
+    "stripe": "23.2.0"
+  },
+  "devDependencies": { "esbuild": "0.28.2" }
+}
