@@ -23,6 +23,7 @@ cargo test
 (cd client && bun test)
 (cd cli && bun install --frozen-lockfile && bun test)
 (cd components/members && bun test)   # after the cli install; starts target/debug/vitral
+(cd apps/resend && bun test)          # the Resend app; test/resend.test.ts alone needs no engine
 ```
 
 The tests in `tests/` are the contract. A change in behaviour comes with a test that fails

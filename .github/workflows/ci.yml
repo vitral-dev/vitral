@@ -121,6 +121,10 @@ jobs:
         run: |
           (cd cli && bun install --frozen-lockfile)
           cd components/members && bun test
+      # The Resend app (apps/resend): same CLI install; its integration test deploys it to
+      # target/debug/vitral with a project that binds onResult. It never calls the Resend API.
+      - name: Resend app (bun test)
+        run: cd apps/resend && bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -172,6 +176,15 @@ jobs:
         run: |
           bun test test/members.test.ts
           bunx -p typescript@5.9.3 tsc -p tsconfig.json
+      # The Resend app without an engine or a network: its manifest, its descriptor, server.ts (and
+      # the action and lib files it imports) bundled by the CLI and run against a fake ctx, then its
+      # public types and its server code against the scene globals.
+      - name: Resend app (unit tests, tsc)
+        working-directory: apps/resend
+        run: |
+          bun test test/resend.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
       # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts
       # (scenes/vitral.d.ts types handler args).
       - name: Types (tsc)
