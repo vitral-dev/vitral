@@ -20,6 +20,13 @@
 //!   batch is run again with each document isolated: that document's entries are cleared, it is
 //!   counted, and the rest continue. The sync is idempotent, so a crash between a batch and the
 //!   cursor update only repeats work.
+//! - Any other error on a document (a timeout, a trigger that fails, anything the database does not
+//!   attribute to the content) fails the pass: the cursor stays and the pass is retried. Such a
+//!   failure is counted per document in `ext_reconcile_skipped`, across passes and restarts. After
+//!   `quarantine_after` failed passes in a row (default 5) the document is quarantined
+//!   (`ext_reconcile_quarantined`): its derived entries are left as they are (clearing them could
+//!   hide a loss), a table walk (including the rebuild after a gap) skips it, and a commit that
+//!   names it is still tried, without failing the pass. A later successful sync removes it.
 //! - A coarse change (`id: "*"`, from a statement over the row cap, an untrusted tenant or a
 //!   transaction over its cap) is rebuilt per table (and tenant, when it names one): the table's
 //!   documents are walked by id in batches, then the entries whose document no longer exists are
@@ -28,16 +35,19 @@
 //!   search or a vector.
 //!
 //! **When subscribers see fresh entries.** The `ext` commit itself re-runs the subscribers as soon
-//! as it is numbered, but at that moment the derived entries may still be old. So every batch also
-//! writes one `ext-reconcile` commit, in the same transaction as its writes: one coarse change per
-//! `(table, tenant)` it touched. Fan-out treats it like any other commit and re-runs the
-//! subscriptions that read that table for that tenant, now against the new entries. It takes the
-//! same advisory locks an engine commit takes (document row locks first, tenant locks last), so a
-//! mutation that read an index before the batch and validates after it conflicts and runs again.
-//! Between the two commits a subscriber of an index, a search or a vector read can see one result
-//! computed from old entries; the second run converges. Point reads and lists never depend on the
-//! entries and are right from the first run. `ext-reconcile` commits are never walked by this
-//! task, and nothing is written for a table that declares no index, search or vector.
+//! as it is numbered, but at that moment the derived entries may still be old. So the work is also
+//! announced with an `ext-reconcile` commit: one coarse change per `(table, tenant)` touched.
+//! Fan-out treats it like any other commit and re-runs the subscriptions that read that table for
+//! that tenant, now against the new entries. A batch of individual documents writes its own
+//! `ext-reconcile` commit in the same transaction as its writes; a table rebuild writes none per
+//! batch and announces once, after the last one. The commit takes the same advisory locks an engine
+//! commit takes (document row locks first, tenant locks last), so a mutation that read an index
+//! before a per-document batch and validates after it conflicts and runs again; against a table
+//! rebuild a mutation conflicts only with that last step. Between the two commits a subscriber of
+//! an index, a search or a vector read can see one result computed from old entries; the second
+//! run converges. Point reads and lists never depend on the entries and are right from the first
+//! run. `ext-reconcile` commits are never walked by this task, and nothing is written for a table
+//! that declares no index, search or vector.
 //!
 //! One worker at a time: a session-level advisory lock on a dedicated connection (per schema) makes
 //! a second engine on the same database wait. Everything here only runs when the feature is on.
@@ -104,6 +114,7 @@ pub fn spawn(
         pool,
         registry,
         kick: Arc::clone(&kick),
+        quarantine_after: cfg.quarantine_after as i32,
     };
     tokio::spawn(async move {
         // Held for as long as this task is the reconciler; closing the connection releases it.
@@ -212,10 +223,28 @@ fn has_derived(registry: &Registry, table: &str) -> bool {
     !searches.is_empty() || !vectors.is_empty()
 }
 
+/// Why a batch failed. `doc` names the document when its own sync failed with an error that says
+/// nothing about its content (those failures are counted towards a quarantine).
+struct BatchFail {
+    msg: String,
+    doc: Option<(String, String)>,
+}
+
+impl From<String> for BatchFail {
+    fn from(msg: String) -> Self {
+        Self { msg, doc: None }
+    }
+}
+
+/// Longest `last_error` kept in `ext_reconcile_skipped`.
+const LAST_ERROR_CHARS: usize = 500;
+
 struct Worker {
     pool: PgPool,
     registry: Shared,
     kick: Arc<Kick>,
+    /// Failed passes in a row on one document before it is set aside.
+    quarantine_after: i32,
 }
 
 impl Worker {
@@ -387,7 +416,7 @@ impl Worker {
             if *cancel.borrow() {
                 return Err(STOPPED.into());
             }
-            self.batch_retrying(chunk, true).await?;
+            self.batch_retrying(chunk, false).await?;
         }
         Ok(())
     }
@@ -466,7 +495,7 @@ impl Worker {
                     tenants: vec![tenant],
                 })
                 .collect();
-            self.batch_retrying(&docs, false).await?;
+            self.batch_retrying(&docs, true).await?;
             if !full {
                 return Ok(());
             }
@@ -505,47 +534,124 @@ impl Worker {
                 }
             }
         }
+        // A quarantined or failing document that no longer exists has nothing left to wait for.
+        sqlx::query(
+            "DELETE FROM ext_reconcile_skipped s WHERE s.table_name = $1 AND NOT EXISTS ( \
+               SELECT 1 FROM documents d WHERE d.table_name = s.table_name AND d.id = s.id)",
+        )
+        .bind(table)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(())
     }
 
     /// One batch, and if it fails (a deadlock, a lost connection, or one document the database
-    /// cannot store entries for) once more with each document isolated.
-    async fn batch_retrying(&self, docs: &[Doc], announce: bool) -> Result<(), String> {
-        let done = match self.batch(docs, false, announce).await {
-            Ok(done) => done,
-            Err(first) => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                self.batch(docs, true, announce)
-                    .await
-                    .map_err(|second| format!("{first}; again: {second}"))?
+    /// cannot store entries for) once more with each document isolated. `walk`: the documents come
+    /// from a table walk, not from commits that name them; a quarantined document is left out of
+    /// a walk (a commit that names it is a write to it, so it is tried again).
+    ///
+    /// A document whose sync fails in the isolated run with an error that does not classify it as
+    /// invalid is counted in `ext_reconcile_skipped`. At `quarantine_after` failed passes in a row
+    /// it is quarantined: its entries are left as they are, and the batch runs again without it
+    /// failing, so the cursor can move on.
+    async fn batch_retrying(&self, docs: &[Doc], walk: bool) -> Result<(), String> {
+        loop {
+            let first = match self.batch(docs, false, walk).await {
+                Ok(done) => return finish(&done),
+                Err(first) => first,
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match self.batch(docs, true, walk).await {
+                Ok(done) => return finish(&done),
+                Err(second) => {
+                    if let Some((table, id)) = &second.doc {
+                        let attempts = note_failure(&self.pool, table, id, &second.msg).await?;
+                        self.log_failure(table, id, &second.msg, attempts);
+                        if attempts == self.quarantine_after {
+                            continue;
+                        }
+                    }
+                    return Err(format!("{}; again: {}", first.msg, second.msg));
+                }
             }
-        };
-        metrics::bump(Counter::ExtReconciledDocs, done.reconciled);
-        metrics::bump(Counter::ExtReconcileInvalidDocs, done.invalid);
-        metrics::bump(Counter::ExtReconcileBatches, 1);
-        Ok(())
+        }
+    }
+
+    fn log_failure(&self, table: &str, id: &str, msg: &str, attempts: i32) {
+        let msg = crate::envvars::logged(msg);
+        let limit = self.quarantine_after;
+        if attempts < limit {
+            eprintln!(
+                "vitral: external writes reconcile: {table}.{id}: {msg}; failed {attempts} of \
+                 {limit} passes in a row before it is set aside"
+            );
+        } else if attempts == limit {
+            metrics::bump(Counter::ExtReconcileQuarantined, 1);
+            eprintln!(
+                "vitral: external writes reconcile: {table}.{id}: quarantined after {attempts} \
+                 failed passes in a row (last error: {msg}); it is skipped until a later sync \
+                 succeeds, and its derived entries were left as they are"
+            );
+        } else {
+            eprintln!(
+                "vitral: external writes reconcile: {table}.{id}: still failing ({attempts} \
+                 times, quarantined): {msg}"
+            );
+        }
     }
 
     /// One transaction. `isolate`: a document that fails because of its own content (other than
     /// an invalid vector) has its entries cleared and is counted instead of failing the batch; any
-    /// other error still fails it, so the pass is retried and the cursor stays. `announce`: also
-    /// write the `ext-reconcile` commit, in this transaction.
-    async fn batch(&self, docs: &[Doc], isolate: bool, announce: bool) -> Result<Done, String> {
+    /// other error still fails it, so the pass is retried and the cursor stays, except for a
+    /// quarantined document, which is left as it is. `walk`: a table walk (no `ext-reconcile`
+    /// commit per batch; quarantined documents are skipped). Otherwise the `ext-reconcile` commit
+    /// is written in this transaction.
+    async fn batch(&self, docs: &[Doc], isolate: bool, walk: bool) -> Result<Done, BatchFail> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut session = Session::new(Mode::Mutation, now_ms(), Arc::clone(&self.registry));
         let mut done = Done::default();
         let mut touched = BTreeSet::new();
+        let failing = failing_docs(&mut tx, docs).await?;
         for doc in docs {
+            let attempts = failing.get(&(doc.table.clone(), doc.id.clone())).copied();
+            let quarantined = attempts.is_some_and(|n| n >= self.quarantine_after);
+            if walk && quarantined {
+                continue;
+            }
             let (mut tenant, data) = lock_row(&mut tx, doc).await?;
-            self.sync_one(&mut tx, &mut session, doc, &tenant, data.as_ref(), isolate, &mut done)
+            let mut outcome = self
+                .sync_one(&mut tx, &mut session, doc, &tenant, data.as_ref(), isolate, quarantined, &mut done)
                 .await?;
             if data.is_none() {
                 // An engine insert of the same id may have committed between the lock above (which
                 // had no row to wait for) and the deletes: look again, and rebuild from that row.
                 if let (live, Some(row)) = lock_row(&mut tx, doc).await? {
                     tenant = live;
-                    self.sync_one(&mut tx, &mut session, doc, &tenant, Some(&row), isolate, &mut done)
+                    outcome = self
+                        .sync_one(&mut tx, &mut session, doc, &tenant, Some(&row), isolate, quarantined, &mut done)
                         .await?;
+                }
+            }
+            if let Some(msg) = outcome {
+                // Quarantined and still failing: its entries are as they were.
+                let attempts = note_failure(&mut *tx, &doc.table, &doc.id, &msg).await?;
+                self.log_failure(&doc.table, &doc.id, &msg, attempts);
+                continue;
+            }
+            if attempts.is_some() {
+                // It synced (or was cleared): whatever kept it from syncing is over.
+                sqlx::query("DELETE FROM ext_reconcile_skipped WHERE table_name = $1 AND id = $2")
+                    .bind(&doc.table)
+                    .bind(&doc.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                if quarantined {
+                    eprintln!(
+                        "vitral: external writes reconcile: {}.{}: synced again, no longer quarantined",
+                        doc.table, doc.id
+                    );
                 }
             }
             done.reconciled += 1;
@@ -554,17 +660,19 @@ impl Worker {
                 touched.insert((doc.table.clone(), named.clone()));
             }
         }
-        if announce {
+        if !walk {
             announce_in(&mut tx, &touched).await?;
         }
         tx.commit().await.map_err(db_err)?;
-        if announce && !touched.is_empty() {
+        if !walk && !touched.is_empty() {
             self.kick.sequence_soon();
         }
         Ok(done)
     }
 
     /// Rebuilds the entries of one document from `data` (`None`: remove them), in a savepoint.
+    /// `Ok(None)`: done. `Ok(Some(error))`: only for a `tolerate`d (quarantined) document whose
+    /// sync failed with an error that does not classify it as invalid; nothing changed for it.
     #[allow(clippy::too_many_arguments)]
     async fn sync_one(
         &self,
@@ -574,8 +682,9 @@ impl Worker {
         tenant: &str,
         data: Option<&Value>,
         isolate: bool,
+        tolerate: bool,
         done: &mut Done,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, BatchFail> {
         let mut savepoint = tx.begin().await.map_err(db_err)?;
         session.last_sqlstate = None;
         let synced = crate::search::sync_document_lenient(
@@ -600,10 +709,10 @@ impl Worker {
                         invalid.join(", ")
                     );
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(Fail::Retry) => {
-                return Err(format!("{}.{}: deadlock or serialization failure", doc.table, doc.id));
+                return Err(format!("{}.{}: deadlock or serialization failure", doc.table, doc.id).into());
             }
             Err(Fail::User(msg)) => msg,
             // Only an error about the document itself (data exception, program limit exceeded:
@@ -618,13 +727,22 @@ impl Worker {
             {
                 msg
             }
+            // Any other error: the pass fails and is counted against this document until it is
+            // quarantined; after that the document is left as it is and the batch goes on.
             Err(Fail::Internal(msg)) => {
-                return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+                if tolerate {
+                    savepoint.rollback().await.map_err(db_err)?;
+                    return Ok(Some(msg));
+                }
+                return Err(BatchFail {
+                    msg: format!("{}.{}: {msg}", doc.table, doc.id),
+                    doc: Some((doc.table.clone(), doc.id.clone())),
+                });
             }
         };
         savepoint.rollback().await.map_err(db_err)?;
         if !isolate {
-            return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+            return Err(format!("{}.{}: {msg}", doc.table, doc.id).into());
         }
         // This document alone cannot be synced: leave no stale entry behind.
         eprintln!(
@@ -637,11 +755,18 @@ impl Worker {
         )
         .await;
         if cleared.is_err() {
-            return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+            if tolerate {
+                clear.rollback().await.map_err(db_err)?;
+                return Ok(Some(msg));
+            }
+            return Err(BatchFail {
+                msg: format!("{}.{}: {msg}", doc.table, doc.id),
+                doc: Some((doc.table.clone(), doc.id.clone())),
+            });
         }
         clear.commit().await.map_err(db_err)?;
         done.invalid += 1;
-        Ok(())
+        Ok(None)
     }
 
     /// The `ext-reconcile` commit on its own (after a table rebuild, whose batches do not write
@@ -656,6 +781,63 @@ impl Worker {
         self.kick.sequence_soon();
         Ok(())
     }
+}
+
+fn finish(done: &Done) -> Result<(), String> {
+    metrics::bump(Counter::ExtReconciledDocs, done.reconciled);
+    metrics::bump(Counter::ExtReconcileInvalidDocs, done.invalid);
+    metrics::bump(Counter::ExtReconcileBatches, 1);
+    Ok(())
+}
+
+/// The documents of `docs` that failed a pass before (and not since), with the failed passes in a
+/// row.
+async fn failing_docs(
+    tx: &mut Transaction<'_, Postgres>,
+    docs: &[Doc],
+) -> Result<BTreeMap<(String, String), i32>, String> {
+    let tables: Vec<&str> = docs.iter().map(|doc| doc.table.as_str()).collect();
+    let ids: Vec<&str> = docs.iter().map(|doc| doc.id.as_str()).collect();
+    let rows: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT table_name, id, attempts FROM ext_reconcile_skipped \
+         WHERE (table_name, id) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+    )
+    .bind(&tables)
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(table, id, attempts)| ((table, id), attempts))
+        .collect())
+}
+
+/// Counts one more failed pass on a document; returns the passes in a row so far.
+async fn note_failure<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    table: &str,
+    id: &str,
+    error: &str,
+) -> Result<i32, String> {
+    let last: String = crate::envvars::logged(error)
+        .chars()
+        .take(LAST_ERROR_CHARS)
+        .collect();
+    sqlx::query_scalar(
+        "INSERT INTO ext_reconcile_skipped (table_name, id, attempts, last_error) \
+         VALUES ($1, $2, 1, $3) \
+         ON CONFLICT (table_name, id) DO UPDATE SET \
+           attempts = ext_reconcile_skipped.attempts + 1, \
+           last_error = EXCLUDED.last_error, last_at = now() \
+         RETURNING attempts",
+    )
+    .bind(table)
+    .bind(id)
+    .bind(last)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)
 }
 
 /// Locks the live row of `doc` the way an engine write does: it waits for a write in flight, and

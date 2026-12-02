@@ -117,7 +117,7 @@ pub(crate) async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
 
 /// Waits until the reconciler has handled every external commit and everything is numbered and
 /// delivered, so a count of re-runs taken afterwards does not move because of a late reconcile commit.
-async fn quiesce(server: &TestServer, c: &WsClient) {
+pub(crate) async fn quiesce(server: &TestServer, c: &WsClient) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let caught_up = count(
@@ -440,7 +440,9 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     assert_eq!(coarse[0]["id"], "*");
     assert_eq!(coarse[0]["tenantId"], "A");
     // The documented over-invalidation: no tenant on record, so it re-runs (and sees nothing).
-    wait_runs(&c, "any", after_row + 1).await;
+    // Exactly two re-runs: the `ext` commit and the reconcile commit of the table rebuild.
+    wait_runs(&c, "any", after_row + 2).await;
+    assert_eq!(c.results("any").len(), after_row + 2, "{:?}", c.messages("any"));
     let last = c.results("any").pop().unwrap();
     assert!(last["result"].is_null(), "{last}");
     server.shutdown().await;

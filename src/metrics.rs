@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 45;
+const N_COUNTERS: usize = 46;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -338,9 +338,12 @@ pub enum Counter {
     /// Times the reconciler found it had been away longer than the commit history it can read and
     /// rebuilt every table that declares an index, a search or a vector.
     ExtReconcileGaps = 44,
+    /// Documents set aside after repeated failures that did not classify them as invalid
+    /// (`ext_reconcile_skipped`). Their derived entries are left as they were.
+    ExtReconcileQuarantined = 45,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtReconcileGaps as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtReconcileQuarantined as usize == N_COUNTERS - 1);
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -387,6 +390,7 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_reconcile_resyncs",
     "ext_reconcile_errors",
     "ext_reconcile_gaps",
+    "ext_reconcile_quarantined",
 ];
 
 pub fn bump(counter: Counter, n: u64) {

@@ -156,20 +156,31 @@ overwrite a newer engine write with an older state and always ends at the latest
   tried again with each document alone, and that document's entries are all removed and counted the
   same way. The row itself stays in `documents`. Only an error about the document (a data exception
   or a size limit) is handled like this; a timeout, a lost connection or any other error stops the
-  pass without moving the cursor, and it is tried again later.
+  pass without moving the cursor, and it is tried again later. If the same document fails that way
+  in 5 passes in a row (`VITRAL_EXT_QUARANTINE_AFTER`), it is quarantined: it gets a row in
+  `ext_reconcile_skipped` (table, id, attempts, last error), the failure is logged with its
+  attempts, `ext_reconcile_quarantined` counts it, and the cursor moves on, so one bad row cannot
+  hold back the others. Its derived entries are left as they were (nothing is cleared). Table
+  rebuilds, the one after a gap included, skip it; a later external write of the row tries it
+  again, and a sync that succeeds removes the row from `ext_reconcile_skipped`.
 - **Restarts.** The task stores the number of the last external commit it handled
   (`ext_reconcile_state`) and resumes from it; at start-up it catches up. The work is idempotent, so
   a crash only repeats some of it. If it has not completed a pass for 20 hours (the engine keeps
   commit records for 24 hours, so older ones may be gone), it does not trust the cursor: it rebuilds
   every table that declares an index, a search or a vector (`ext_reconcile_gaps` counts it). With the
-  feature off nothing of this runs and nothing is written.
+  feature off nothing of this runs and nothing is written. An upgrade from a release that had the
+  capture but no reconciler starts with the cursor at 0 and only walks the last 24 hours of
+  external commits, so rows written raw before that keep stale derived entries: write to the row
+  again, or make a coarse change to the table (for example `UPDATE documents SET data = data WHERE
+  table_name = '…'` over the statement row cap) to rebuild it. Quarantined documents are kept in
+  `ext_reconcile_skipped` across restarts.
 - **One worker.** The task holds a session-level advisory lock (one connection) so that two engines
   on the same database do not both work; the other waits and takes over if the first stops. The
   documented deployment is one engine replica.
 
 Counters in `/metrics`: `ext_reconciled_docs`, `ext_reconcile_invalid_docs`, `ext_reconcile_batches`,
-`ext_reconcile_resyncs`, `ext_reconcile_errors` (a failed pass, retried after two seconds) and
-`ext_reconcile_gaps`.
+`ext_reconcile_resyncs`, `ext_reconcile_errors` (a failed pass, retried after two seconds),
+`ext_reconcile_gaps` and `ext_reconcile_quarantined` (documents set aside after repeated failures).
 
 ## Guarantees
 
