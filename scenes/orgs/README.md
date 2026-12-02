@@ -16,9 +16,31 @@ It owns the tables `orgs`, `orgs_invitations` and `orgs_audit`, the file-level p
 `orgs*` / `ORGS_*`, and the function names `orgs:<verb>`. The three tables are declared
 `protected: true`, so the Data Browser does not write them (like `members`).
 
+## Installing as a component
+
+With the developer CLI and an engine in push mode, install `@vitral-dev/orgs/component` instead
+of copying the file. The hook is then an app function you name in the config, for example
+`mail:sendInvitation`, instead of registering `orgs:sendInvitation`:
+
+```ts
+// vitral.config.ts
+import { defineProject } from "@vitral-dev/cli/config";
+import orgs from "@vitral-dev/orgs/component";
+
+export default defineProject({ components: [orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })] });
+```
+
+Declare `internalAction("mail:sendInvitation", …)` in your scenes with the args of the template
+below (only the name changes). The engine refuses the deploy if that function is missing or its
+`args` do not accept what the hook sends, and if `@vitral-dev/members` is installed too. Do not keep
+a copy of `orgs.ts` or `members.ts` in `SCENES_DIR` then. The component's server entry is a
+generated copy of this file (`client/orgs/build-component.ts`); this file stays the only source.
+Details: `docs/operations/orgs.md`, "Installing as a component".
+
 ## The email hook (`orgs:sendInvitation`)
 
-`orgs:invite` and `orgs:resendInvitation` schedule this action in their own transaction. Its `args`
+`orgs:invite` and `orgs:resendInvitation` schedule this action in their own transaction (as a
+component, under the name bound to the `sendInvitation` hook). Its `args`
 must accept exactly these fields, or the invite fails and writes nothing. The token is the
 invitation secret: put it in the link's fragment and never log it.
 

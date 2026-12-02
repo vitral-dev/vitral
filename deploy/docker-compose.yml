@@ -2,6 +2,11 @@
 # From the repo root:
 #   cp deploy/.env.example deploy/.env   # and fill in the secrets
 #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+# To run the published, signed engine image instead of building it, set VITRAL_IMAGE (pin the digest;
+# see docs/self-host.md, "Run the published image", for how to verify it):
+#   VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest> docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-build
+# --no-build applies to every service: build the console image once first, with
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env build console
 # Scenes come from ./scenes (or SCENES_HOST_DIR). See docs/operations/deployment.md.
 # The console (http://127.0.0.1:8790) needs CONSOLE_SESSION_SECRET in deploy/.env, and you sign in
 # with VITRAL_ADMIN_TOKEN. Both ports are local only: put a TLS proxy in front of each.
@@ -31,8 +36,11 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    # Built here by `--build`; it is not pulled from any registry.
-    image: vitral:local
+    # By default `--build` builds the image here and tags it vitral:local. With VITRAL_IMAGE set to
+    # the published image and `--no-build`, Compose pulls that image instead (the `build:` section
+    # above is then not used). Do not set VITRAL_IMAGE together with `--build`: Compose would build
+    # from source and tag the result with that name (and fail for a digest reference).
+    image: ${VITRAL_IMAGE:-vitral:local}
     restart: unless-stopped
     # One replica per deployment: the subscription index and the LISTEN live in the process.
     depends_on:

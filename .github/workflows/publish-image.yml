@@ -1,0 +1,289 @@
+name: Publish image
+
+# Publishes the engine image to GitHub Container Registry as ghcr.io/vitral-dev/vitral.
+#
+# Trigger: pushing a tag `v*` (for example `v0.1.0`). The tag must equal `v` plus the version in
+# Cargo.toml, or the job fails before it builds anything. `workflow_dispatch` is there to re-run a
+# publish from the Actions tab: choose the tag as the ref. Run from a branch, the job is skipped, so
+# a manual run can never publish an untagged build. Pull requests never push: image.yml only builds
+# the image to prove it still builds, and this workflow does not run on pull_request at all.
+#
+# Tags pushed: `<version>` (no leading v) and `sha-<short sha>`. There is no `latest` tag: pin a
+# version, or better, the digest.
+#
+# linux/amd64 only. arm64 on these amd64 runners needs QEMU and compiling the engine and V8 under
+# emulation takes hours; arm64 is left until a native arm64 runner is available.
+#
+# Order of the job: build and push by digest only (no tag yet), start the pushed digest against a
+# real Postgres (the same smoke test as image.yml), sign, attest, verify the signature and the
+# attestation with the commands the docs give to users, and only then apply the version tags. The
+# tags appear only after the smoke test, the signature and the attestation have all passed. Signing is
+# keyless: cosign uses this workflow's OIDC identity (GitHub's token service and Sigstore), so there
+# are no signing secrets and no private key. The signature and the build provenance attach to the
+# image digest, never to a tag. Verify commands are in docs/self-host.md and in each run's summary.
+#
+# Third-party actions are pinned by full commit SHA (the version is in the comment beside each one).
+# A tag such as @v4 can be moved by whoever controls that repository, and this job holds
+# `packages: write` and `id-token: write`: a moved tag would run someone else's code with the power to
+# publish and sign images as this workflow. Update the pins by hand, reviewing the diff.
+#
+# Release checklist: after the first publish, set the package visibility to Public in the package
+# settings and test it with an anonymous `docker pull`. Protect `v*` tags with a tag ruleset so only
+# maintainers can create them.
+#
+# All jobs run on GitHub-hosted ubuntu-latest. Do not add self-hosted runners: on a public
+# repository, pull requests from forks would execute untrusted code on our servers. Do not add
+# pull_request_target: it would run with the base repo's token and secrets.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # A manual run from a branch does nothing, and neither does a fork.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'vitral-dev/vitral'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing and the attestation
+      attestations: write # build provenance
+    env:
+      IMAGE_NAME: ghcr.io/vitral-dev/vitral
+      SMOKE: vitral-publish-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The first `version = "..."` line under [package] in Cargo.toml.
+      - name: Check the tag matches Cargo.toml
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(awk '
+            /^\[/ { in_package = ($0 ~ /^\[package\][[:space:]]*$/) }
+            in_package && /^version[[:space:]]*=/ {
+              if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit }
+            }
+          ' Cargo.toml)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Could not read a valid version from the [package] section of Cargo.toml (got '$version')."
+            exit 1
+          fi
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is '$TAG' but Cargo.toml has version $version: expected 'v$version'."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=sha,format=short
+          labels: |
+            org.opencontainers.image.source=https://github.com/vitral-dev/vitral
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.title=Vitral engine
+            org.opencontainers.image.description=The Vitral engine: the open-source reactive backend on Postgres.
+            org.opencontainers.image.url=https://github.com/vitral-dev/vitral
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      # Pushed by digest only: no tag exists until the last step. Provenance and SBOM attestations
+      # from BuildKit are off: the provenance is attested separately below, against the image digest.
+      # No build cache is used: release builds start clean.
+      - name: Build and push by digest (linux/amd64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/vitral-dev/vitral,push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            CARGO_BUILD_JOBS=4
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+
+      # Everything below uses the digest, so it acts on exactly the image that was pushed.
+      - name: Check the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::The build did not return a valid image digest (got '$DIGEST')."
+            exit 1
+          fi
+
+      # The pushed image starts against a real Postgres and /health answers 200, with the dev
+      # template scene loaded in `enforce`; the Postgres 17 client that backups need is present.
+      # Containers and network have names unique to this run and publish no ports.
+      - name: Smoke (pushed image, /health with Postgres)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          IMAGE="$IMAGE_NAME@$DIGEST"
+          docker pull "$IMAGE"
+          docker network create "$SMOKE"
+          docker run -d --name "$SMOKE-pg" --network "$SMOKE" \
+            -e POSTGRES_USER=vitral -e POSTGRES_PASSWORD=vitral -e POSTGRES_DB=vitral \
+            pgvector/pgvector:pg17
+          for i in $(seq 1 60); do
+            docker exec "$SMOKE-pg" pg_isready -h 127.0.0.1 -U vitral -d vitral >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker create --name "$SMOKE-engine" --network "$SMOKE" \
+            -e DATABASE_URL="postgres://vitral:vitral@$SMOKE-pg:5432/vitral" \
+            -e VITRAL_ACCESS=enforce \
+            "$IMAGE"
+          # Copied in rather than bind-mounted: nothing of the runner's filesystem is shared.
+          docker cp templates/dev/scenes/. "$SMOKE-engine:/app/scenes/"
+          docker start "$SMOKE-engine"
+          for i in $(seq 1 120); do
+            if docker exec "$SMOKE-engine" curl -fsS http://127.0.0.1:8787/health; then
+              echo
+              docker exec "$SMOKE-engine" /usr/lib/postgresql/17/bin/pg_dump --version
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$SMOKE-engine"
+          exit 1
+
+      - name: Clean up (containers, network)
+        if: always()
+        run: |
+          docker rm -f -v "$SMOKE-engine" "$SMOKE-pg" 2>/dev/null || true
+          docker network rm "$SMOKE" 2>/dev/null || true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless: the signing certificate is issued to this workflow's OIDC identity. By digest only.
+      - name: Sign the image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE_NAME@$DIGEST"
+
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # Run what the docs tell users to run, against the digest, before any tag exists.
+      - name: Verify the signature and the attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cosign verify "$IMAGE_NAME@$DIGEST" \
+            --certificate-identity-regexp "^https://github\.com/${REPO}/\.github/workflows/publish-image\.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/publish-image.yml"
+
+      # Last: the tags. One -t per line of the metadata `tags` output (version and sha-short).
+      - name: Apply the tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          args=()
+          tags=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tags+=("$tag")
+              args+=(-t "$tag")
+            fi
+          done <<< "$TAGS"
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::The metadata step returned no tags."
+            exit 1
+          fi
+          # Release tags are never moved: a re-run must not repoint a published version.
+          if existing=$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$VERSION" 2>/dev/null); then
+            existing_digest="sha256:$(printf '%s' "$existing" | sha256sum | cut -d' ' -f1)"
+            if [ "$existing_digest" != "$DIGEST" ]; then
+              echo "::error::$IMAGE_NAME:$VERSION already exists and points at $existing_digest, not at $DIGEST. Release tags are never moved."
+              exit 1
+            fi
+          fi
+          # An exact copy (no new index around the single manifest), so the tags point at the signed digest.
+          docker buildx imagetools create --prefer-index=false "${args[@]}" "$IMAGE_NAME@$DIGEST"
+          for tag in "${tags[@]}"; do
+            tagged="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
+            if [ "$tagged" != "$DIGEST" ]; then
+              echo "::error::$tag points at '$tagged', not at the signed digest $DIGEST."
+              exit 1
+            fi
+          done
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          FENCE='```'
+          {
+            echo "## Published vitral $VERSION"
+            echo
+            echo "Platform: linux/amd64"
+            echo
+            echo "Tags:"
+            echo
+            echo "$FENCE"
+            echo "$TAGS"
+            echo "$FENCE"
+            echo
+            echo "Digest-pinned reference (use this in production):"
+            echo
+            echo "$FENCE"
+            echo "$IMAGE_NAME@$DIGEST"
+            echo "$FENCE"
+            echo
+            echo "Verify the signature:"
+            echo
+            echo "$FENCE"
+            echo "cosign verify $IMAGE_NAME@$DIGEST \\"
+            echo "  --certificate-identity-regexp '^https://github\\.com/$REPO/\\.github/workflows/publish-image\\.yml@refs/tags/v' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo "$FENCE"
+            echo
+            echo "Verify the build provenance:"
+            echo
+            echo "$FENCE"
+            echo "gh attestation verify oci://$IMAGE_NAME@$DIGEST --repo $REPO \\"
+            echo "  --signer-workflow $REPO/.github/workflows/publish-image.yml"
+            echo "$FENCE"
+          } >> "$GITHUB_STEP_SUMMARY"
