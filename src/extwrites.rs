@@ -603,6 +603,21 @@ pub async fn ensure_with(
             Err(fail) => Err(fail.msg),
         };
     }
+    // Before anything is installed or started: the capture functions are `SECURITY DEFINER` with
+    // the schema on their `search_path`, so a role that can create objects there could plant an
+    // overload that runs as this role. An existing install is left alone (not dropped); the start
+    // is refused.
+    let holders = create_holders(pool, &schema).await?;
+    if !holders.is_empty() {
+        let schema = quote_ident(&schema);
+        let list = holders.join(", ");
+        return Err(format!(
+            "external writes: {list} can CREATE in schema {schema}, and the capture functions \
+             run as the engine role with that schema on their search_path, so such a role could \
+             plant an overload that runs as the engine; refusing to enable the capture. Run \
+             `REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC` (and from the other roles listed)"
+        ));
+    }
     let (pre, rest) = install_parts(&schema, cfg);
     let print = fingerprint(&format!("{pre}{rest}"));
     let job = Job::Install {
@@ -613,12 +628,34 @@ pub async fn ensure_with(
     };
     run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
     // An unchanged install skips the check above, but the Rust key may have changed since: check
-    // again, and take the capture out rather than leave it running on mismatched locks.
-    if let Err(err) = probe_with(pool, rust_key).await {
-        let _ = run_locked(pool, &Job::Remove, rust_key).await;
-        return Err(err);
+    // again. A mismatch takes the capture out rather than leave it running on mismatched locks; any
+    // other error (a pool timeout, a dropped connection, a missing function) fails the start but
+    // leaves the capture as it is: it says nothing about the key.
+    match probe_job(pool, rust_key).await {
+        Ok(()) => Ok(()),
+        Err(JobError::Key(msg)) => {
+            let _ = run_locked(pool, &Job::Remove, rust_key).await;
+            Err(format!("{msg} (the capture objects were removed)"))
+        }
+        Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
     }
-    Ok(())
+}
+
+/// Roles, other than this one and the schema's owner, that may create objects in `schema`
+/// (`PUBLIC` included; grantee 0 is PUBLIC, which is not a role).
+async fn create_holders(pool: &PgPool, schema: &str) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(array_agg(DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' \
+                ELSE pg_get_userbyid(a.grantee)::text END), ARRAY[]::text[]) \
+         FROM pg_namespace n \
+         CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a \
+         WHERE n.nspname = $1 AND a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
+           AND (a.grantee = 0 OR pg_get_userbyid(a.grantee) <> current_user)",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))
 }
 
 async fn installed_triggers(pool: &PgPool, schema: &str) -> Result<i64, String> {
@@ -819,17 +856,16 @@ async fn check_key(
     Ok(())
 }
 
+async fn probe_job(pool: &PgPool, rust_key: fn(&str) -> i32) -> Result<(), JobError> {
+    let mut conn = pool.acquire().await?;
+    check_key(&mut conn, rust_key).await
+}
+
 async fn probe_with(pool: &PgPool, rust_key: fn(&str) -> i32) -> Result<(), String> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|err| format!("{err} in: external writes"))?;
-    check_key(&mut conn, rust_key)
-        .await
-        .map_err(|err| match err {
-            JobError::Key(msg) => format!("{msg} (the capture objects were removed)"),
-            JobError::Db(err) => format!("{err} in: external writes"),
-        })
+    probe_job(pool, rust_key).await.map_err(|err| match err {
+        JobError::Key(msg) => msg,
+        JobError::Db(err) => format!("{err} in: external writes"),
+    })
 }
 
 /// Checks the SQL tenant key against the Rust one on a pooled connection.

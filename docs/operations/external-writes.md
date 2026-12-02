@@ -40,7 +40,9 @@ runs no DDL, and an upgrade of the capture code is applied at the next start.
 Before any trigger exists, the install checks that the SQL key used for locking equals the
 engine's (`tenant_key`). On a mismatch it refuses to start and leaves nothing installed (the whole
 install rolls back). The check also runs at every start when nothing needs installing: if it fails
-then, the capture objects are removed and the engine refuses to start.
+because the keys differ, the capture objects are removed and the engine refuses to start. If the
+check cannot run (a connection error, a missing function), the engine refuses to start too but
+leaves the objects installed.
 
 **Privileges.** The capture functions run as the owner (`SECURITY DEFINER`), so they are
 hardened: each one pins `search_path = pg_catalog, <schema>, pg_temp` (the session's temporary
@@ -52,6 +54,14 @@ function the install creates, so a role that can reach the schema cannot call th
 cannot be called as functions at all (`trigger functions can only be called as triggers`); the
 revoke on them is belt and braces. A writer needs only DML on `documents`: no grant on the staging
 tables or the functions.
+
+No role other than the engine's (and the schema's owner) may hold `CREATE` on the engine's schema:
+the functions have that schema on their `search_path`, so a role that can create objects there
+could add an overload that runs as the engine role. At start-up, with the feature on, the engine
+checks the schema's privileges and **refuses to start** if `PUBLIC` or another role has `CREATE`,
+naming the holders; an existing install is left in place. Run `REVOKE CREATE ON SCHEMA <schema>
+FROM PUBLIC` (and from those roles). A new PostgreSQL 15+ cluster does not grant `PUBLIC` `CREATE`
+on `public`, but a cluster upgraded from PostgreSQL 14 or older keeps it: revoke it before enabling.
 
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
 The staging tables and the two `commits` columns stay. If the objects are owned by a role other

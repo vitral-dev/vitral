@@ -1020,7 +1020,7 @@ async fn a_role_without_grants_cannot_call_the_capture_helpers() {
         assert_eq!(db.code().as_deref(), Some("42501"), "{call}: {err}");
         assert!(db.message().contains("permission denied for function"), "{call}: {err}");
     }
-    // The held-lock attack from the review (`SET CONSTRAINTS ALL IMMEDIATE`, then a wide stage)
+    // The held-lock attack (`SET CONSTRAINTS ALL IMMEDIATE`, then a wide stage)
     // gets the same answer and takes no lock.
     let mut tx = psql.begin().await.unwrap();
     sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await.unwrap();
@@ -1121,6 +1121,96 @@ async fn a_tenant_key_mismatch_on_an_existing_install_removes_it() {
         .unwrap_err();
     assert!(err.contains("refusing to enable") && err.contains("removed"), "{err}");
     nothing_installed(pool).await;
+    server.shutdown().await;
+}
+
+/// Starting with `CREATE` on the engine's schema granted to PUBLIC (or to another role) is
+/// refused before anything is installed; after the revoke it installs.
+#[tokio::test]
+async fn create_on_the_schema_for_public_or_another_role_refuses_the_first_enable() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    let pool = server.pool();
+    let schema = format!("\"{}\"", server.schema());
+    let on = Config::parse("orders").unwrap();
+    let low = Low::create(&server, "creator", true, false).await;
+    for grantee in ["PUBLIC".to_string(), format!("\"{}\"", low.role)] {
+        sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO {grantee}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+        let holder = if grantee == "PUBLIC" { "PUBLIC" } else { low.role.as_str() };
+        assert!(
+            err.contains(holder)
+                && err.contains(&schema)
+                && err.contains(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC")),
+            "{err}"
+        );
+        nothing_installed(pool).await;
+        sqlx::raw_sql(&format!("REVOKE CREATE ON SCHEMA {schema} FROM {grantee}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    low.drop_it(pool).await;
+    server.shutdown().await;
+}
+
+/// `CREATE` granted after the capture is installed refuses the start but leaves the triggers
+/// where they are; the revoke lets the next start through, and with the feature off the grant
+/// does not stop the start.
+#[tokio::test]
+async fn create_granted_after_the_install_refuses_the_start_and_keeps_the_triggers() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = format!("\"{}\"", server.schema());
+    let on = Config::parse("orders").unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+    assert!(err.contains("PUBLIC") && err.contains("REVOKE CREATE"), "{err}");
+    assert_eq!(triggers(pool).await, 5, "the triggers stay");
+    sqlx::raw_sql(&format!("REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA {schema} TO PUBLIC"))
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &Config::off()).await.unwrap();
+    nothing_installed(pool).await;
+    server.shutdown().await;
+}
+
+/// An error of the post-install check that is not a key mismatch (here: the key function is
+/// missing) fails the start but never drops the capture.
+#[tokio::test]
+async fn a_transient_error_in_the_key_check_fails_the_start_and_keeps_the_triggers() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let on = Config::parse("orders").unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    sqlx::raw_sql("ALTER FUNCTION vitral_tenant_key(text) RENAME TO vitral_tenant_key_away")
+        .execute(pool)
+        .await
+        .unwrap();
+    let err = vitral::extwrites::ensure(pool, &on).await.unwrap_err();
+    assert!(!err.contains("removed"), "{err}");
+    assert_eq!(triggers(pool).await, 5, "the triggers stay");
+    sqlx::raw_sql("ALTER FUNCTION vitral_tenant_key_away(text) RENAME TO vitral_tenant_key")
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
     server.shutdown().await;
 }
 
