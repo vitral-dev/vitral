@@ -198,7 +198,8 @@ the environment over flags, which other users of the machine can see in the proc
   one and says to call that mutation. Only `public` functions can be called.
 - `vitral logs --follow` streams `GET /admin/logs?follow=1` (NDJSON: the last `--limit` lines, then each
   new one, polled by the engine every half second). It prints each line as it arrives (no `last id:`
-  trailer) and runs until Ctrl-C (SIGINT or SIGTERM, exit 0), until the engine closes the stream
+  trailer); lines appear about 2 s after they are written, because while following the engine sends
+  only rows older than 2 s so none is skipped. It runs until Ctrl-C (SIGINT or SIGTERM, exit 0), until the engine closes the stream
   (exit 0), or until stdout is a closed pipe (`vitral logs --follow | head`, exit 0). An error line
   from the engine (`{"error":"internal error"}`) or a dropped connection exits 1; the line is never
   printed as a log line. With `--json` each line is one JSON object (a failure ends the output with a

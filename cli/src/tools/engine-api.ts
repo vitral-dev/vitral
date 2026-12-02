@@ -7,7 +7,15 @@
 //   - send anything while the safety policy blocks the engine.
 // Requests carry the same headers as `deploy` (`requestHeaders`: bearer, JSON, a CLI User-Agent;
 // nothing a browser would add).
-import { type HttpResponse, nodeStreamTransport, nodeTransport, requestHeaders, type StreamTransport, type Transport } from "../http.ts";
+import {
+  type HttpResponse,
+  nodeStreamTransport,
+  nodeTransport,
+  requestHeaders,
+  StreamCutError,
+  type StreamTransport,
+  type Transport,
+} from "../http.ts";
 import { MissingCredentialError, SafetyError, ToolError } from "./errors.ts";
 import { scrubMessage } from "./secrets.ts";
 
@@ -192,6 +200,14 @@ export class EngineApi {
     } catch (err) {
       if (thrown !== undefined) throw thrown.error;
       const reason = err instanceof Error ? err.message : String(err);
+      // The engine had answered: the stream was cut, which is not the same as an engine that is down.
+      if (err instanceof StreamCutError) {
+        throw new ToolError(
+          scrubMessage(`the log stream from ${this.baseUrl} was cut: ${reason}`, this.secrets()),
+          0,
+          "stream_dropped",
+        );
+      }
       throw new ToolError(
         scrubMessage(`cannot reach the engine at ${this.baseUrl}: ${reason}`, this.secrets()),
         0,

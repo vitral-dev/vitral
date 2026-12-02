@@ -104,6 +104,11 @@ async function followLogs(ctx: ToolContext, args: z.output<typeof logsInput>): P
         const reason = typeof record.error === "string" ? record.error : "unknown error";
         throw new ToolError(`the engine ended the log stream: ${reason}`, 0, "stream_error", reason);
       }
+      // Not an error line and not a log row: the answer is not a log stream (an engine or proxy
+      // that ignored `follow` sends `{"logs": [...]}`). Never print it as an empty line.
+      if (typeof record.id !== "number") {
+        throw new ToolError("the engine answered with something that is not a log stream (a line without an id)", 0, "bad_stream");
+      }
       const line = toLogLine(row);
       if (lastId === null || line.id > lastId) lastId = line.id;
       sink.emit(line);

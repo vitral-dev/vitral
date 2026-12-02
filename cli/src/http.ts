@@ -97,6 +97,14 @@ export interface StreamResult {
 /** Sends one request and reads its answer as it arrives. Tests inject a fake one. */
 export type StreamTransport = (request: StreamRequest) => Promise<StreamResult>;
 
+/**
+ * A stream failed after the engine had answered (the connection dropped, or one line was too
+ * long). Failures before the status is known (refused, no route to host) are plain errors.
+ */
+export class StreamCutError extends Error {
+  override name = "StreamCutError";
+}
+
 /** A non-2xx answer to a stream request is read up to this many bytes (it is an error message). */
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
@@ -138,7 +146,9 @@ export const nodeStreamTransport: StreamTransport = (request) =>
     };
     const req = send(url, { method: request.method ?? "GET", headers: request.headers }, (res) => {
       status = res.statusCode ?? 0;
-      res.on("error", fail);
+      // From here the engine has answered: a failure is a cut stream, not an unreachable engine.
+      const cut = (err: Error) => fail(new StreamCutError(err.message));
+      res.on("error", cut);
       if (status < 200 || status > 299) {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -170,7 +180,7 @@ export const nodeStreamTransport: StreamTransport = (request) =>
           if (!emit(line)) return;
         }
         if (maxLine !== undefined && Buffer.byteLength(pending, "utf8") > maxLine) {
-          fail(new Error(`a line of the stream is longer than ${maxLine} bytes`));
+          cut(new Error(`a line of the stream is longer than ${maxLine} bytes`));
         }
       });
       res.on("end", () => {
@@ -182,9 +192,12 @@ export const nodeStreamTransport: StreamTransport = (request) =>
       });
       // The connection dropped before the answer was complete.
       res.on("close", () => {
-        if (!res.complete) fail(new Error("the connection closed before the stream ended"));
+        if (!res.complete) cut(new Error("the connection closed before the stream ended"));
       });
     });
+    // No idle timeout of any kind: Node's default agent sets a socket timeout (5 s since Node 19),
+    // so switch it off here instead of relying on it never ending a quiet stream.
+    req.setTimeout(0);
     req.on("error", (err) => fail(err));
     request.signal?.addEventListener("abort", onAbort, { once: true });
     req.end(request.body);

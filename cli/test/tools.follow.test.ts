@@ -542,8 +542,44 @@ describe("over real HTTP", () => {
     const out = recorder();
     expect(await main(["logs", "--follow", "--url", url], { stdout: out, stderr: err, env: ENV, cwd: "/tmp" }, {})).toBe(1);
     expect(out.text()).toContain("one");
-    expect(err.text()).toContain("cannot reach the engine at");
+    // The engine had answered, so it is not reported as an engine that cannot be reached.
+    expect(err.text()).toContain("the log stream from");
+    expect(err.text()).toContain("was cut:");
+    expect(err.text()).not.toContain("cannot reach");
   });
+
+  test("a line over the cap after the status is a cut stream too", async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200);
+      res.write("y".repeat(5000));
+    });
+    const err = nodeStreamTransport({ url, headers: {}, body: "", maxLineBytes: 1024, onLine: () => {} });
+    await expect(err).rejects.toMatchObject({ name: "StreamCutError" });
+  });
+
+  test("a 200 answer that is not a log stream fails instead of printing blank lines", async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ logs: [logRow(1)] }));
+    });
+    const err = recorder();
+    const out = recorder();
+    expect(await main(["logs", "--follow", "--url", url], { stdout: out, stderr: err, env: ENV, cwd: "/tmp" }, {})).toBe(1);
+    expect(out.text()).toBe("");
+    expect(err.text()).toContain("not a log stream");
+  });
+
+  test("a stream that stays quiet for longer than Node's 5 s default socket timeout stays open", async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(row(1, "before"));
+      setTimeout(() => res.end(row(2, "after the quiet")), 5600);
+    });
+    const out = recorder();
+    expect(await main(["logs", "--follow", "--url", url], { stdout: out, stderr: recorder(), env: ENV, cwd: "/tmp" }, {})).toBe(0);
+    expect(out.text()).toContain("before");
+    expect(out.text()).toContain("after the quiet");
+  }, 15000);
 
   test("an unreachable engine over the real transport fails cleanly", async () => {
     const err = recorder();

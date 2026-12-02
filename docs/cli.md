@@ -58,7 +58,9 @@ The vocabulary matches the operations CLI where the admin routes allow it: `vitr
 developer CLI masks environment values, lists keys without their prefix, and has no `keys create` or
 `keys revoke`.
 
-`vitral logs --follow` prints the last `--limit` lines, then each new one as it arrives, until Ctrl-C,
+`vitral logs --follow` prints the last `--limit` lines (or, with `--after`, the first `--limit` lines
+after that id), then each new one as it arrives. Lines appear about 2 s after they are written: while
+following, the engine sends only rows older than 2 s so none is skipped. It runs until Ctrl-C,
 until the engine closes the stream, or until stdout is a closed pipe (all exit 0). With `--json` it
 prints one JSON object per line. An error from the engine mid-stream or a dropped connection exits 1.
 It is for a terminal: the MCP server's `logs` tool refuses `follow: true` (a tool call must return);
