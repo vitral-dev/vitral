@@ -14,7 +14,7 @@ use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{Counter, counter};
 use vitral::subscribe::Engine;
 
-use super::external_writes::{WAIT, count, dir, ext_commits, ids, raw, run, start, wait_ids};
+use super::external_writes::{WAIT, count, dir, ext_commits, ids, quiesce, raw, run, start, wait_ids};
 
 /// `INSERT` of one `items` document (the table has an index and a search index).
 fn item_sql(id: &str, tenant: &str, kind: &str, title: &str) -> String {
@@ -210,6 +210,133 @@ async fn a_row_moved_to_another_tenant_leaves_the_old_tenants_search_empty() {
     wait_ids(&c, "new", &["mv"]).await;
     wait_ids(&c, "old", &[]).await;
     wait_ids(&c, "by-kind", &[]).await;
+
+    // The end state alone could also come from tenant A being re-run by some other commit. The
+    // reconcile commit that follows the update must name tenant A itself.
+    quiesce(&server, &c).await;
+    let announced = count(
+        server.pool(),
+        "SELECT count(*) FROM commits WHERE origin = 'ext-reconcile' \
+         AND num > (SELECT max(num) FROM commits WHERE origin = 'ext') \
+         AND 'A' = ANY(tenants)",
+    )
+    .await;
+    assert!(announced > 0, "the old tenant was not announced after the move");
+    server.shutdown().await;
+}
+
+/// A trigger makes the sync of one document fail every time, with an error that is not about its
+/// content. After a few passes it is quarantined: the documents around it are indexed, the cursor
+/// reaches the newest commit, and a later successful sync takes it out again.
+#[tokio::test]
+async fn a_document_that_keeps_failing_is_quarantined_and_the_others_carry_on() {
+    let mut cfg = Config::parse("items").unwrap();
+    cfg.quarantine_after = 3;
+    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "found", "searchItems", json!({"tenantId": "A", "text": "manzana"})).await;
+    sub(&c, "by-y", "itemsByKind", json!({"tenantId": "A", "kind": "y"})).await;
+    let mut psql = raw(&server).await;
+    let quarantined = counter(Counter::ExtReconcileQuarantined);
+
+    let rows: Vec<String> = [("q1", "uno"), ("q2", "dos"), ("q3", "tres")]
+        .iter()
+        .map(|(id, word)| {
+            let doc = json!({"id": id, "tenantId": "A", "kind": "x", "title": format!("manzana {word}")})
+                .to_string()
+                .replace('\'', "''");
+            format!("('items', '{id}', 'A', '{doc}', 1)")
+        })
+        .collect();
+    run(
+        &mut psql,
+        &format!(
+            "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES {}",
+            rows.join(", ")
+        ),
+    )
+    .await;
+    assert_eq!(ext_commits(pool).await, 1, "one statement, one commit");
+
+    // All three are indexed first, so that "its entries are left as they were" is observable.
+    wait_ids(&c, "found", &["q1", "q2", "q3"]).await;
+    wait_count(pool, CURSOR_AT_NEWEST, 1).await;
+    quiesce(&server, &c).await;
+    assert_eq!(count(pool, ENTRIES).await, 3);
+    let q2_entries = count(pool, &format!("{ENTRIES} AND doc_id = 'q2'")).await;
+    assert!(q2_entries > 0);
+    let errors = counter(Counter::ExtReconcileErrors);
+
+    // Now the sync of q2 fails every time, with an error that is not about its content. One
+    // statement moves all three documents to another kind.
+    run(
+        &mut psql,
+        "CREATE FUNCTION quarantine_probe() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'probe' USING ERRCODE = 'XX000'; END $$; \
+         CREATE TRIGGER quarantine_probe BEFORE INSERT ON index_entries \
+         FOR EACH ROW WHEN (NEW.doc_id = 'q2') EXECUTE FUNCTION quarantine_probe()",
+    )
+    .await;
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{kind}', '\"y\"') \
+         WHERE table_name = 'items'",
+    )
+    .await;
+
+    wait_ids(&c, "by-y", &["q1", "q3"]).await;
+    let skipped = "SELECT count(*) FROM ext_reconcile_skipped \
+                   WHERE table_name = 'items' AND id = 'q2' AND attempts >= 3";
+    wait_count(pool, skipped, 1).await;
+    wait_count(pool, CURSOR_AT_NEWEST, 1).await;
+    assert_eq!(count(pool, ENTRIES).await, 3);
+    // Not cleared, not rewritten: still the entries of the old row.
+    assert_eq!(count(pool, &format!("{ENTRIES} AND doc_id = 'q2'")).await, q2_entries);
+    assert_eq!(count(pool, SEARCH_ROWS).await, 3);
+    assert_eq!(counter(Counter::ExtReconcileQuarantined), quarantined + 1);
+    assert!(counter(Counter::ExtReconcileErrors) >= errors + 2, "the passes before it failed");
+
+    // It stays quiet: the cursor is at the newest commit and nothing retries the document.
+    let attempts = count(pool, "SELECT attempts::bigint FROM ext_reconcile_skipped").await;
+    assert_eq!(attempts, 3, "one count per pass, none extra for the pass that quarantined it");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        count(pool, "SELECT attempts::bigint FROM ext_reconcile_skipped").await,
+        attempts
+    );
+    assert_eq!(counter(Counter::ExtReconcileQuarantined), quarantined + 1);
+
+    // A later commit that names it while it still fails is tried and counted, and the pass
+    // does not fail: the cursor reaches the new commit.
+    let errors = counter(Counter::ExtReconcileErrors);
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{title}', '\"manzana dos bis\"') \
+         WHERE table_name = 'items' AND id = 'q2'",
+    )
+    .await;
+    wait_count(
+        pool,
+        "SELECT count(*) FROM ext_reconcile_skipped WHERE attempts > 3",
+        1,
+    )
+    .await;
+    wait_count(pool, CURSOR_AT_NEWEST, 1).await;
+    assert_eq!(counter(Counter::ExtReconcileErrors), errors, "the pass did not fail");
+    assert_eq!(counter(Counter::ExtReconcileQuarantined), quarantined + 1);
+
+    // The row is fixed (here: the trigger goes away) and written again: the next sync succeeds.
+    run(&mut psql, "DROP TRIGGER quarantine_probe ON index_entries").await;
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{title}', '\"manzana dos bis\"') \
+         WHERE table_name = 'items' AND id = 'q2'",
+    )
+    .await;
+    wait_ids(&c, "by-y", &["q1", "q2", "q3"]).await;
+    wait_count(pool, "SELECT count(*) FROM ext_reconcile_skipped", 0).await;
+    assert_eq!(count(pool, ENTRIES).await, 3);
     server.shutdown().await;
 }
 

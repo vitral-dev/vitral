@@ -44,6 +44,9 @@ const TRIGGERS: [&str; 5] = [
 const STMT_ROW_CAP: usize = 200;
 const TXN_ROW_CAP: usize = 500;
 const TENANT_CAP: usize = 64;
+/// Passes in a row that fail on the same document, with an error that does not classify it as
+/// invalid, before the reconciler sets it aside (`extreconcile.rs`).
+const QUARANTINE_AFTER: usize = 5;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,9 @@ pub struct Config {
     pub txn_row_cap: usize,
     /// A transaction that touches more tenants than this degrades to table-wide changes.
     pub tenant_cap: usize,
+    /// A document the reconciler fails to sync this many passes in a row, with an error that does
+    /// not say the document itself is at fault, is set aside (`ext_reconcile_skipped`).
+    pub quarantine_after: usize,
 }
 
 impl Config {
@@ -64,19 +70,23 @@ impl Config {
             stmt_row_cap: STMT_ROW_CAP,
             txn_row_cap: TXN_ROW_CAP,
             tenant_cap: TENANT_CAP,
+            quarantine_after: QUARANTINE_AFTER,
         }
     }
 
     /// `VITRAL_EXTERNAL_WRITES`: comma-separated table names; `*` at the end of a segment (or
     /// alone) is a wildcard (`orders,imports_*`, or `*` for every non-reserved table). Unset,
     /// empty or `off`: the feature is off. Caps: `VITRAL_EXT_STMT_ROW_CAP` (200),
-    /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64).
+    /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64),
+    /// `VITRAL_EXT_QUARANTINE_AFTER` (5).
     pub fn from_env() -> Result<Self, String> {
         let spec = std::env::var("VITRAL_EXTERNAL_WRITES").unwrap_or_default();
         let mut cfg = Self::parse(&spec)?;
         cfg.stmt_row_cap = crate::limits::env_usize("VITRAL_EXT_STMT_ROW_CAP", STMT_ROW_CAP);
         cfg.txn_row_cap = crate::limits::env_usize("VITRAL_EXT_TXN_ROW_CAP", TXN_ROW_CAP);
         cfg.tenant_cap = crate::limits::env_usize("VITRAL_EXT_TENANT_CAP", TENANT_CAP);
+        cfg.quarantine_after =
+            crate::limits::env_usize("VITRAL_EXT_QUARANTINE_AFTER", QUARANTINE_AFTER);
         Ok(cfg)
     }
 
@@ -239,6 +249,17 @@ create table if not exists ext_reconcile_state (
   id boolean primary key default true check (id),
   cursor bigint not null default 0,
   scanned_at timestamptz not null default now()
+);
+-- Documents the reconciler failed to sync, with the passes in a row that failed. At or over the
+-- configured limit the document is skipped (quarantined) so the cursor can move on; a later
+-- successful sync removes the row.
+create table if not exists ext_reconcile_skipped (
+  table_name text not null,
+  id text not null,
+  attempts integer not null default 0,
+  last_error text not null default '',
+  last_at timestamptz not null default now(),
+  primary key (table_name, id)
 );
 "#;
 

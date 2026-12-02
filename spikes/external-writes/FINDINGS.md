@@ -26,8 +26,8 @@ holds only these notes: the code is in the engine.
 | Optional `tenant` on `Read::Point` and `Read::Index`, filled by `Session::read` from the hint it already receives; a coarse change of tenant A matches those reads only when their tenant is A or unknown | `src/anno.rs`, `src/db.rs` and the four call sites that build the reads (no behavior change for them) |
 | Engine pools carry `application_name = vitral-engine` when the feature is on (the triggers skip those sessions); the option builder (`pool_options`) is unit-tested | `src/db.rs` |
 | `Engine::boot_with_ext` and `TestServer::start_ext`: explicit configuration, since tests share a process | `src/subscribe.rs`, `src/harness.rs` |
-| Reconciler: walks `origin = 'ext'` commits after a persisted cursor (`ext_reconcile_state`), re-reads each listed row `FOR UPDATE` and runs a full `search::sync_document_lenient` (index, search, vector) per document under a savepoint, 100 documents per transaction; coarse and global changes rebuild per table (documents by id in batches, then orphaned entries deleted in bounded statements); one `ext-reconcile` commit per batch, in the same transaction and under the engine's tenant locks, re-runs the subscribers; advisory lock for one worker; a 20 h gap check; counters and a lag histogram in `/metrics` | `src/extreconcile.rs`, `src/search.rs` (`sync_document_lenient`), `src/sequence.rs` (wake-up), `src/metrics.rs`, `src/extwrites.rs` (state table) |
-| Tests | `tests/it/external_writes.rs` (31, one ignored probe), `tests/it/external_writes_reconcile.rs` (10; the two vector tests need pgvector), `tests/external_writes_locks.rs` and `tests/external_writes_tag.rs` (own binaries: they hold the engine's scope lock / the sequencer's database-wide lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
+| Reconciler: walks `origin = 'ext'` commits after a persisted cursor (`ext_reconcile_state`), re-reads each listed row `FOR UPDATE` and runs a full `search::sync_document_lenient` (index, search, vector) per document under a savepoint, 100 documents per transaction; coarse and global changes rebuild per table (documents by id in batches, then orphaned entries deleted in bounded statements); one `ext-reconcile` commit per batch of documents (a table rebuild announces once, at its end), in the same transaction and under the engine's tenant locks, re-runs the subscribers; a document that fails with an unclassified error in 5 passes in a row is quarantined (`ext_reconcile_skipped`, skipped by table walks and gap rebuilds, removed again by a later successful sync); advisory lock for one worker; a 20 h gap check; counters and a lag histogram in `/metrics` | `src/extreconcile.rs`, `src/search.rs` (`sync_document_lenient`), `src/sequence.rs` (wake-up), `src/metrics.rs`, `src/extwrites.rs` (state table) |
+| Tests | `tests/it/external_writes.rs` (31, one ignored probe), `tests/it/external_writes_reconcile.rs` (12; the two vector tests need pgvector), `tests/external_writes_locks.rs` and `tests/external_writes_tag.rs` (own binaries: they hold the engine's scope lock / the sequencer's database-wide lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
 
 ### How a write travels
 
@@ -115,6 +115,14 @@ holds only these notes: the code is in the engine.
 - An invalid vector (wrong dimension) gets no `vectors` row (also when the row had a valid one
   before), is counted (`ext_reconcile_invalid_docs`), and the other documents of the batch and the
   rest of that document (index keys, search text) are still written.
+- A row moved to another tenant re-runs the old tenant's subscribers too: the test checks the end
+  state and that an `ext-reconcile` commit after the update's `ext` commit names the old tenant.
+- A document whose sync fails every time with an error that is not about its content (a trigger on
+  `index_entries` raising `XX000` for one id) is quarantined after the configured number of passes
+  (`attempts >= N` in `ext_reconcile_skipped`, `ext_reconcile_quarantined`): the documents around
+  it are indexed, the cursor reaches the newest commit, its entries (indexed beforehand) are
+  untouched, a later commit that still fails does not fail the pass, and a later successful sync
+  removes the row. Environmental errors (no SQLSTATE, classes 08, 53, 55, 57, 40) never count.
 - The cursor persists; a second engine started after the first stopped catches up on the writes
   made in between; replaying everything from cursor 0 leaves the entries identical.
 - Engine writes are not walked, tables without derived structures write no extra commit, only one
@@ -157,7 +165,10 @@ tick plus the re-run.
      `tsvector` limit, an index key over the btree limit) loses all of its entries; it is logged and
      counted as invalid. The next external write of the row repairs it. Any other error in the
      isolated retry (a timeout, a lost connection) stops the pass and it is retried, cursor
-     unmoved.
+     unmoved, until the same document has failed 5 passes in a row and is quarantined. A transient
+     error in the middle of a gap rebuild still restarts that rebuild from the beginning (it is not
+     resumable), and a failing document that is not yet quarantined aborts the walk once per
+     counted pass, so a rebuild with several of them restarts several times.
    - Each document of a batch runs in its own savepoint, so a batch of 100 that writes can overflow
      the backend's subtransaction cache (64) while it is open. Only the isolated retry needs them.
    - The gap rule looks at when the last pass ended, not at how old the oldest unhandled commit is: a
