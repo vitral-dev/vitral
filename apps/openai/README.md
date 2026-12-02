@@ -20,12 +20,12 @@ action files.
 
 ## Using it today
 
-The package is not on npm, and neither is `@vitral-dev/cli` that it needs. Use it from a clone of
-this repository, in two steps:
+The app is not on npm. `@vitral-dev/cli`, which it needs, is: install it from npm. Use the app from
+a clone of this repository, in two steps:
 
-1. Install `@vitral-dev/cli` in your project, built and packed from this clone as
-   `scripts/sdk/README.md` describes. The app's `component.js` imports `@vitral-dev/cli/config`, and
-   Node resolves that from where the file really is.
+1. Install the CLI in your project with `npm i -D @vitral-dev/cli` (the scoped name: the unscoped
+   `vitral` on npm is a different, third-party package). The app's `component.js` imports
+   `@vitral-dev/cli/config`, and Node resolves that from where the file really is.
 2. **Copy** the files the package ships (`component.js`, `component.d.ts`, `vitral.component.json`,
    `server.ts`, `actions/`, `lib/`, `LICENSE`, `README.md`, plus `package.json`) into
    `<your project>/node_modules/@vitral-dev/openai/`. That is what an install would put there.

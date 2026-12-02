@@ -2,8 +2,11 @@
 
 Builds the four MIT client packages, the MIT developer CLI and the MIT members component (plus
 the orgs component inside `@vitral-dev/orgs`), and checks their tarballs.
-**Nothing is published**: every package stays `private: true` and `version: 0.0.0` (npm refuses to
-publish a private package), and there is no publish job.
+**These scripts publish nothing.** The one package meant for npm is the developer CLI,
+`@vitral-dev/cli` (`0.1.0`, `publishConfig.access: public`), and a person publishes it by hand: there
+is no publish job and no npm token in this repository. Every other package here (the four client
+packages and the members component) stays `private: true` and `version: 0.0.0` (npm refuses to
+publish a private package).
 
 | Package | Folder | Entries |
 |---|---|---|
@@ -26,8 +29,10 @@ cd scripts/sdk && bun install --frozen-lockfile && bun build.ts   # only build e
   `dist/chunks/`) and `tsc --emitDeclarationOnly` (`.d.ts`). `react`, `react-dom` and the sibling
   `@vitral-dev/*` packages stay bare imports: they are peers. Entries whose source starts with
   `"use client"` keep it. It fails if an `exports` target was not built.
-- `pack.sh`: checks every manifest (private, `0.0.0`, MIT, no `publishConfig`, no publish scripts,
-  a `LICENSE`), runs the build, `npm pack`s each package, fails if a tarball ships sources or tests,
+- `pack.sh`: checks every manifest (the client packages and the members component: private, `0.0.0`,
+  MIT, no `publishConfig`, no publish scripts, a `LICENSE`; the CLI: name `@vitral-dev/cli`,
+  `0.1.0`, not private, `publishConfig.access` `public`, MIT, no publish scripts, `bin`, `files` and
+  `repository` as expected, a `LICENSE`), runs the build, `npm pack`s each package, fails if a tarball ships sources or tests,
   then installs the four tarballs with React into a fresh project under `$TMPDIR`, runs `tsc --noEmit`
   over `consumer/check.ts` (every entry, `skipLibCheck` off) and imports every entry with plain
   Node ESM (`consumer/smoke.mjs`). CI runs it in the `client` job.
@@ -35,7 +40,7 @@ cd scripts/sdk && bun install --frozen-lockfile && bun build.ts   # only build e
   `cli/build.ts` (`bun install --frozen-lockfile && bun run build`, one `dist/vitral.js` for Node 22+),
   packs it, checks the tarball holds `dist/vitral.js`, `LICENSE` and no sources or tests, and
   installs it alone (with its pinned `esbuild`, MCP SDK and `zod` dependencies) into a second fresh
-  project. There it runs `vitral --help`, `vitral --version` (`0.0.0`) and `vitral codegen` over a
+  project. There it runs `vitral --help`, `vitral --version` (`0.1.0`) and `vitral codegen` over a
   two-file scene against a port where nothing listens: the bundle must build and the run must stop
   at "cannot reach the engine". It also runs `vitral status --json` against that port (it reports
   the engine as unreachable) and `vitral mcp start`, which must answer the MCP handshake on stdio
@@ -67,6 +72,10 @@ Limits of this first cut:
 - The error protocol (codes instead of message text) is not changed here.
 - Not yet checked: a new Vite app outside the repo running `useQuery` against a local engine.
 
-The packages stay at version `0.0.0` and depend on each other at exactly that version. They are
-licensed under MIT and live under the `@vitral-dev/` scope. This repository does not publish them
-to npm (there is no release job; each package is `private: true`).
+The client packages and the members component stay at version `0.0.0` and depend on each other at
+exactly that version. They are licensed under MIT and live under the `@vitral-dev/` scope. This
+repository does not publish them to npm (there is no release job; each of them is `private: true`).
+The CLI is versioned on its own (`0.1.0`, in `cli/package.json` and `cli/src/version.ts`, which a
+test keeps equal). It is the only package here that `npm publish` accepts. Check the tarball with
+`pack.sh` first, then publish from `cli/` by hand with `npm publish`. Do not use the unscoped names
+`vitral` or `create-vitral` on npm: they belong to someone else.

@@ -383,7 +383,7 @@ describe("what was there before still works", () => {
   });
 
   test("--version, a missing token and an unknown command", async () => {
-    expect((await vitral(["--version"], { env: {} })).out).toBe("0.0.0\n");
+    expect((await vitral(["--version"], { env: {} })).out).toBe("0.1.0\n");
     const missing = await vitral(["deploy"], { env: {} });
     expect(missing.code).toBe(2);
     expect(missing.err).toContain("missing admin token");
@@ -427,7 +427,7 @@ describe("over real HTTP", () => {
       expect(seen[2]!.body).toBe('{"value":"value-12345"}');
       for (const s of seen) {
         expect(s.headers.authorization).toBe(`Bearer ${TOKEN}`);
-        expect(s.headers["user-agent"]).toMatch(/^vitral-cli\/0\.0\.0 (node|bun)\//);
+        expect(s.headers["user-agent"]).toMatch(/^vitral-cli\/0\.1\.0 (node|bun)\//);
         for (const header of ["origin", "cookie", "referer", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"]) {
           expect(s.headers[header]).toBeUndefined();
         }

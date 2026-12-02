@@ -1,6 +1,7 @@
 // Builds the SDK packages into each package's `dist/`: ESM bundles (Bun.build, one file per entry
-// plus shared chunks) and `.d.ts` files (tsc, declarations only). Nothing is published: the
-// packages stay `private: true` and `0.0.0`; scripts/sdk/pack.sh packs and checks the tarballs.
+// plus shared chunks) and `.d.ts` files (tsc, declarations only). Nothing is published here: these
+// packages stay `private: true` and `0.0.0` (the CLI is built by its own cli/build.ts);
+// scripts/sdk/pack.sh packs and checks the tarballs.
 //
 //   cd scripts/sdk && bun install --frozen-lockfile && bun build.ts
 //

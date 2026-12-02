@@ -51,7 +51,7 @@ describe("EngineClient over node:http", () => {
     expect(req!.url).toBe("/admin/deploy");
     expect(req!.headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(req!.headers["content-type"]).toBe("application/json");
-    expect(req!.headers["user-agent"]).toMatch(/^vitral-cli\/0\.0\.0 (node|bun)\//);
+    expect(req!.headers["user-agent"]).toMatch(/^vitral-cli\/0\.1\.0 (node|bun)\//);
     const sent = JSON.parse(req!.body) as { units: { name: string; js: string }[]; js?: unknown };
     expect(sent.units).toHaveLength(1);
     expect(sent.units[0]!.name).toBe("app");

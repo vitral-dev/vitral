@@ -192,11 +192,14 @@ describe("skills", () => {
   });
 });
 
-const NPM_INSTALL = /npm (install|i|add) (-g )?@vitral-dev\/cli|npx @vitral-dev\/cli|\b(?:npx|bunx) (?:-{1,2}[\w-]+ )*vitral\b(?: [\w-]+)?|npm install -g vitral/g;
+// The package is on npm as `@vitral-dev/cli`: a project install (`npm i -D @vitral-dev/cli`) and
+// `npx -y @vitral-dev/cli` are the instructions. What a text must not give is the unscoped `vitral`
+// (a different, third-party package) or a global install, which can shadow the engine binary.
+const NPM_INSTALL = /npm (?:install|i|add) (?:-g|--global) @vitral-dev\/cli|\b(?:npx|bunx) (?:-{1,2}[\w-]+ )*vitral\b(?: [\w-]+)?|npm (?:install|i|add) (?:-g |--global )?vitral\b/g;
 const WARNING = /\b(do not|don't|never)\b/i;
 
 /**
- * The npm install commands a text gives as instructions. A command that follows "do not", "don't" or
+ * The wrong npm commands a text gives as instructions (unscoped `vitral`, global install). A command that follows "do not", "don't" or
  * "never" in the same line and sentence is a warning against it, not an instruction, and is ignored.
  */
 function npmInstallClaims(text: string): string[] {
@@ -247,23 +250,30 @@ describe("docs", () => {
     }
   });
 
-  test("they do not claim the package is on npm", () => {
+  test("they never tell people to use the unscoped `vitral` on npm or a global install", () => {
     for (const { file, text } of [...docs, { file: "README.md", text: read("README.md") }, { file: "skills/README.md", text: read("skills/README.md") }]) {
       expect({ file, bad: npmInstallClaims(text) }).toEqual({ file, bad: [] });
     }
   });
 
-  test("a warning against installing from npm passes, a plain instruction fails", () => {
-    const warning = "Build it from this repository; do not `npm install @vitral-dev/cli` or `npx vitral mcp`.";
+  test("a warning against the unscoped package passes, a plain instruction fails", () => {
+    const warning = "Use the scoped name; do not `npm install vitral` or `npx vitral mcp`.";
     expect(npmInstallClaims(warning)).toEqual([]);
-    expect(npmInstallClaims("Don't run npx @vitral-dev/cli here.\nNever use bunx vitral mcp.")).toEqual([]);
-    expect(npmInstallClaims("Install it with `npm install @vitral-dev/cli`.")).toEqual(["npm install @vitral-dev/cli"]);
+    expect(npmInstallClaims("Don't run npx vitral here.\nNever use bunx vitral mcp.")).toEqual([]);
+    // The scoped package, installed in a project or run once, is what the docs ask for.
+    expect(npmInstallClaims("Install it with `npm install @vitral-dev/cli` or `npm i -D @vitral-dev/cli`.")).toEqual([]);
+    expect(npmInstallClaims("Run `npx -y @vitral-dev/cli dev` or `bunx @vitral-dev/cli mcp start`.")).toEqual([]);
+    // The unscoped `vitral` is someone else's package.
+    expect(npmInstallClaims("Install it with `npm install vitral`.")).toEqual(["npm install vitral"]);
+    expect(npmInstallClaims("Install it with `npm i -D @vitral-dev/cli`, then `npm i -g vitral`.")).toEqual(["npm i -g vitral"]);
     // The warning covers its own sentence only: a later sentence is an instruction again.
     expect(npmInstallClaims("Do not use npm. Run `npx vitral mcp` to start.")).toEqual(["npx vitral mcp"]);
     // Any `npx vitral` / `bunx vitral` form is a claim, not just `mcp`.
     expect(npmInstallClaims("Run `npx vitral doctor`.")).toEqual(["npx vitral doctor"]);
     expect(npmInstallClaims("Run `bunx -y vitral` first.")).toEqual(["bunx -y vitral"]);
     expect(npmInstallClaims("Never run bunx vitral env list.")).toEqual([]);
+    // A global install of the scoped package can shadow the engine binary.
+    expect(npmInstallClaims("Run `npm i -g @vitral-dev/cli`.")).toEqual(["npm i -g @vitral-dev/cli"]);
     expect(npmInstallClaims(`${warning}\nnpm i -g @vitral-dev/cli`)).toEqual(["npm i -g @vitral-dev/cli"]);
   });
 });

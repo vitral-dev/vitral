@@ -31,7 +31,7 @@ describe("the MCP server", () => {
     const c = new Client();
     open.push(c);
     const init = await c.start();
-    expect(init.result.serverInfo).toEqual({ name: "vitral", version: "0.0.0" });
+    expect(init.result.serverInfo).toEqual({ name: "vitral", version: "0.1.0" });
     expect(init.result.capabilities.tools).toBeDefined();
     expect(init.result.instructions).toContain("Start with `status`");
   });
