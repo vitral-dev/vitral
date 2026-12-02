@@ -25,6 +25,8 @@ pub struct Session {
     pub reads: Vec<Read>,
     pub changes: Vec<Change>,
     pub force_retry: bool,
+    /// SQLSTATE of the last database error `map_sql` mapped.
+    pub last_sqlstate: Option<String>,
     /// A `Fail::Internal` or `Fail::Retry` has already come out of this execution.
     pub engine_fault: bool,
     pub registry: Arc<std::sync::Mutex<Registry>>,
@@ -46,6 +48,7 @@ impl Session {
             reads: Vec::new(),
             changes: Vec::new(),
             force_retry: false,
+            last_sqlstate: None,
             engine_fault: false,
             registry,
             read_tenants: Default::default(),
@@ -847,6 +850,7 @@ pub(crate) fn require_mutation(session: &Session) -> Result<(), Fail> {
 pub(crate) fn map_sql(session: &mut Session, err: sqlx::Error) -> Fail {
     if let sqlx::Error::Database(db) = &err {
         let state = db.code().map(|code| code.to_string()).unwrap_or_default();
+        session.last_sqlstate = Some(state.clone());
         if state == "40001" || state == "40P01" {
             session.force_retry = true;
             return Fail::Retry;

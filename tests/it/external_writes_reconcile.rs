@@ -187,6 +187,32 @@ async fn raw_update_of_a_searchable_field_moves_the_search_result() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_row_moved_to_another_tenant_leaves_the_old_tenants_search_empty() {
+    let server = start("items").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "old", "searchItems", json!({"tenantId": "A", "text": "manzana"})).await;
+    sub(&c, "new", "searchItems", json!({"tenantId": "B", "text": "manzana"})).await;
+    sub(&c, "by-kind", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    let mut psql = raw(&server).await;
+
+    run(&mut psql, &item_sql("mv", "A", "x", "manzana roja")).await;
+    wait_ids(&c, "old", &["mv"]).await;
+    wait_ids(&c, "by-kind", &["mv"]).await;
+
+    // One small statement: a row-level change that names both tenants.
+    run(
+        &mut psql,
+        "UPDATE documents SET tenant_id = 'B', data = jsonb_set(data, '{tenantId}', '\"B\"') \
+         WHERE table_name = 'items' AND id = 'mv'",
+    )
+    .await;
+    wait_ids(&c, "new", &["mv"]).await;
+    wait_ids(&c, "old", &[]).await;
+    wait_ids(&c, "by-kind", &[]).await;
+    server.shutdown().await;
+}
+
 /// Needs pgvector. One statement writes three rows: the middle one has the wrong dimension.
 #[tokio::test]
 async fn a_valid_vector_is_found_and_an_invalid_one_is_counted_without_stopping_the_batch() {
@@ -322,7 +348,12 @@ async fn a_statement_over_the_row_cap_converges_through_a_table_rebuild() {
     wait_ids(&c, "y", &[]).await;
     wait_count(pool, ENTRIES, 0).await;
     wait_count(pool, SEARCH_ROWS, 0).await;
-    assert!(counter(Counter::ExtReconcileResyncs) >= resyncs + 3);
+    // The sweep that empties the tables comes just before the count is bumped.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while counter(Counter::ExtReconcileResyncs) < resyncs + 3 {
+        assert!(tokio::time::Instant::now() < deadline, "the table was not rebuilt three times");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     server.shutdown().await;
 }
 

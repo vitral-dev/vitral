@@ -153,10 +153,24 @@ tick plus the re-run.
    - A coarse change costs a pass over the table's documents and over its orphaned entries; no
      throttle, so a writer that keeps committing coarse changes to a big table keeps the task busy.
      While a big rebuild runs, an index read can see a table that is partly rebuilt.
-   - A document the database cannot index for a reason other than an invalid vector (text over the
-     `tsvector` limit) loses all of its entries, and so does one whose isolated retry fails
-     transiently (a statement timeout); both are logged and counted as invalid. The next external
-     write of the row repairs it.
+   - A document the database cannot index for a reason about the document itself (text over the
+     `tsvector` limit, an index key over the btree limit) loses all of its entries; it is logged and
+     counted as invalid. The next external write of the row repairs it. Any other error in the
+     isolated retry (a timeout, a lost connection) stops the pass and it is retried, cursor
+     unmoved.
+   - Each document of a batch runs in its own savepoint, so a batch of 100 that writes can overflow
+     the backend's subtransaction cache (64) while it is open. Only the isolated retry needs them.
+   - The gap rule looks at when the last pass ended, not at how old the oldest unhandled commit is: a
+     task that is alive but more than 24 hours behind does not trip it.
+   - Upgrading from a release that had the capture but no reconciler: the first start creates the
+     cursor at 0 and only the last 24 hours of external commits are walked. Rows written raw before
+     that keep stale entries until they are written again (or the table is touched by a coarse
+     change).
+   - An engine that is not the reconciler tries the lock on every wake of its sequencer, which
+     opens a connection each time under write load.
+   - The counters are process-wide, so the tests that read them can only assert lower bounds.
+   - The takeover test checks that one engine holds the lock at a time, not that the second one
+     holds it after the first stops.
    - Reconcile always does a full rewrite (vectors included, which churns the HNSW index): it
      cannot tell what changed.
    - Not measured under load; the 20-hour gap rule and the 100-document batch size are untuned.

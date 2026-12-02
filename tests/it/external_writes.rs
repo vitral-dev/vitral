@@ -398,9 +398,7 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     // Row level: one row.
     run(&mut psql, &doc_sql("orders", "oa1", "A")).await;
     wait_ids(&c, "a", &["oa1"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
-    // `any` is left out: `orders` declares an index, so the reconcile commit that follows the row
-    // change is a coarse change of (orders, A), and a read with no tenant on record re-runs for it.
+    quiesce(&server, &c).await;
     for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(
             c.results(id).len(),
@@ -408,6 +406,10 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
             "{id} re-ran for a tenant A row change"
         );
     }
+    // The row change itself does not re-run a read with no tenant on record; the reconcile commit
+    // that follows it (a coarse change of (orders, A), as the table has an index) does, once.
+    let after_row = c.results("any").len();
+    assert_eq!(after_row, 2, "{:?}", c.messages("any"));
 
     // Coarse: one statement over the cap (three rows).
     let many: Vec<String> = (2..=6).map(|i| format!("('orders', 'oa{i}', 'A', '{{\"id\":\"oa{i}\",\"tenantId\":\"A\",\"status\":\"open\"}}', 1)")).collect();
@@ -420,7 +422,7 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     )
     .await;
     wait_ids(&c, "a", &["oa1", "oa2", "oa3", "oa4", "oa5", "oa6"]).await;
-    harness::settle_fanout(&server.engine, &c).await;
+    quiesce(&server, &c).await;
     for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(
             c.results(id).len(),
@@ -438,7 +440,7 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     assert_eq!(coarse[0]["id"], "*");
     assert_eq!(coarse[0]["tenantId"], "A");
     // The documented over-invalidation: no tenant on record, so it re-runs (and sees nothing).
-    wait_runs(&c, "any", 2).await;
+    wait_runs(&c, "any", after_row + 1).await;
     let last = c.results("any").pop().unwrap();
     assert!(last["result"].is_null(), "{last}");
     server.shutdown().await;

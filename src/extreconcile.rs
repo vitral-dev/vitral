@@ -170,12 +170,13 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// A document to reconcile: the tenant is only a hint for a row that no longer exists (the live
-/// row's own tenant is used otherwise).
+/// A document to reconcile. `tenants` are the tenants its changes named (the one it was in and
+/// the one it is in now): all of them are announced, whatever the live row says. The first is
+/// also the hint for a row that no longer exists (the live row's own tenant is used otherwise).
 struct Doc {
     table: String,
     id: String,
-    tenant: Option<String>,
+    tenants: Vec<String>,
 }
 
 /// What the commits of one pass ask for.
@@ -185,8 +186,9 @@ struct Work {
     global: bool,
     /// Tables with a coarse change, with the tenants it names (`*`: all of them).
     tables: BTreeMap<String, BTreeSet<String>>,
-    /// Individual documents, sorted by `(table, id)`.
-    docs: BTreeMap<(String, String), Option<String>>,
+    /// Individual documents, sorted by `(table, id)`, with every tenant their changes name (the
+    /// change's own first, if it names one).
+    docs: BTreeMap<(String, String), Vec<String>>,
 }
 
 #[derive(Default)]
@@ -319,8 +321,21 @@ impl Worker {
                         .or_default()
                         .insert(change.tenant_id);
                 } else {
-                    work.docs
-                        .insert((change.table, change.id), Some(change.tenant_id));
+                    // The old tenant's subscribers read the entry of the document under its old
+                    // tenant; they have to hear that it is gone (`before` / `after` keep their
+                    // tenant even when a big document is slimmed).
+                    let tenants = work.docs.entry((change.table, change.id)).or_default();
+                    let named = [change.before.as_ref(), change.after.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|doc| doc.get("tenantId").and_then(Value::as_str))
+                        .filter(|tenant| !tenant.is_empty())
+                        .map(str::to_string);
+                    for tenant in std::iter::once(change.tenant_id).chain(named) {
+                        if !tenants.contains(&tenant) {
+                            tenants.push(tenant);
+                        }
+                    }
                 }
             }
         }
@@ -348,7 +363,7 @@ impl Worker {
         let docs: Vec<Doc> = work
             .docs
             .into_iter()
-            .map(|((table, id), tenant)| Doc { table, id, tenant })
+            .map(|((table, id), tenants)| Doc { table, id, tenants })
             .collect();
         // Table-level work first: it can be long, and the documents are cheap to redo after it.
         let mut touched = BTreeSet::new();
@@ -448,7 +463,7 @@ impl Worker {
                 .map(|(id, tenant)| Doc {
                     table: table.to_string(),
                     id,
-                    tenant: Some(tenant),
+                    tenants: vec![tenant],
                 })
                 .collect();
             self.batch_retrying(&docs, false).await?;
@@ -511,86 +526,33 @@ impl Worker {
         Ok(())
     }
 
-    /// One transaction. `isolate`: a document that fails other than by an invalid vector has its
-    /// entries cleared and is counted instead of failing the batch. `announce`: also write the
-    /// `ext-reconcile` commit, in this transaction.
+    /// One transaction. `isolate`: a document that fails because of its own content (other than
+    /// an invalid vector) has its entries cleared and is counted instead of failing the batch; any
+    /// other error still fails it, so the pass is retried and the cursor stays. `announce`: also
+    /// write the `ext-reconcile` commit, in this transaction.
     async fn batch(&self, docs: &[Doc], isolate: bool, announce: bool) -> Result<Done, String> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut session = Session::new(Mode::Mutation, now_ms(), Arc::clone(&self.registry));
         let mut done = Done::default();
         let mut touched = BTreeSet::new();
         for doc in docs {
-            // The row lock an engine write takes: it waits for a write in flight, and the entries
-            // written below come from the row as it is now.
-            let row: Option<(String, Value)> = sqlx::query_as(
-                "SELECT tenant_id, data FROM documents WHERE table_name = $1 AND id = $2 FOR UPDATE",
-            )
-            .bind(&doc.table)
-            .bind(&doc.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let (tenant, data) = match row {
-                Some((tenant, data)) => (tenant, Some(data)),
-                None => (doc.tenant.clone().unwrap_or_default(), None),
-            };
-            let mut savepoint = tx.begin().await.map_err(db_err)?;
-            let synced = crate::search::sync_document_lenient(
-                &mut savepoint,
-                &mut session,
-                &doc.table,
-                &doc.id,
-                &tenant,
-                data.as_ref(),
-            )
-            .await;
-            match synced {
-                Ok(invalid) => {
-                    savepoint.commit().await.map_err(db_err)?;
-                    if !invalid.is_empty() {
-                        done.invalid += 1;
-                        eprintln!(
-                            "vitral: external writes reconcile: {}.{}: invalid vector in {}; its \
-                             vector entry was removed",
-                            doc.table,
-                            doc.id,
-                            invalid.join(", ")
-                        );
-                    }
-                }
-                Err(Fail::Retry) => {
-                    return Err(format!("{}.{}: deadlock or serialization failure", doc.table, doc.id));
-                }
-                Err(Fail::Internal(msg) | Fail::User(msg)) => {
-                    savepoint.rollback().await.map_err(db_err)?;
-                    if !isolate {
-                        return Err(format!("{}.{}: {msg}", doc.table, doc.id));
-                    }
-                    // This document alone cannot be synced: leave no stale entry behind.
-                    eprintln!(
-                        "vitral: external writes reconcile: {}.{}: {msg}; its entries were removed",
-                        doc.table, doc.id
-                    );
-                    let mut clear = tx.begin().await.map_err(db_err)?;
-                    let cleared = crate::search::sync_document(
-                        &mut clear,
-                        &mut session,
-                        &doc.table,
-                        &doc.id,
-                        &tenant,
-                        None,
-                        None,
-                    )
-                    .await;
-                    if cleared.is_err() {
-                        return Err(format!("{}.{}: {msg}", doc.table, doc.id));
-                    }
-                    clear.commit().await.map_err(db_err)?;
-                    done.invalid += 1;
+            let (mut tenant, data) = lock_row(&mut tx, doc).await?;
+            self.sync_one(&mut tx, &mut session, doc, &tenant, data.as_ref(), isolate, &mut done)
+                .await?;
+            if data.is_none() {
+                // An engine insert of the same id may have committed between the lock above (which
+                // had no row to wait for) and the deletes: look again, and rebuild from that row.
+                if let (live, Some(row)) = lock_row(&mut tx, doc).await? {
+                    tenant = live;
+                    self.sync_one(&mut tx, &mut session, doc, &tenant, Some(&row), isolate, &mut done)
+                        .await?;
                 }
             }
             done.reconciled += 1;
             touched.insert((doc.table.clone(), tenant));
+            for named in &doc.tenants {
+                touched.insert((doc.table.clone(), named.clone()));
+            }
         }
         if announce {
             announce_in(&mut tx, &touched).await?;
@@ -600,6 +562,86 @@ impl Worker {
             self.kick.sequence_soon();
         }
         Ok(done)
+    }
+
+    /// Rebuilds the entries of one document from `data` (`None`: remove them), in a savepoint.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_one(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        session: &mut Session,
+        doc: &Doc,
+        tenant: &str,
+        data: Option<&Value>,
+        isolate: bool,
+        done: &mut Done,
+    ) -> Result<(), String> {
+        let mut savepoint = tx.begin().await.map_err(db_err)?;
+        session.last_sqlstate = None;
+        let synced = crate::search::sync_document_lenient(
+            &mut savepoint,
+            session,
+            &doc.table,
+            &doc.id,
+            tenant,
+            data,
+        )
+        .await;
+        let msg = match synced {
+            Ok(invalid) => {
+                savepoint.commit().await.map_err(db_err)?;
+                if !invalid.is_empty() {
+                    done.invalid += 1;
+                    eprintln!(
+                        "vitral: external writes reconcile: {}.{}: invalid vector in {}; its \
+                         vector entry was removed",
+                        doc.table,
+                        doc.id,
+                        invalid.join(", ")
+                    );
+                }
+                return Ok(());
+            }
+            Err(Fail::Retry) => {
+                return Err(format!("{}.{}: deadlock or serialization failure", doc.table, doc.id));
+            }
+            Err(Fail::User(msg)) => msg,
+            // Only an error about the document itself (data exception, program limit exceeded:
+            // an index key or a text that is too big) is isolated. A timeout or a lost connection
+            // says nothing about the document, and clearing its entries would be a silent loss.
+            Err(Fail::Internal(msg))
+                if isolate
+                    && session
+                        .last_sqlstate
+                        .as_deref()
+                        .is_some_and(|state| state.starts_with("22") || state.starts_with("54")) =>
+            {
+                msg
+            }
+            Err(Fail::Internal(msg)) => {
+                return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+            }
+        };
+        savepoint.rollback().await.map_err(db_err)?;
+        if !isolate {
+            return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+        }
+        // This document alone cannot be synced: leave no stale entry behind.
+        eprintln!(
+            "vitral: external writes reconcile: {}.{}: {msg}; its entries were removed",
+            doc.table, doc.id
+        );
+        let mut clear = tx.begin().await.map_err(db_err)?;
+        let cleared = crate::search::sync_document(
+            &mut clear, session, &doc.table, &doc.id, tenant, None, None,
+        )
+        .await;
+        if cleared.is_err() {
+            return Err(format!("{}.{}: {msg}", doc.table, doc.id));
+        }
+        clear.commit().await.map_err(db_err)?;
+        done.invalid += 1;
+        Ok(())
     }
 
     /// The `ext-reconcile` commit on its own (after a table rebuild, whose batches do not write
@@ -614,6 +656,27 @@ impl Worker {
         self.kick.sequence_soon();
         Ok(())
     }
+}
+
+/// Locks the live row of `doc` the way an engine write does: it waits for a write in flight, and
+/// the entries written after come from the row as it is now. Without a row, the tenant is the
+/// hint the change gave.
+async fn lock_row(
+    tx: &mut Transaction<'_, Postgres>,
+    doc: &Doc,
+) -> Result<(String, Option<Value>), String> {
+    let row: Option<(String, Value)> = sqlx::query_as(
+        "SELECT tenant_id, data FROM documents WHERE table_name = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(&doc.table)
+    .bind(&doc.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(match row {
+        Some((tenant, data)) => (tenant, Some(data)),
+        None => (doc.tenants.first().cloned().unwrap_or_default(), None),
+    })
 }
 
 /// Writes one `ext-reconcile` commit with a coarse change per `(table, tenant)`, under the locks

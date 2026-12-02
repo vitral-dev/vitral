@@ -72,7 +72,9 @@ members of the owner role** (on PostgreSQL 15+ the owner of `public` is `pg_data
 member is the database owner), because they can create objects there anyway.
 
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
-The staging tables and the two `commits` columns stay. If the objects are owned by a role other
+The staging tables, the two `commits` columns and the `ext_reconcile_state` table stay. Turning it
+back on after more than 20 hours off therefore rebuilds the derived entries of every table (see
+*Restarts* below), because the table remembers when the last pass ended. If the objects are owned by a role other
 than the engine's (for example after `pg_restore --no-owner` run by another role) and the engine
 may not drop them, the engine logs a warning and **starts anyway**: the leftover triggers keep
 capturing until someone drops the `vitral_*` triggers and functions as their owner (or restores
@@ -134,9 +136,12 @@ overwrite a newer engine write with an older state and always ends at the latest
   entries. So an index, search or vector subscriber can see **one result from stale entries**
   between the two commits and then converges. Reads by id, `where` lists and tenant lists are right
   from the first re-run. The extra commit takes the same advisory locks an engine commit takes, so a
-  mutation that read an index before a batch and commits after it conflicts and runs again. While a
+  mutation that read an index before a per-document batch and commits after it conflicts and runs
+  again. A table rebuild writes its commit only at its last step, so it conflicts only there. While a
   coarse rebuild of a big table is in progress, an index read can see a table that is only partly
   rebuilt; its last step re-runs the subscribers.
+- **Tenants.** Every tenant a change names is announced, so a row moved from one tenant to another
+  re-runs the subscribers of both.
 - **Expected delay.** The sequencer's tick (up to about a second) to number the external commit,
   then the task is woken by that numbering (it also polls every second), then one batch. Typically
   a second or two end to end; a large transaction takes as long as its batches. `/metrics` has
@@ -149,7 +154,9 @@ overwrite a newer engine write with an older state and always ends at the latest
   document is counted in `ext_reconcile_invalid_docs` and logged. If the database refuses a
   document's entries for another reason (text too long for a `tsvector`, for example) the batch is
   tried again with each document alone, and that document's entries are all removed and counted the
-  same way. The row itself stays in `documents`.
+  same way. The row itself stays in `documents`. Only an error about the document (a data exception
+  or a size limit) is handled like this; a timeout, a lost connection or any other error stops the
+  pass without moving the cursor, and it is tried again later.
 - **Restarts.** The task stores the number of the last external commit it handled
   (`ext_reconcile_state`) and resumes from it; at start-up it catches up. The work is idempotent, so
   a crash only repeats some of it. If it has not completed a pass for 20 hours (the engine keeps
