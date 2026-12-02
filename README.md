@@ -61,7 +61,8 @@ cd cli && bun install --frozen-lockfile && bun run build
 ```
 
 `vitral deploy` pushes once; `vitral codegen` is a dry run that writes types without applying the
-bundle. See [cli/README.md](cli/README.md).
+bundle. See [cli/README.md](cli/README.md). The same CLI inspects a running engine (`vitral status`,
+`tables`, `data`, `functions`, `logs`, `env`) and serves those tools as an MCP server (`vitral mcp start`).
 
 Without Rust on the host, `docker-compose.dev.yml` builds and runs the engine with its Postgres, on
 127.0.0.1 only; see [docs/self-host.md](docs/self-host.md#without-rust-the-engine-in-docker).

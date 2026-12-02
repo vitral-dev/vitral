@@ -29,17 +29,21 @@ export class UsageError extends Error {
 
 export type Env = Record<string, string | undefined>;
 
-export const USAGE = `Usage: vitral <command> [options]
+/** The top of `vitral --help`; `cli.ts` adds the tool commands (from the registry) after it. */
+export const USAGE_HEAD = `Usage: vitral <command> [options]
 
 Developer CLI for Vitral: bundles the scene files, pushes them to a development
-engine (VITRAL_SCENES_SOURCE=push) and writes their types.
+engine (VITRAL_SCENES_SOURCE=push) and writes their types, and inspects a running
+engine with the same tools its MCP server offers.
 
-Commands:
+Project commands:
   dev       Deploy once, then watch the scenes and deploy again on every save
   deploy    Lint, bundle and deploy once, then write the types
   codegen   Lint and bundle, ask the engine for the types (dry run), write them
+`;
 
-Options:
+export const USAGE_TAIL = `
+Options of dev, deploy and codegen:
   --url <url>         Engine URL           (env VITRAL_URL, default ${DEFAULT_URL})
   --token <token>     Admin token          (env VITRAL_ADMIN_TOKEN, required)
   --scenes <dir>      Scenes directory     (env VITRAL_SCENES_DIR, default ./scenes)
@@ -47,9 +51,18 @@ Options:
   -h, --help          Show this help
   -V, --version       Show the version
 
-This is not the engine's operations CLI (vitral keys, vitral export, ...), which
-ships in the engine image under the same name. Run this one with npx or bunx.
+Engine tools take --url, --token, --json and the safety flags too (an engine that
+is not on this machine is blocked; --dangerously-allow-remote-engine and
+--allow-remote-data opt in; env values are masked unless --reveal-env-values on a
+local engine). Run vitral <command> --help for the options of one command.
+
+This is not the engine's operations CLI (vitral keys create, vitral export, ...), which
+ships in the engine image under the same name. Run this one from your project's
+node_modules/.bin (npx and bunx find it there), or as node dist/vitral.js.
 `;
+
+/** Help for the project commands alone; `vitral --help` also lists the engine tools (`cli.ts`). */
+export const USAGE = `${USAGE_HEAD}${USAGE_TAIL}`;
 
 const VALUE_FLAGS = ["url", "token", "scenes", "generated"] as const;
 type ValueFlag = (typeof VALUE_FLAGS)[number];
@@ -124,9 +137,9 @@ export function parseArgs(argv: readonly string[], env: Env, cwd: string): Parse
   }
   if (help) return { kind: "help" };
   if (version) return { kind: "version" };
-  if (command === undefined) throw new UsageError("missing command (dev, deploy or codegen)");
+  if (command === undefined) throw new UsageError("missing command (see vitral --help)");
   if (!(COMMANDS as readonly string[]).includes(command)) {
-    throw new UsageError(`unknown command: ${command} (use dev, deploy or codegen)`);
+    throw new UsageError(`unknown command: ${command} (use dev, deploy or codegen; see vitral --help for the engine tools)`);
   }
   const token = flags.token ?? envValue(env, "VITRAL_ADMIN_TOKEN");
   if (token === undefined) {

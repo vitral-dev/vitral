@@ -131,6 +131,41 @@ printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.s
   }
   echo "cli: vitral --help, --version and a bundle run from the tarball"
 
+  # The engine tools and the MCP server run from the tarball too: the MCP SDK and zod are
+  # `dependencies`, installed next to it. `status` reports an engine nobody listens on (exit 0, it
+  # explains), and `vitral mcp start` answers the MCP handshake on stdio with only protocol
+  # messages on stdout.
+  grep -q 'mcp start' <<<"$help" || { echo "vitral --help does not list mcp start" >&2; exit 1; }
+  got=$(./node_modules/.bin/vitral status --json --url http://127.0.0.1:9 --token pack-check-token-0123456789)
+  grep -q '"reachable": false' <<<"$got" || { echo "vitral status smoke failed:" >&2; echo "$got" >&2; exit 1; }
+  VITRAL_BIN=$PWD/node_modules/.bin/vitral node --input-type=module -e '
+    import { spawn } from "node:child_process";
+    const child = spawn(process.env.VITRAL_BIN, ["mcp", "start"], {
+      env: { PATH: process.env.PATH, VITRAL_URL: "http://127.0.0.1:9", VITRAL_ADMIN_TOKEN: "pack-check-token-0123456789" },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    const send = (m) => child.stdin.write(JSON.stringify(m) + "\n");
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "pack-check", version: "0" } } });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    const timer = setTimeout(() => { console.error("vitral mcp start: no answer"); child.kill(); process.exit(1); }, 20000);
+    const poll = setInterval(() => {
+      const lines = out.split("\n").filter(Boolean);
+      if (lines.length < 2) return;
+      clearInterval(poll);
+      clearTimeout(timer);
+      const messages = lines.map((line) => JSON.parse(line));
+      const names = messages.find((m) => m.id === 2)?.result?.tools?.map((t) => t.name) ?? [];
+      for (const name of ["status", "tables", "data", "query", "functions", "run", "logs", "metrics", "env_get", "env_set"]) {
+        if (!names.includes(name)) { console.error(`vitral mcp start: no tool ${name}`); child.kill(); process.exit(1); }
+      }
+      child.stdin.end();
+      child.on("exit", (code) => process.exit(code === 0 ? 0 : 1));
+    }, 50);'
+  echo "cli: vitral status and vitral mcp start run from the tarball"
+
   # `@vitral-dev/cli/config`: plain Node ESM imports it, and its types resolve with neither the DOM
   # nor Node types (lib ES2022, types []).
   node --input-type=module -e '

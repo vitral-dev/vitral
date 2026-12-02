@@ -1,14 +1,20 @@
-// `vitral dev`, `vitral deploy` and `vitral codegen`.
+// `vitral dev`, `vitral deploy` and `vitral codegen`, and the engine tools (`vitral status`,
+// `vitral data`, `vitral env get`, ..., `vitral mcp start`; see `tools/`).
 //
 // None of them reads DATABASE_URL, starts an engine or Postgres, or reconciles anything itself:
 // they talk to an engine that is already running, over its admin routes.
 import { existsSync, statSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
 
 import { componentLines, type Deps, defaultDeps, displayPath, type Mode, runOnce, successLine } from "./commands.ts";
-import { type Config, type Env, parseArgs, USAGE, UsageError } from "./config.ts";
+import { type Config, type Env, parseArgs, USAGE_HEAD, USAGE_TAIL, UsageError } from "./config.ts";
+import type { Transport } from "./http.ts";
 import { ProjectSession } from "./project.ts";
 import { Debouncer, DeployQueue } from "./queue.ts";
 import { Reporter, type Stream } from "./report.ts";
+import { commandSummary, missingStdin, parseToolArgs, type ToolParsed } from "./tools/args.ts";
+import { ToolError } from "./tools/errors.ts";
+import { formatResult, runTool, startupWarnings } from "./tools/index.ts";
 import { VERSION } from "./version.ts";
 import { type Watcher, watchConfig, watchTree } from "./watch.ts";
 
@@ -17,6 +23,8 @@ export interface Io {
   stderr: Stream;
   env: Env;
   cwd: string;
+  /** Standard input: `vitral env set NAME` reads the value from it, `vitral mcp start` the protocol. */
+  stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
 }
 
 export type WatchFn = (
@@ -116,22 +124,99 @@ export async function dev(config: Config, deps: Deps, report: Reporter, options:
 export interface MainOptions {
   deps?: Deps;
   dev?: Omit<DevOptions, "stop"> & { stop?: Promise<unknown> };
+  /** How the engine tools reach the engine; tests inject a fake one. */
+  transport?: Transport;
+  /** Resolves when `vitral mcp start` should stop (it also stops when stdin closes). */
+  mcpStop?: Promise<unknown>;
+}
+
+/** `vitral --help`: the project commands, then the engine tools from the registry. */
+export function fullUsage(): string {
+  return `${USAGE_HEAD}\nEngine tools (also served by vitral mcp start):\n${commandSummary()}\n${USAGE_TAIL}`;
+}
+
+/** The value of an input piped on stdin, without its one trailing newline; undefined if none. */
+async function readStdin(stdin: Io["stdin"]): Promise<string | undefined> {
+  if (stdin === undefined || stdin.isTTY === true) return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  const text = Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/, "");
+  return text === "" ? undefined : text;
+}
+
+/** Runs one engine tool. 0 ok, 1 the tool failed, 2 the input or a credential is wrong. */
+async function toolCommand(parsed: Extract<ToolParsed, { kind: "tool" }>, io: Io, options: MainOptions): Promise<number> {
+  const { tool, settings, json } = parsed;
+  const input = { ...parsed.input };
+  const fail = (err: unknown): number => {
+    if (!(err instanceof Error)) throw err;
+    const usage = err instanceof UsageError;
+    if (!usage && !(err instanceof ToolError)) throw err;
+    if (json) {
+      const code = err instanceof ToolError ? err.code : "usage";
+      io.stdout.write(`${JSON.stringify({ error: { message: err.message, code, status: err instanceof ToolError ? err.status : 0 } }, null, 2)}\n`);
+    } else {
+      io.stderr.write(`vitral ${tool.cli.command}: ${err.message}\n`);
+    }
+    return usage ? 2 : 1;
+  };
+  try {
+    const stdinField = tool.cli.stdin;
+    if (stdinField !== undefined && input[stdinField] === undefined) {
+      const piped = await readStdin(io.stdin);
+      if (piped === undefined) throw missingStdin(tool, stdinField);
+      input[stdinField] = piped;
+    }
+    for (const warning of startupWarnings(settings, "cli")) io.stderr.write(`vitral: warning: ${warning}\n`);
+    const result = await runTool(tool, input, { settings, ...(options.transport === undefined ? {} : { transport: options.transport }) });
+    io.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatResult(tool, result)}\n`);
+    return 0;
+  } catch (err) {
+    return fail(err);
+  }
 }
 
 /** Runs the CLI and returns the exit code: 0 ok, 1 failure, 2 usage error. */
 export async function main(argv: readonly string[], io: Io, options: MainOptions = {}): Promise<number> {
+  let tools: ToolParsed | null;
+  try {
+    tools = parseToolArgs(argv, io.env);
+  } catch (err) {
+    if (err instanceof UsageError) {
+      io.stderr.write(`vitral: ${err.message}\nRun vitral --help for the commands, or vitral <command> --help.\n`);
+      return 2;
+    }
+    throw err;
+  }
+  if (tools !== null) {
+    if (tools.kind === "help") {
+      io.stdout.write(tools.text);
+      return 0;
+    }
+    if (tools.kind === "tool") return toolCommand(tools, io, options);
+    // A dynamic import, so running from source loads the MCP SDK only for `vitral mcp start`
+    // (the bundler may hoist it into dist/vitral.js, where it is a normal import).
+    const { startMcp } = await import("./mcp.ts");
+    return startMcp({
+      runtime: { settings: tools.settings, ...(options.transport === undefined ? {} : { transport: options.transport }) },
+      stdin: (io.stdin ?? process.stdin) as unknown as Readable,
+      stdout: io.stdout as unknown as Writable,
+      stderr: io.stderr,
+      stop: options.mcpStop ?? stopSignal(),
+    });
+  }
   let parsed;
   try {
     parsed = parseArgs(argv, io.env, io.cwd);
   } catch (err) {
     if (err instanceof UsageError) {
-      io.stderr.write(`vitral: ${err.message}\n\n${USAGE}`);
+      io.stderr.write(`vitral: ${err.message}\n\n${fullUsage()}`);
       return 2;
     }
     throw err;
   }
   if (parsed.kind === "help") {
-    io.stdout.write(USAGE);
+    io.stdout.write(fullUsage());
     return 0;
   }
   if (parsed.kind === "version") {

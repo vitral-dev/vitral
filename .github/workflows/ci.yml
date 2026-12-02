@@ -121,6 +121,13 @@ jobs:
         run: |
           (cd cli && bun install --frozen-lockfile)
           cd components/members && bun test
+      # The developer CLI's engine tools (cli/src/tools: status, tables, data, query, functions, run,
+      # logs, metrics, env, keys) against target/debug/vitral in push mode, on a database of its own.
+      # cli/node_modules was installed by the step above. The same file is skipped, not failed, by the
+      # `client` job's `bun test` in cli/ (no engine binary there, no VITRAL_TEST_PG).
+      - name: Developer CLI tools against the engine (bun test)
+        working-directory: cli
+        run: bun test test/tools.integration.test.ts
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -159,6 +166,8 @@ jobs:
         run: bun test scripts/dev-identity.test.ts
       # The developer CLI (cli/, `vitral dev|deploy|codegen`): bundling, access lint, the deploy
       # queue and the HTTP client, against fake engines (no engine, no Postgres), then strict tsc.
+      # That includes the engine tools and the MCP server (cli/test/tools*.test.ts, mcp.test.ts, parity.test.ts)
+      # on a fake engine; tools.integration.test.ts needs the engine binary and skips itself here.
       - name: Developer CLI (bun test, tsc)
         working-directory: cli
         run: |
