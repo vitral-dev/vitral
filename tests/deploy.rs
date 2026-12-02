@@ -1950,7 +1950,9 @@ fn issuer_user(sub: &str) -> Principal {
 #[tokio::test]
 async fn a_node_action_reaches_queries_mutations_actions_and_auth_as_its_caller() {
     init();
-    let Some(node) = node_runtime_with(3) else {
+    // A client's call may hold half of the workers, nested calls included: its own call and the
+    // nested Node action of `viaNested`.
+    let Some(node) = node_runtime_with(4) else {
         return;
     };
     let dir = TempDir::new("node-ctx");
@@ -2128,9 +2130,10 @@ async fn a_node_action_reaches_queries_mutations_actions_and_auth_as_its_caller(
 async fn nested_node_actions_stop_at_the_depth_limit_and_a_full_pool_is_server_busy() {
     init();
     let project = Principal::Server(None);
-    // Workers for every level at once: only the depth decides.
+    // Workers for every level at once, and the client's half of them (workers / 2) is five, one for
+    // each level: only the depth decides.
     let dir = TempDir::new("node-depth");
-    let Some(node) = node_runtime_with(8) else {
+    let Some(node) = node_runtime_with(10) else {
         return;
     };
     let server = TestServer::start_node(&dir.0, false, node).await.unwrap();
@@ -2152,7 +2155,8 @@ async fn nested_node_actions_stop_at_the_depth_limit_and_a_full_pool_is_server_b
     );
     server.shutdown().await;
 
-    // Two workers: the third level has none free and does not wait for one.
+    // Two workers: a client may hold one, so the first nested call has no slot and does not wait
+    // for one.
     let dir = TempDir::new("node-busy");
     let Some(node) = node_runtime_with(2) else {
         return;

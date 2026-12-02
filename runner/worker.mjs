@@ -316,6 +316,11 @@ async function invoke(msg) {
     if (!isAction(action)) throw new Error(`no action named ${JSON.stringify(msg.name)}`);
     // Asked up front, not on first use: `kind` and `serverKey()` are synchronous, as in a strict action.
     const who = await callOp(msg.id, "auth", {});
+    // The engine always answers with an object; anything else is a bug there, and the invocation
+    // fails now rather than at the first `ctx.auth` use.
+    if (who === null || typeof who !== "object" || Array.isArray(who)) {
+      throw new Error("the engine's answer to auth is not an object");
+    }
     value = await action.handler(makeCtx(msg.id, who), msg.args ?? {});
     ok = true;
   } catch (e) {

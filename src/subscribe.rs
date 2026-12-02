@@ -1023,6 +1023,7 @@ impl Engine {
             &key,
             None,
             identity,
+            None,
         );
         crate::logs::capture(self.scenes.log_writer(), meta, |err: &CallFail| crate::logs::FailLine::public(err.message().to_string()), run).await.0
     }
@@ -1200,6 +1201,7 @@ impl Engine {
             crate::actions::dispatch_func(
                 Some(&func),
                 &self.pool,
+                &self.query_pool,
                 &self.isolates,
                 &self.scenes,
                 &self.registry,
@@ -1210,6 +1212,7 @@ impl Engine {
                 &key,
                 None,
                 identity,
+                Some(&self.client_actions),
             )
             .await
         };

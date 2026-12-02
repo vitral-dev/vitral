@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::action_slots::ClientSlots;
 use crate::cmd::Cmd;
 use crate::db;
 use crate::isolate::{self, CallFail, Fail, Pool};
@@ -26,6 +27,10 @@ use crate::script;
 /// first (`Engine::action_logged`); a job runs as `system` and has no gate.
 ///
 /// A name that is not registered goes to `run`, which fails it the way it always did.
+///
+/// This is the entry of jobs and crons: the call tree it starts is not a client's, so it has the
+/// whole Node pool and action group, and it reads through the main `pool` (there is no client
+/// query pool to protect).
 pub async fn dispatch(
     pool: &PgPool,
     isolates: &Pool,
@@ -47,40 +52,6 @@ pub async fn dispatch(
     dispatch_func(
         func.as_ref(),
         pool,
-        isolates,
-        scenes,
-        registry,
-        kick,
-        name,
-        args,
-        attempt,
-        idempotency_key,
-        owner,
-        identity,
-    )
-    .await
-}
-
-/// `dispatch` for a function the caller already read from the registry. `/api/action` reads it
-/// once and uses that same entry to check access, gate and run, so a deploy in between cannot
-/// gate one version and run another.
-pub async fn dispatch_func(
-    func: Option<&crate::registry::Func>,
-    pool: &PgPool,
-    isolates: &Pool,
-    scenes: &crate::script::Scenes,
-    registry: &Arc<Mutex<Registry>>,
-    kick: &Kick,
-    name: &str,
-    args: &Value,
-    attempt: i32,
-    idempotency_key: &str,
-    owner: Option<Owner<'_>>,
-    identity: Option<&Value>,
-) -> Result<Value, CallFail> {
-    route(
-        0,
-        func,
         pool,
         isolates,
         scenes,
@@ -92,6 +63,52 @@ pub async fn dispatch_func(
         idempotency_key,
         owner,
         identity,
+        None,
+    )
+    .await
+}
+
+/// `dispatch` for a function the caller already read from the registry. `/api/action` reads it
+/// once and uses that same entry to check access, gate and run, so a deploy in between cannot
+/// gate one version and run another.
+///
+/// `reads` is the pool for the reads a Node action's `ctx.runQuery` and the gates of the actions it
+/// calls make (a client's call passes the client query pool, so those reads cannot starve the
+/// mutation pool). `client` is set for a call a client started: everything the call fans out into
+/// then takes its slots from the same caps (`ClientSlots::nested`) instead of the whole pool.
+pub async fn dispatch_func(
+    func: Option<&crate::registry::Func>,
+    pool: &PgPool,
+    reads: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    attempt: i32,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+    client: Option<&ClientSlots>,
+) -> Result<Value, CallFail> {
+    route(
+        0,
+        func,
+        pool,
+        reads,
+        isolates,
+        scenes,
+        registry,
+        kick,
+        name,
+        args,
+        attempt,
+        idempotency_key,
+        owner,
+        identity,
+        client,
+        None,
     )
     .await
 }
@@ -99,10 +116,13 @@ pub async fn dispatch_func(
 /// The one router behind `dispatch_func`, which is level 0. A Node action's `ctx.runAction` comes
 /// back here one level deeper (`run_node`), so a nested call takes the same path by tier. It
 /// returns a boxed future because that call makes it recursive.
+///
+/// `cap` is the time left of the outer call, for a nested one: it runs for no longer than that.
 fn route<'a>(
     depth: u8,
     func: Option<&'a crate::registry::Func>,
     pool: &'a PgPool,
+    reads: &'a PgPool,
     isolates: &'a Pool,
     scenes: &'a crate::script::Scenes,
     registry: &'a Arc<Mutex<Registry>>,
@@ -113,6 +133,8 @@ fn route<'a>(
     idempotency_key: &'a str,
     owner: Option<Owner<'a>>,
     identity: Option<&'a Value>,
+    client: Option<&'a ClientSlots>,
+    cap: Option<Duration>,
 ) -> futures_util::future::BoxFuture<'a, Result<Value, CallFail>> {
     Box::pin(async move {
         let func = func.map(|func| (func.tier, func.returns.clone()));
@@ -130,6 +152,7 @@ fn route<'a>(
                     idempotency_key,
                     owner,
                     identity,
+                    cap,
                 )
                 .await
             }
@@ -147,6 +170,7 @@ fn route<'a>(
                 } else {
                     crate::limits::HTTP_ACTION_LIMIT
                 };
+                let limit = cap.map_or(limit, |cap| limit.min(cap));
                 let node = scenes.node();
                 let (Some(workers), Some(module)) = (node.pool(), node.module()) else {
                     return Err(CallFail::Unavailable(node.call_error()));
@@ -165,6 +189,7 @@ fn route<'a>(
                     env.version,
                     &vars,
                     pool,
+                    reads,
                     isolates,
                     scenes,
                     registry,
@@ -176,6 +201,7 @@ fn route<'a>(
                     None,
                     identity,
                     depth,
+                    client,
                 )
                 .await?;
                 // A strict action checks `returns` inside its isolate, before the call ends.
@@ -241,6 +267,8 @@ fn check_action(
 /// Runs the action outside the transaction that claimed the job.
 /// Each `fetch` and each `runMutation` is a step `n` with key `<idempotencyKey>:<n>`.
 /// The error keeps its class: a route answers 503 only for `CallFail::Busy`.
+/// `cap` is the time left of an outer call, when an action called this one: the run is not
+/// longer than it.
 pub async fn run(
     pool: &PgPool,
     isolates: &Pool,
@@ -253,6 +281,7 @@ pub async fn run(
     idempotency_key: &str,
     owner: Option<Owner<'_>>,
     identity: Option<&Value>,
+    cap: Option<Duration>,
 ) -> Result<Value, CallFail> {
     // Without an `owner` (an httpAction) steps are not stored: the request is synchronous and
     // idempotency is up to the handler.
@@ -294,6 +323,7 @@ pub async fn run(
     } else {
         ACTION_LIMIT
     };
+    let limit = cap.map_or(limit, |cap| limit.min(cap));
     let mut running = isolate::start_action_in(isolates, source, limit).await?;
     loop {
         tokio::select! {
@@ -386,14 +416,19 @@ pub async fn run(
 /// - `runMutation`: `mutate::commit`, so a public mutation passes its own `access` gate and an
 ///   `internalMutation` is callable. It is step `n` with key `<idempotencyKey>:<n>` when there is
 ///   an `owner`, numbered in the order the action made its calls (`node::host`).
-/// - `runQuery`: `query::run_keyed`, with the same visibility rules (an `internalQuery` is
-///   callable, a public query goes through its gate). A strict action has no `runQuery`, so this
-///   is new with Node.
+/// - `runQuery`: `query::run_keyed` on `reads`, with the same visibility rules (an `internalQuery`
+///   is callable, a public query goes through its gate). A strict action has no `runQuery`, so
+///   this is new with Node. The nested gate checks read from `reads` too.
 /// - `runAction`: the same router a client's call takes (`route`) one level deeper, after the
 ///   target's visibility and gate checks. At most `node::host::MAX_ACTION_DEPTH` levels, and a nested Node
 ///   action never waits for a worker (`NodePool::run_nested`). Nothing nested is journaled: a
-///   Node action runs once, so there is no stable key to derive a step from.
+///   Node action runs once, so there is no stable key to derive a step from. It runs for no
+///   longer than what is left of this call.
 /// - `ctx.auth`: `caller_state(identity)`, answered by the host.
+///
+/// `pool` is the main pool (mutations), `reads` the pool for queries and gates: a client's call
+/// passes the client query pool, so what it reads cannot hold up writes. `client` is set when a
+/// client started the call tree: a nested action then also takes a slot from the client caps.
 ///
 /// `depth` is how many actions deep this one is: 0 for a call from a client or a job.
 pub async fn run_node(
@@ -402,6 +437,7 @@ pub async fn run_node(
     env_version: i64,
     env: &std::collections::BTreeMap<String, String>,
     pool: &PgPool,
+    reads: &PgPool,
     isolates: &Pool,
     scenes: &crate::script::Scenes,
     registry: &Arc<Mutex<Registry>>,
@@ -413,6 +449,7 @@ pub async fn run_node(
     owner: Option<Owner<'_>>,
     identity: Option<&Value>,
     depth: u8,
+    client: Option<&ClientSlots>,
 ) -> Result<Value, CallFail> {
     use crate::quota::{Rate, permit};
     use futures_util::future::BoxFuture;
@@ -446,7 +483,7 @@ pub async fn run_node(
                     )
                     .await
                     .map(|out| out.result)
-                    .map_err(CallFail::into_message),
+                    .map_err(host_message),
                     Err(limited) => Err(limited.message),
                 },
             }
@@ -461,8 +498,11 @@ pub async fn run_node(
                 .await
                 .map_err(|limited| limited.message)?;
             // Not a client call (`client: false`): an `internalQuery` is there for an action.
+            // A component's internal queries are reachable by name here, as they are for
+            // `runMutation` in a strict action (one shared scope). When the components' `exports`
+            // check applies to calls between units, `runQuery` and `runAction` must go through it.
             crate::query::run_keyed(
-                pool, isolates, scenes, registry, &qname, &qargs, identity, None, false,
+                reads, isolates, scenes, registry, &qname, &qargs, identity, None, false,
             )
             .await
             .map(|out| out.result)
@@ -473,6 +513,13 @@ pub async fn run_node(
         Box::pin(async move {
             // The host has already refused a call past `MAX_ACTION_DEPTH`.
             let func = ensure_nested_action(registry, &aname, &aargs).map_err(host_message)?;
+            // In a client's tree the call takes a slot from the client caps, so the tree cannot
+            // grow into what jobs and crons are left. Held until the nested call ends; a full cap
+            // answers `server busy` at once.
+            let _slot = client
+                .map(|slots| slots.nested(func.tier))
+                .transpose()
+                .map_err(host_message)?;
             let atenant = crate::tenants::tenant_of(&aargs, scope).to_string();
             permit(&atenant, Rate::Actions, Duration::ZERO)
                 .await
@@ -490,7 +537,7 @@ pub async fn run_node(
                     .await
                     .map_err(|limited| limited.message)?;
                 crate::query::gate_check_func(
-                    pool, isolates, scenes, registry, &func, &aname, &aargs, identity,
+                    reads, isolates, scenes, registry, &func, &aname, &aargs, identity,
                 )
                 .await
                 .map_err(host_message)?;
@@ -501,6 +548,7 @@ pub async fn run_node(
                 depth + 1,
                 Some(&func),
                 pool,
+                reads,
                 isolates,
                 scenes,
                 registry,
@@ -511,6 +559,8 @@ pub async fn run_node(
                 &key,
                 None,
                 identity,
+                client,
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now())),
             );
             // Not past the end of this call: its answer would be dropped anyway.
             match tokio::time::timeout_at(deadline, nested).await {
@@ -1159,12 +1209,20 @@ mod dispatch_tests {
                 return out;
             } };
             export const chain = { handler: (ctx, a) => ctx.runAction("chain", { n: a.n + 1 }) };
+            export const hold = { handler: async (_ctx, a) => { await new Promise((r) => setTimeout(r, a.n)); return "held"; } };
+            // Three nested calls at once, each holding its worker for `n` ms.
+            export const fan = { handler: async (ctx, a) => {
+                const all = await Promise.allSettled([1, 2, 3].map(() => ctx.runAction("hold", { n: a.n })));
+                return all.map((r) => (r.status === "fulfilled" ? r.value : "error: " + r.reason.message));
+            } };
         "#;
 
         fn node_registry() -> Arc<Mutex<Registry>> {
             let mut reg = Registry::default();
             let public = || Some(Access::Public("test".into()));
-            for name in ["who", "double", "fails", "callsWho", "tries", "chain"] {
+            for name in [
+                "who", "double", "fails", "callsWho", "tries", "chain", "hold", "fan",
+            ] {
                 reg.insert(name.into(), func(Kind::Action, Tier::Node, false, public()));
             }
             reg.insert("web".into(), func(Kind::Action, Tier::Web, false, public()));
@@ -1206,6 +1264,17 @@ mod dispatch_tests {
             args: Value,
             identity: Option<&Value>,
         ) -> Result<Value, CallFail> {
+            call_in(scenes, name, args, identity, None).await
+        }
+
+        /// `client` is the caps of a client's call tree, or `None` for a job's.
+        async fn call_in(
+            scenes: &script::Scenes,
+            name: &str,
+            args: Value,
+            identity: Option<&Value>,
+            client: Option<&ClientSlots>,
+        ) -> Result<Value, CallFail> {
             let reg = node_registry();
             // The pool never connects: nothing here reaches the database.
             let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1215,6 +1284,7 @@ mod dispatch_tests {
             let func = reg.lock().unwrap().get(name).cloned();
             dispatch_func(
                 func.as_ref(),
+                &pool,
                 &pool,
                 &isolates,
                 scenes,
@@ -1226,6 +1296,7 @@ mod dispatch_tests {
                 "key",
                 None,
                 identity,
+                client,
             )
             .await
         }
@@ -1266,17 +1337,11 @@ mod dispatch_tests {
                 "{out}"
             );
             assert_eq!(out["noAccess"], "error: access not declared");
-            assert!(
-                out["badArgs"].as_str().unwrap().starts_with("error: "),
-                "{out}"
-            );
+            assert_eq!(out["badArgs"], "error: n: expected number");
             assert_eq!(out["queryIsNotAnAction"], "error: it is not an action");
             assert_eq!(out["actionIsNotAQuery"], "error: is not a query");
             assert_eq!(out["noQuery"], "error: function not registered: missing");
-            assert!(
-                out["notAMutation"].as_str().unwrap().starts_with("error: "),
-                "{out}"
-            );
+            assert_eq!(out["notAMutation"], "error: it is not a mutation");
         }
 
         #[tokio::test]
@@ -1295,6 +1360,68 @@ mod dispatch_tests {
                     && text.contains(&MAX_ACTION_DEPTH.to_string()),
                 "{text}"
             );
+            // Levels 0 to 4 each ran on a worker of their own: the limit stopped a call from
+            // level 4, not an earlier failure.
+            let node = scenes.node();
+            let workers = node.pool().expect("node is on");
+            assert_eq!(workers.spawned(), MAX_ACTION_DEPTH as u64 + 1);
+        }
+
+        #[tokio::test]
+        async fn a_clients_call_tree_stays_inside_the_client_caps_and_leaves_workers_for_jobs() {
+            // Four workers; a client may hold two of them (its own call and one nested).
+            let Some(scenes) = scenes_with_node(4) else {
+                return;
+            };
+            let slots = ClientSlots::new(8, 2, 8);
+            // What `/api/action` does before it dispatches.
+            let top = slots.enter("t1", Tier::Node).ok().expect("a slot");
+            let (fan, job) = tokio::join!(
+                call_in(&scenes, "fan", json!({"n": 2500}), None, Some(&slots)),
+                async {
+                    // Let the client's call start its nested ones.
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    // With the client's half of the pool taken, a job finds a worker at once.
+                    tokio::time::timeout(
+                        Duration::from_millis(1800),
+                        call(&scenes, "double", json!({"n": 4}), None),
+                    )
+                    .await
+                },
+            );
+            drop(top);
+            let job = job.expect("the job did not wait for a worker");
+            assert_eq!(ok(job), 8);
+            // One nested call got the second client slot; the other two were refused at once.
+            let fan = ok(fan);
+            let mut fan: Vec<String> = fan
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            fan.sort();
+            assert_eq!(
+                fan,
+                [
+                    "error: server busy".to_string(),
+                    "error: server busy".to_string(),
+                    "held".to_string()
+                ]
+            );
+            // The refused ones took nothing: the slots are all back.
+            assert!(slots.enter("t1", Tier::Node).is_ok());
+            assert!(slots.nested(Tier::Node).is_ok());
+        }
+
+        #[tokio::test]
+        async fn a_jobs_call_tree_uses_the_whole_pool() {
+            let Some(scenes) = scenes_with_node(4) else {
+                return;
+            };
+            // No client caps: the action and its three nested calls take all four workers.
+            let out = ok(call(&scenes, "fan", json!({"n": 400}), None).await);
+            assert_eq!(out, json!(["held", "held", "held"]));
         }
 
         #[tokio::test]

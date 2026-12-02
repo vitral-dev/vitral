@@ -57,7 +57,7 @@ caller, and the worker only asks.
 |---|---|
 | `ctx.auth` | The same surface as a strict action's: `await ctx.auth.getUserIdentity()` (the claims of a JWT, else `null`; a copy each time), `ctx.auth.kind` (`"user"`, `"server"`, `"anonymous"` or `"system"`) and `ctx.auth.serverKey()` (`{ tenantId }`, `null` for a project-wide key; `null` when no key called). The object is frozen. There is no `requireMember`, as in a strict action. |
 | `ctx.runMutation(name, args)` | Commits the mutation as the caller. A public mutation passes its own `access` gate, an `internalMutation` is callable. Unchanged by this section: it has the tenant's mutation permit and no journal (below). |
-| `ctx.runQuery(name, args)` | Runs a query as the caller: a public query passes its own `access` gate (a job runs as `system` and passes any), an `internalQuery` is callable, and the arguments are checked first. A strict action has no `ctx.runQuery`: this is new with Node. It spends the tenant's query permit and reads from the engine's main database pool, not the client query pool (a job has no other). |
+| `ctx.runQuery(name, args)` | Runs a query as the caller: a public query passes its own `access` gate (a job runs as `system` and passes any), an `internalQuery` is callable, and the arguments are checked first. A strict action has no `ctx.runQuery`: this is new with Node. It spends the tenant's query permit. In a client's call it reads from the client query pool (`VITRAL_QUERY_POOL_SIZE`), like `/api/query`, so what it reads cannot hold up mutations; a job reads from the main pool. |
 | `ctx.runAction(name, args)` | Runs another action, strict or Node, as the caller, through the same router a client's call uses. Its `access` gate runs first for a public one (a job passes), an `internalAction` is callable, and a public action that declares no `access` or an `httpAction` is refused. It spends the tenant's action permit. |
 
 **Who the caller is.** The engine holds it for the invocation (the `identity` the call came with: a
@@ -83,13 +83,25 @@ passes as it is: if the action lets it through unchanged, the call answers 503 a
   `server busy` at once, so a full pool of actions all waiting for one more cannot deadlock. With
   `VITRAL_NODE_WORKERS=1` an action cannot call another Node action. A nested *strict* action
   takes an action isolate and waits for one as any call does (`server busy` if none frees up).
-- *Time.* A nested call stops when the outer one does (the same deadline, 30 s for a client's call,
-  120 s for a job).
+- *Open calls.* One invocation can have 4 `ctx.runAction` calls open at once (a `Promise.all` over
+  more fails the extra ones, `ctx.runAction: at most 4 actions can run at once in one call`).
+- *Time.* A nested call has the limit of a client's call, 30 s, and never runs past the end of the
+  outer one: it gets the shorter of the two. Inside a job (120 s) each nested call is still capped
+  at 30 s.
+- *Session.* A nested call does not check the caller's session or token expiry again. A session
+  revoked, or a token expired, while the action runs does not stop the calls it makes before it
+  ends, which is bounded by the action's limit (the same as in a strict action).
 - *Journal.* Nothing nested is journaled. A Node action runs once and has no stable key to derive a
   step from, so a nested strict action is a plain call too: its own `ctx.runMutation` calls commit
   directly, as the Node action's do, and it is not replayed or retried.
-- The caller's concurrency slot is the outer call's: a nested call takes no slot of its own from the
-  client caps, but each Node worker and isolate it uses counts against the pool as usual.
+- *Client caps.* A call tree that a client started stays inside the client caps
+  (`VITRAL_ACTION_CLIENT_CONCURRENCY`, `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`), which leave room
+  for jobs and crons. The client's own call holds one slot; each nested Node action also takes one
+  of the Node slots, and each nested strict action one of the global ones, and holds it until it
+  ends. With none free the nested call fails with `server busy` at once. The default Node cap is
+  half of the workers, so a client's Node action can call another Node action only with 4 workers
+  or more (or a higher `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`). A job's or a cron's tree has no
+  such cap and can use the whole pool.
 
 **Access for a handler with `{ custom }`.** Without `requireMember`, check the caller with
 `ctx.auth`, or call a query that does, as the caller:
@@ -106,6 +118,11 @@ export const refund = {
   },
 };
 ```
+
+The check must be a **public** query with a gate (as `orders:mine` is) or `ctx.auth`: an
+`internalQuery` skips the gate, so a `custom` action that only calls one checks nothing, and a key
+scoped to one tenant can read another's rows through any internal function. This is the same as in
+strict code.
 
 ## Deploying
 

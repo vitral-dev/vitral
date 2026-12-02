@@ -8,7 +8,7 @@
 //! that outlives its invocation finds neither the caller nor anything to run.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -40,6 +40,20 @@ pub struct Calls<'a> {
 /// the action it called, so an unbounded chain would use up the pool.
 pub const MAX_ACTION_DEPTH: u8 = 4;
 
+/// How many `ctx.runAction` calls one invocation can have open at once. Each holds a Node worker
+/// or an isolate until it ends, so a `Promise.all` over many of them could otherwise take a
+/// share of the engine no single call should (the worker's own limit on open callbacks is higher).
+pub const MAX_OPEN_ACTIONS: usize = 4;
+
+/// An open `ctx.runAction` of the invocation; it counts until it is dropped.
+struct OpenAction<'a>(&'a AtomicUsize);
+
+impl Drop for OpenAction<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct ActionHost<'a> {
     calls: Calls<'a>,
     /// What `ctx.auth` shows (`caller_state`), fixed when the invocation starts.
@@ -53,6 +67,8 @@ pub struct ActionHost<'a> {
     /// A host call answered "server busy". Only then can an action's own "server busy" be the
     /// engine's.
     saw_busy: AtomicBool,
+    /// `ctx.runAction` calls that have not finished (`MAX_OPEN_ACTIONS`).
+    open_actions: AtomicUsize,
 }
 
 impl<'a> ActionHost<'a> {
@@ -72,6 +88,7 @@ impl<'a> ActionHost<'a> {
             step: AtomicI64::new(0),
             logs,
             saw_busy: AtomicBool::new(false),
+            open_actions: AtomicUsize::new(0),
         }
     }
 
@@ -150,7 +167,25 @@ impl NodeHost for ActionHost<'_> {
                     "ctx.runAction: actions can call other actions {MAX_ACTION_DEPTH} levels deep at most"
                 ))
             }),
-            Op::Action => self.track((self.calls.action)(name, args)),
+            Op::Action => {
+                // Counted when the frame is read, like a mutation's step, and until the call
+                // ends or its future is dropped.
+                let open = self.open_actions.fetch_add(1, Ordering::SeqCst);
+                let slot = OpenAction(&self.open_actions);
+                if open >= MAX_OPEN_ACTIONS {
+                    drop(slot);
+                    return Box::pin(async {
+                        Err(format!(
+                            "ctx.runAction: at most {MAX_OPEN_ACTIONS} actions can run at once in one call"
+                        ))
+                    });
+                }
+                let run = self.track((self.calls.action)(name, args));
+                Box::pin(async move {
+                    let _slot = slot;
+                    run.await
+                })
+            }
             Op::Auth => {
                 let caller = self.caller.clone();
                 Box::pin(async move { Ok(caller) })
@@ -361,8 +396,67 @@ mod tests {
         );
         // Queries and mutations are not nested actions: the limit is only for `runAction`.
         let h = host_at(&seen, |_| Ok(Value::Null), None, MAX_ACTION_DEPTH, None);
+        assert_eq!(
+            h.call(Op::Query, "q".into(), json!({})).await.unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            h.call(Op::Mutation, "m".into(), json!({})).await.unwrap(),
+            Value::Null
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), MAX_ACTION_DEPTH as usize + 2, "both ran");
+        assert_eq!(
+            (seen[seen.len() - 2].0, seen[seen.len() - 1].0),
+            (Op::Query, Op::Mutation)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_invocation_has_a_few_run_actions_open_at_a_time() {
+        let seen = Mutex::new(Vec::new());
+        let h = host(&seen, |name| Ok(json!(name)), None);
+        // Calls made and not finished yet: the host counts them from the moment it is asked.
+        let open: Vec<_> = (0..MAX_OPEN_ACTIONS)
+            .map(|n| h.call(Op::Action, format!("a{n}"), json!({})))
+            .collect();
+        let err = h
+            .call(Op::Action, "one too many".into(), json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("at most") && err.contains("at once"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            MAX_OPEN_ACTIONS,
+            "the refused one never reached the engine"
+        );
+        // Queries and mutations are not counted.
         h.call(Op::Query, "q".into(), json!({})).await.unwrap();
         h.call(Op::Mutation, "m".into(), json!({})).await.unwrap();
+        // One finishing, or being dropped, frees its place.
+        let mut open = open.into_iter();
+        assert_eq!(open.next().unwrap().await.unwrap(), "a0");
+        assert_eq!(
+            h.call(Op::Action, "again".into(), json!({})).await.unwrap(),
+            "again"
+        );
+        drop(open.next());
+        assert_eq!(
+            h.call(Op::Action, "after drop".into(), json!({}))
+                .await
+                .unwrap(),
+            "after drop"
+        );
+        // The refused call took no place: finishing the rest leaves room for a full set again.
+        for fut in open {
+            fut.await.unwrap();
+        }
+        let again: Vec<_> = (0..MAX_OPEN_ACTIONS)
+            .map(|n| h.call(Op::Action, format!("b{n}"), json!({})))
+            .collect();
+        for fut in again {
+            fut.await.unwrap();
+        }
     }
 
     #[test]

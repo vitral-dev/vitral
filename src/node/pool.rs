@@ -469,14 +469,24 @@ mod tests {
         export const hang = { handler: async () => { console.log(process.pid); await new Promise(() => setTimeout(() => {}, 60000)); } };
     "#;
 
+    /// What the engine answers to `auth` for a job.
+    fn nobody() -> Value {
+        json!({"kind": "system", "identity": null, "server": null})
+    }
+
     #[derive(Default)]
     struct Quiet {
         lines: Mutex<Vec<String>>,
     }
 
     impl NodeHost for Quiet {
-        fn call(&self, _: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
-            Box::pin(async { Ok(Value::Null) })
+        fn call(&self, op: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            let out = if op == Op::Auth {
+                nobody()
+            } else {
+                Value::Null
+            };
+            Box::pin(async move { Ok(out) })
         }
         fn log(&self, _: &str, message: &str) {
             self.lines.lock().unwrap().push(message.to_string());
@@ -512,6 +522,9 @@ mod tests {
     impl NodeHost for Nesting<'_> {
         fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
             Box::pin(async move {
+                if op == Op::Auth {
+                    return Ok(nobody());
+                }
                 if op != Op::Action {
                     return Ok(Value::Null);
                 }

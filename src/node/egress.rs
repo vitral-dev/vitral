@@ -856,8 +856,12 @@ mod tests {
     struct NoHost;
 
     impl NodeHost for NoHost {
-        fn call(&self, _: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
-            Box::pin(async { Ok(Value::Null) })
+        fn call(&self, op: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            let out = match op {
+                Op::Auth => json!({"kind": "system", "identity": null, "server": null}),
+                _ => Value::Null,
+            };
+            Box::pin(async move { Ok(out) })
         }
         fn log(&self, _: &str, _: &str) {}
     }

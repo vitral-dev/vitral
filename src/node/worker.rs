@@ -1309,6 +1309,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_auth_frame_with_a_live_id_that_has_ended_is_refused() {
+        if !have_node() {
+            return;
+        }
+        // The handler learns its own invocation's id from the first frame its ctx sends (a probe
+        // query), and sends an `auth` frame with it after the invocation has returned. That is the
+        // id the engine did accept a moment before: only its being over makes it stale.
+        let mut w = worker_with(
+            r#"
+            import fs from "node:fs";
+            const frame = (value) => {
+              const body = Buffer.from(JSON.stringify(value));
+              const head = Buffer.alloc(4);
+              head.writeUInt32BE(body.length);
+              return Buffer.concat([head, body]);
+            };
+            export const late = { handler: async (ctx) => {
+              let id = null;
+              const write = process.stdout._write;
+              process.stdout._write = function (chunk, encoding, done) {
+                const found = /"id":"([^"]+)"/.exec(Buffer.from(chunk).toString("latin1"));
+                if (found) id = found[1];
+                return write.call(this, chunk, encoding, done);
+              };
+              await ctx.runQuery("q:probe", {});
+              process.stdout._write = write;
+              if (id === null) throw new Error("the probe's id was not seen");
+              setTimeout(() => fs.writeSync(1, frame({ type: "call", id, seq: 9999, op: "auth", payload: {} })), 40);
+              return "returned";
+            } };
+            export const next = { handler: async () => "next caller" };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        *host.who.lock().unwrap() =
+            Some(json!({"kind": "user", "identity": {"tokenIdentifier": "t|u1"}, "server": null}));
+        assert_eq!(
+            w.invoke("late", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("returned")
+        );
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while w.refused() < 1 && std::time::Instant::now() < give_up {
+            w.refuse_stale().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(w.refused(), 1);
+        // The probe is the only call the host saw: nothing answered the late `auth`.
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+        assert!(w.should_recycle());
+        assert_eq!(
+            w.invoke("next", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("next caller")
+        );
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_auth_answer_that_is_not_an_object_fails_the_invocation_at_once() {
+        if !have_node() {
+            return;
+        }
+        let mut w =
+            worker_with(r#"export const run = { handler: (ctx) => ctx.runQuery("q:never", {}) };"#)
+                .await;
+        let host = TestHost::default();
+        for bad in [Value::Null, json!([]), json!("user")] {
+            *host.who.lock().unwrap() = Some(bad);
+            let err = w
+                .invoke("run", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap_err();
+            let NodeError::Handler(message) = err else {
+                panic!("expected the handler's error, got {err}")
+            };
+            assert!(message.contains("not an object"), "{message}");
+        }
+        // The handler never ran: nothing reached the host, and the worker is still good.
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(!w.should_recycle());
+    }
+
+    #[tokio::test]
     async fn the_deadline_kills_a_busy_loop() {
         if !have_node() {
             return;
