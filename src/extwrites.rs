@@ -10,6 +10,9 @@
 //! `commits` row (`origin = 'ext'`). Numbering, fan-out, `catch_up` and optimistic validation then
 //! treat it like any other commit, and it rolls back together with the data.
 //!
+//! Derived data (`index_entries`, `search_index`, `vectors`) is not touched by a raw write; the
+//! engine's reconciler (`extreconcile.rs`) rebuilds it from the current rows afterwards.
+//!
 //! The objects live in the engine's own schema and are created by [`ensure`] at boot, only when
 //! the feature is on. When it is off, [`ensure`] removes them if a previous run left them.
 
@@ -41,6 +44,9 @@ const TRIGGERS: [&str; 5] = [
 const STMT_ROW_CAP: usize = 200;
 const TXN_ROW_CAP: usize = 500;
 const TENANT_CAP: usize = 64;
+/// Passes in a row that fail on the same document, with an error that does not classify it as
+/// invalid, before the reconciler sets it aside (`extreconcile.rs`).
+const QUARANTINE_AFTER: usize = 5;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +58,9 @@ pub struct Config {
     pub txn_row_cap: usize,
     /// A transaction that touches more tenants than this degrades to table-wide changes.
     pub tenant_cap: usize,
+    /// A document the reconciler fails to sync this many passes in a row, with an error that does
+    /// not say the document itself is at fault, is set aside (`ext_reconcile_skipped`).
+    pub quarantine_after: usize,
 }
 
 impl Config {
@@ -61,19 +70,23 @@ impl Config {
             stmt_row_cap: STMT_ROW_CAP,
             txn_row_cap: TXN_ROW_CAP,
             tenant_cap: TENANT_CAP,
+            quarantine_after: QUARANTINE_AFTER,
         }
     }
 
     /// `VITRAL_EXTERNAL_WRITES`: comma-separated table names; `*` at the end of a segment (or
     /// alone) is a wildcard (`orders,imports_*`, or `*` for every non-reserved table). Unset,
     /// empty or `off`: the feature is off. Caps: `VITRAL_EXT_STMT_ROW_CAP` (200),
-    /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64).
+    /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64),
+    /// `VITRAL_EXT_QUARANTINE_AFTER` (5).
     pub fn from_env() -> Result<Self, String> {
         let spec = std::env::var("VITRAL_EXTERNAL_WRITES").unwrap_or_default();
         let mut cfg = Self::parse(&spec)?;
         cfg.stmt_row_cap = crate::limits::env_usize("VITRAL_EXT_STMT_ROW_CAP", STMT_ROW_CAP);
         cfg.txn_row_cap = crate::limits::env_usize("VITRAL_EXT_TXN_ROW_CAP", TXN_ROW_CAP);
         cfg.tenant_cap = crate::limits::env_usize("VITRAL_EXT_TENANT_CAP", TENANT_CAP);
+        cfg.quarantine_after =
+            crate::limits::env_usize("VITRAL_EXT_QUARANTINE_AFTER", QUARANTINE_AFTER);
         Ok(cfg)
     }
 
@@ -230,6 +243,24 @@ create unlogged table if not exists ext_pending (
 create index if not exists ext_pending_xid on ext_pending (xid);
 create unlogged table if not exists ext_mark (xid xid8 not null default pg_current_xact_id());
 create index if not exists ext_mark_xid on ext_mark (xid);
+-- Where the reconciler (`extreconcile.rs`) got to: the last `commits.num` it handled. A logged
+-- table, so a crash does not send it back to the start.
+create table if not exists ext_reconcile_state (
+  id boolean primary key default true check (id),
+  cursor bigint not null default 0,
+  scanned_at timestamptz not null default now()
+);
+-- Documents the reconciler failed to sync, with the passes in a row that failed. At or over the
+-- configured limit the document is skipped (quarantined) so the cursor can move on; a later
+-- successful sync removes the row.
+create table if not exists ext_reconcile_skipped (
+  table_name text not null,
+  id text not null,
+  attempts integer not null default 0,
+  last_error text not null default '',
+  last_at timestamptz not null default now(),
+  primary key (table_name, id)
+);
 "#;
 
 /// FNV-1a over the UTF-8 bytes, as a signed 32-bit integer: the same value as
@@ -633,10 +664,15 @@ pub async fn ensure_with(
     // leaves the capture as it is: it says nothing about the key.
     match probe_job(pool, rust_key).await {
         Ok(()) => Ok(()),
-        Err(JobError::Key(msg)) => {
-            let _ = run_locked(pool, &Job::Remove, rust_key).await;
-            Err(format!("{msg} (the capture objects were removed)"))
-        }
+        Err(JobError::Key(msg)) => match run_locked(pool, &Job::Remove, rust_key).await {
+            Ok(()) => Err(format!("{msg} (the capture objects were removed)")),
+            // The capture is still installed, on mismatched locks: say so.
+            Err(fail) => Err(format!(
+                "{msg} (removing the capture objects failed: {}; the triggers are still installed: \
+                 drop the `vitral_ext_*` triggers and functions as their owner)",
+                fail.msg
+            )),
+        },
         Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
     }
 }

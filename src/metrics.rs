@@ -240,8 +240,11 @@ pub static MUTATION_TOTAL: ByPath = ByPath::new();
 pub static DELIVERY: Hist = Hist::new();
 /// One fanout round.
 pub static DRAIN: Hist = Hist::new();
+/// External-writes reconcile lag: from an external commit being written to the derived tables of
+/// its documents being up to date (the reconcile batch that covers it has committed).
+pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 39;
+const N_COUNTERS: usize = 46;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -322,9 +325,25 @@ pub enum Counter {
     MutationReplayDeniedGate = 37,
     /// Idempotent replay rejected because the mutation is `{ custom }` (`access::REPLAY_CUSTOM`).
     MutationReplayDeniedCustom = 38,
+    /// Documents the external-writes reconciler brought up to date (`extreconcile.rs`).
+    ExtReconciledDocs = 39,
+    /// Of those, documents whose vector was invalid (the vector row was removed, the rest synced).
+    ExtReconcileInvalidDocs = 40,
+    /// Reconcile batches committed (one transaction, up to 100 documents).
+    ExtReconcileBatches = 41,
+    /// Table-level rebuilds (a coarse or global external change, or a gap in the commit history).
+    ExtReconcileResyncs = 42,
+    /// Reconcile passes that failed and will be retried.
+    ExtReconcileErrors = 43,
+    /// Times the reconciler found it had been away longer than the commit history it can read and
+    /// rebuilt every table that declares an index, a search or a vector.
+    ExtReconcileGaps = 44,
+    /// Documents set aside after repeated failures that did not classify them as invalid
+    /// (`ext_reconcile_skipped`). Their derived entries are left as they were.
+    ExtReconcileQuarantined = 45,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::MutationReplayDeniedCustom as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtReconcileQuarantined as usize == N_COUNTERS - 1);
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -365,6 +384,13 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "mutation_replayed",
     "mutation_replay_denied_gate",
     "mutation_replay_denied_custom",
+    "ext_reconciled_docs",
+    "ext_reconcile_invalid_docs",
+    "ext_reconcile_batches",
+    "ext_reconcile_resyncs",
+    "ext_reconcile_errors",
+    "ext_reconcile_gaps",
+    "ext_reconcile_quarantined",
 ];
 
 pub fn bump(counter: Counter, n: u64) {
@@ -436,6 +462,7 @@ pub fn snapshot(extra: Value) -> Value {
         "mutation_total": MUTATION_TOTAL.snapshot(),
         "delivery": DELIVERY.snapshot(),
         "drain": DRAIN.snapshot(),
+        "ext_reconcile_lag": EXT_RECONCILE_LAG.snapshot(),
         "counters": counters,
         "cpu": crate::cpu::snapshot(),
         "tenants": crate::tenants::snapshot(TENANTS_IN_SNAPSHOT),
@@ -465,6 +492,7 @@ pub fn reset() {
     ISOLATE_NEW.reset();
     JOB_LANE_WAIT.reset();
     DRAIN.reset();
+    EXT_RECONCILE_LAG.reset();
     for (_, h) in SEQ_PARTS {
         h.reset();
     }

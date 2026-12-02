@@ -360,6 +360,38 @@ pub async fn sync_document(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Result<(), Fail> {
+    sync_inner(tx, session, table, id, tenant, before, after, false)
+        .await
+        .map(|_| ())
+}
+
+/// A full sync (no `before`) of a document the engine did not write, for the external-writes
+/// reconciler: an invalid vector (wrong dimension, not numbers, missing) is not an error. Its row
+/// in `vectors` is deleted instead, so no stale entry stays, and the field comes back in the list
+/// so the caller can count it. Everything else is written as in `sync_document`.
+pub async fn sync_document_lenient(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &mut Session,
+    table: &str,
+    id: &str,
+    tenant: &str,
+    after: Option<&Value>,
+) -> Result<Vec<String>, Fail> {
+    sync_inner(tx, session, table, id, tenant, None, after, true).await
+}
+
+/// `lenient`: see `sync_document_lenient`. Returns the vector fields that were invalid.
+#[allow(clippy::too_many_arguments)]
+async fn sync_inner(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &mut Session,
+    table: &str,
+    id: &str,
+    tenant: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    lenient: bool,
+) -> Result<Vec<String>, Fail> {
     crate::indexes::sync_document(tx, session, table, id, after).await?;
     let (searches, vectors, vector_type) = {
         let registry = session
@@ -408,6 +440,7 @@ pub async fn sync_document(
             }
         }
     }
+    let mut invalid = Vec::new();
     for (field, dimension, filters) in vectors {
         let Some(doc) = after else {
             delete_vector(tx, session, table, id, &field).await?;
@@ -415,7 +448,15 @@ pub async fn sync_document(
         };
         // Always validated, as before: a document with an invalid vector is not written even if
         // the patch does not touch that field.
-        let vector = require_vector(doc, &field, dimension, vector_type)?;
+        let vector = match require_vector(doc, &field, dimension, vector_type) {
+            Ok(vector) => vector,
+            Err(Fail::User(_)) if lenient => {
+                delete_vector(tx, session, table, id, &field).await?;
+                invalid.push(field);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let same = before.is_some_and(|old| old.get(&field) == doc.get(&field));
         let filter = filter_projection(doc, &filters);
         match plan_sync(before, doc, same, &filters) {
@@ -438,7 +479,7 @@ pub async fn sync_document(
             }
         }
     }
-    Ok(())
+    Ok(invalid)
 }
 
 /// `UPDATE {rows} SET filter` for one row. `false` if the row was not there (then the caller
