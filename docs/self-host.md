@@ -68,24 +68,26 @@ ghcr.io/vitral-dev/vitral:0.1.0` prints it.
 
 **Verify it before you run it.** The image is signed without a key: the signature comes from the
 publish workflow's GitHub identity, so there is nothing to download or trust but that identity. You
-need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x or later:
+need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x or later (the
+signature uses the new bundle format, which cosign 2.x cannot verify):
 
 ```bash
 cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
-  --certificate-identity-regexp '^https://github.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 The build provenance, which says which commit and workflow built the image, is attested too. With the
-[GitHub CLI](https://cli.github.com/):
+[GitHub CLI](https://cli.github.com/) (`gh attestation verify` needs an authenticated `gh`: run
+`gh auth login` first):
 
 ```bash
 gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:<digest> --repo vitral-dev/vitral
 ```
 
 The image is **linux/amd64 only** for now. On Apple Silicon and other arm64 hosts Docker runs it
-under emulation, which is slower; or build it from source with the `Dockerfile`
-(`docker build -t vitral .`).
+under emulation, which may be slow or unreliable; building from source with the `Dockerfile`
+(`docker build -t vitral .`) is recommended.
 
 The image ships without scenes: mount your scenes directory read-only at `/app/scenes`. It needs a
 Postgres 17 with pgvector (see [Your own Postgres](operations/deployment.md#your-own-postgres-and-container-platform)).
@@ -106,7 +108,9 @@ curl -fsS http://127.0.0.1:8787/health
 
 To run the complete deployment (Postgres, engine and console) with the published image, set
 `VITRAL_IMAGE` for `deploy/docker-compose.yml` and start it without building. You can also put
-`VITRAL_IMAGE` in `deploy/.env`:
+`VITRAL_IMAGE` in `deploy/.env`. Your checkout (`deploy/`, `ui/`) should be at the same tag as the
+image you deploy (`git checkout v0.1.0` for the image of release `0.1.0`), because the Compose file and
+the console come from the checkout and the engine from the image:
 
 ```bash
 cp deploy/.env.example deploy/.env   # and fill in the secrets
@@ -118,7 +122,10 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-bu
 `--no-build` makes Compose pull the engine image instead of building it. It applies to every
 service, so the first command builds the console image (from `ui/`, with Bun only) beforehand; skip
 it if you already built the console. Without `VITRAL_IMAGE`, the same file builds the engine from the
-`Dockerfile`, as before.
+`Dockerfile`, as before. Do not run `scripts/console-compose-smoke.sh deploy` with `VITRAL_IMAGE` set
+unless you also set `SMOKE_BUILD=0`: the script passes `--build` by default, which would build the
+engine from source and tag your build with the name of the published image (and fail for a digest
+reference).
 
 ## Without Rust: the engine in Docker
 

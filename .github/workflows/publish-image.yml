@@ -14,11 +14,18 @@ name: Publish image
 # linux/amd64 only. arm64 on these amd64 runners needs QEMU and compiling the engine and V8 under
 # emulation takes hours; arm64 is left until a native arm64 runner is available.
 #
-# Order of the job: build and push, start the pushed image against a real Postgres (the same smoke
-# test as image.yml), sign, attest. Signing is keyless: cosign uses this workflow's OIDC identity
-# (GitHub's token service and Sigstore), so there are no signing secrets and no private key. The
-# signature and the build provenance attach to the image digest, never to a tag. Verify commands are
-# in docs/self-host.md and in each run's summary.
+# Order of the job: build and push by digest only (no tag yet), start the pushed digest against a
+# real Postgres (the same smoke test as image.yml), sign, attest, verify the signature and the
+# attestation with the commands the docs give to users, and only then apply the version tags. The
+# tags appear only after the smoke test, the signature and the attestation have all passed. Signing is
+# keyless: cosign uses this workflow's OIDC identity (GitHub's token service and Sigstore), so there
+# are no signing secrets and no private key. The signature and the build provenance attach to the
+# image digest, never to a tag. Verify commands are in docs/self-host.md and in each run's summary.
+#
+# Third-party actions are pinned by full commit SHA (the version is in the comment beside each one).
+# A tag such as @v4 can be moved by whoever controls that repository, and this job holds
+# `packages: write` and `id-token: write`: a moved tag would run someone else's code with the power to
+# publish and sign images as this workflow. Update the pins by hand, reviewing the diff.
 #
 # All jobs run on GitHub-hosted ubuntu-latest. Do not add self-hosted runners: on a public
 # repository, pull requests from forks would execute untrusted code on our servers. Do not add
@@ -38,8 +45,8 @@ permissions:
 
 jobs:
   publish:
-    # A manual run from a branch does nothing.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A manual run from a branch does nothing, and neither does a fork.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'vitral-dev/vitral'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -51,7 +58,7 @@ jobs:
       IMAGE_NAME: ghcr.io/vitral-dev/vitral
       SMOKE: vitral-publish-smoke-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -77,9 +84,9 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -87,9 +94,9 @@ jobs:
 
       - name: Tags and labels
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/vitral-dev/vitral
+          images: ${{ env.IMAGE_NAME }}
           flavor: |
             latest=false
           tags: |
@@ -104,18 +111,17 @@ jobs:
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      # Provenance and SBOM attestations from BuildKit are off: the provenance is attested
-      # separately below, against the digest of the image index.
-      - name: Build and push (linux/amd64)
+      # Pushed by digest only: no tag exists until the last step. Provenance and SBOM attestations
+      # from BuildKit are off: the provenance is attested separately below, against the image digest.
+      - name: Build and push by digest (linux/amd64)
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: true
+          outputs: type=image,name=ghcr.io/vitral-dev/vitral,push-by-digest=true,name-canonical=true,push=true
           build-args: |
             CARGO_BUILD_JOBS=4
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           sbom: false
@@ -173,7 +179,7 @@ jobs:
           docker rm -f -v "$SMOKE-engine" "$SMOKE-pg" 2>/dev/null || true
           docker network rm "$SMOKE" 2>/dev/null || true
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless: the signing certificate is issued to this workflow's OIDC identity. By digest only.
       - name: Sign the image (keyless)
@@ -182,11 +188,45 @@ jobs:
         run: cosign sign --yes "$IMAGE_NAME@$DIGEST"
 
       - name: Attest the build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/vitral-dev/vitral
+          subject-name: ${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+      # Run what the docs tell users to run, against the digest, before any tag exists.
+      - name: Verify the signature and the attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cosign verify "$IMAGE_NAME@$DIGEST" \
+            --certificate-identity-regexp "^https://github\.com/${REPO}/\.github/workflows/publish-image\.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$REPO"
+
+      # Last: the tags. One -t per line of the metadata `tags` output (version and sha-short).
+      - name: Apply the tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::The metadata step returned no tags."
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}" "$IMAGE_NAME@$DIGEST"
+          tagged=$(docker buildx imagetools inspect "$IMAGE_NAME:$VERSION" --format '{{.Manifest.Digest}}')
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "::error::$IMAGE_NAME:$VERSION points at '$tagged', not at the signed digest $DIGEST."
+            exit 1
+          fi
 
       - name: Summary
         env:
@@ -217,7 +257,7 @@ jobs:
             echo
             echo "$FENCE"
             echo "cosign verify $IMAGE_NAME@$DIGEST \\"
-            echo "  --certificate-identity-regexp '^https://github.com/$REPO/\\.github/workflows/publish-image\\.yml@refs/tags/v' \\"
+            echo "  --certificate-identity-regexp '^https://github\\.com/$REPO/\\.github/workflows/publish-image\\.yml@refs/tags/v' \\"
             echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
             echo "$FENCE"
             echo
