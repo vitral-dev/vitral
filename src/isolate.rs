@@ -293,7 +293,7 @@ fn take_engine_fault() -> bool {
     ENGINE_FAULT.with(|slot| slot.replace(false))
 }
 
-fn ensure_platform() {
+pub(crate) fn ensure_platform() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // This crate's cfg(test) does not recompile deno_core, so the public signature takes one argument.
@@ -504,22 +504,13 @@ fn new_runtime(rt: &tokio::runtime::Runtime) -> Fresh {
     fresh
 }
 
-fn new_runtime_inner(rt: &tokio::runtime::Runtime) -> Fresh {
-    let _guard = rt.enter();
-    let heap = crate::limits::env_usize(
-        "VITRAL_ISOLATE_HEAP_MB",
-        crate::limits::ISOLATE_HEAP_MAX_BYTES >> 20,
-    ) << 20;
-    let mut runtime = JsRuntime::new(RuntimeOptions {
-        extensions: vec![vitral_ext::init()],
-        create_params: Some(deno_core::v8::CreateParams::default().heap_limits(0, heap)),
-        ..Default::default()
-    });
+/// Near-heap-limit policy shared by the isolate tiers: stops the execution and gives V8 headroom
+/// to unwind it; the isolate is discarded afterwards. Returns the flag that says the cap was hit.
+pub(crate) fn guard_heap(runtime: &mut JsRuntime, heap: usize) -> Arc<AtomicBool> {
     let out_of_memory = Arc::new(AtomicBool::new(false));
     let flag = out_of_memory.clone();
     let handle = runtime.v8_isolate().thread_safe_handle();
     runtime.add_near_heap_limit_callback(move |current, _initial| {
-        // Stops execution and gives V8 headroom to unwind it; the isolate is discarded afterwards.
         // The first time it gives headroom (up to 2× the cap); if V8 calls again before stopping,
         // it grows gradually and never exceeds 8× the configured cap.
         let first = !flag.swap(true, Ordering::SeqCst);
@@ -533,6 +524,21 @@ fn new_runtime_inner(rt: &tokio::runtime::Runtime) -> Fresh {
             .min(heap.saturating_mul(8))
             .max(current.saturating_add(1))
     });
+    out_of_memory
+}
+
+fn new_runtime_inner(rt: &tokio::runtime::Runtime) -> Fresh {
+    let _guard = rt.enter();
+    let heap = crate::limits::env_usize(
+        "VITRAL_ISOLATE_HEAP_MB",
+        crate::limits::ISOLATE_HEAP_MAX_BYTES >> 20,
+    ) << 20;
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+        extensions: vec![vitral_ext::init()],
+        create_params: Some(deno_core::v8::CreateParams::default().heap_limits(0, heap)),
+        ..Default::default()
+    });
+    let out_of_memory = guard_heap(&mut runtime, heap);
     runtime
         .execute_script("vitral-ban.js", BAN_JS)
         .expect("isolate bans");
@@ -848,7 +854,7 @@ fn set_bridge(active: Option<Active>) {
     BRIDGE.with(|slot| *slot.borrow_mut() = active);
 }
 
-fn clean_js_error(message: &str) -> String {
+pub(crate) fn clean_js_error(message: &str) -> String {
     let mut lines = Vec::new();
     for line in message.lines() {
         let trimmed = line.trim();
