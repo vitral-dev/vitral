@@ -14,15 +14,12 @@ use serde_json::Value;
 use super::frame::FrameError;
 use super::worker::{NodeError, NodeHost, Op};
 use crate::isolate::{BUSY, CallFail, TIMED_OUT};
-use crate::logs::{Level, MAX_LINE_BYTES, Sink};
+use crate::logs::{Level, Sink};
 
 /// Runs mutation step `n` of the invocation. `actions::run_node` supplies it, so the step key,
 /// the replayed effect and the tenant's permits are the ones `actions::run` uses.
 pub type MutationStep<'a> =
     Box<dyn Fn(i64, String, Value) -> BoxFuture<'a, Result<Value, String>> + Send + Sync + 'a>;
-
-/// How much of a log line is handed to the sink, which cuts it to `MAX_LINE_BYTES`.
-const LOG_KEEP_BYTES: usize = 4 * MAX_LINE_BYTES;
 
 pub struct ActionHost<'a> {
     mutation: MutationStep<'a>,
@@ -95,17 +92,13 @@ impl NodeHost for ActionHost<'_> {
 
     fn log(&self, level: &str, message: &str) {
         let Some(sink) = &self.logs else { return };
-        // The sink cuts a line at its size limit, after masking the variables' values in all of
-        // it. A line can be megabytes long, so keep a few times the limit: enough around the cut
-        // for a value that straddles it to be masked. The sink also drops what exceeds the call's
-        // caps. An unknown level is a plain log line.
-        let mut end = message.len().min(LOG_KEEP_BYTES);
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
+        // The whole line goes to the sink: it masks the variables' values in all of it and only
+        // then cuts. Cutting first could split a value, and masking shortens the text, so no
+        // window around the cut is safe. A frame is at most 16 MiB, which bounds the cost. The
+        // sink also drops what exceeds the call's caps. An unknown level is a plain log line.
         sink.push(
             Level::parse(level).unwrap_or(Level::Log),
-            message[..end].to_string(),
+            message.to_string(),
         );
     }
 }
@@ -178,8 +171,8 @@ mod tests {
         h.log("warn", "careful");
         h.log("trace", "unknown levels are plain log lines");
         h.log("log", &"x".repeat(crate::logs::MAX_LINE_BYTES * 2));
-        // Far over what is kept, and made of multi-byte characters so the cut has to find a boundary.
-        h.log("log", &"ñ".repeat(LOG_KEEP_BYTES));
+        // Far over the limit, and made of multi-byte characters so the cut has to find a boundary.
+        h.log("log", &"ñ".repeat(crate::logs::MAX_LINE_BYTES * 4));
         let lines = sink.take();
         assert_eq!(lines[0].level, Level::Warn);
         assert_eq!(lines[1].level, Level::Log);
@@ -189,6 +182,38 @@ mod tests {
         assert!(lines[2].text.ends_with('…'));
         assert!(lines[3].text.len() <= crate::logs::MAX_LINE_BYTES + '…'.len_utf8());
         assert!(lines[3].text.starts_with('ñ') && lines[3].text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_value_longer_than_the_line_limit_is_masked_whole_however_often_it_is_logged() {
+        use crate::envvars::{Snapshot, compose, install_redaction};
+        use std::collections::BTreeMap;
+        // Over the line limit, so a cut before masking would leave part of it in clear. Unique to
+        // this test: the redaction list is shared by the whole process.
+        let secret = "q7Zk".repeat(1500);
+        let owner = u64::MAX - 4;
+        let snapshot: Snapshot = compose(
+            BTreeMap::new(),
+            BTreeMap::from([("NODE_HOST_LOG_TEST".to_string(), secret.clone())]),
+            1,
+        );
+        install_redaction(owner, Some(Arc::new(snapshot)));
+        let sink = Arc::new(Sink::default());
+        let seen = Mutex::new(Vec::new());
+        let h = host(&seen, |_| Ok(Value::Null), Some(sink.clone()));
+        h.log("log", &secret.repeat(3));
+        h.log("log", &format!("a {secret} b {secret} c {secret}"));
+        let lines = sink.take();
+        install_redaction(owner, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "[redacted][redacted][redacted]");
+        assert_eq!(lines[1].text, "a [redacted] b [redacted] c [redacted]");
+        for line in &lines {
+            assert!(
+                !line.text.contains(&secret[..64]),
+                "part of the value was stored"
+            );
+        }
     }
 
     #[test]
