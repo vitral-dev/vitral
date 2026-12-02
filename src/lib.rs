@@ -35,6 +35,7 @@ pub mod db;
 pub mod direct;
 pub mod envvars;
 pub mod exec;
+pub mod extreconcile;
 pub mod extwrites;
 pub mod files;
 pub mod harness;

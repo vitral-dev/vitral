@@ -1,6 +1,38 @@
 // Scene for tests/it/external_writes.rs: live queries over rows that are written straight to Postgres.
 index("orders", "by_tenant_status", ["tenantId", "status"]);
 
+// Derived structures for tests/it/external_writes_reconcile.rs: an index and a text search.
+index("items", "by_tenant_kind", ["tenantId", "kind"]);
+searchIndex("items", "title");
+
+mutation("putItem", {
+  access: { public: "fixture: external writes (external_writes_reconcile.rs)" },
+  args: { id: v.string(), tenantId: v.string(), kind: v.string(), title: v.string() },
+  handler: async (ctx, args) => {
+    await ctx.db.insert("items", { id: args.id, tenantId: args.tenantId, kind: args.kind, title: args.title });
+    return null;
+  },
+});
+
+query("itemsByKind", {
+  access: { public: "fixture: external writes (external_writes_reconcile.rs)" },
+  args: { tenantId: v.string(), kind: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("items")
+      .withIndex("by_tenant_kind", (q) => q.eq("tenantId", args.tenantId).eq("kind", args.kind))
+      .list();
+  },
+});
+
+query("searchItems", {
+  access: { public: "fixture: external writes (external_writes_reconcile.rs)" },
+  args: { tenantId: v.string(), text: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db.search("items", { tenantId: args.tenantId, field: "title", text: args.text });
+  },
+});
+
 mutation("put", {
   access: { public: "fixture: external writes (external_writes.rs)" },
   args: { table: v.string(), id: v.string(), tenantId: v.string(), n: v.number() },

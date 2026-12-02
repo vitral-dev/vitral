@@ -431,6 +431,15 @@ impl Engine {
             engine.kick.clone(),
             engine.cancel.subscribe(),
         );
+        // Only with the external-writes feature on: rebuilds the index, search and vector entries
+        // of rows written straight to Postgres.
+        crate::extreconcile::spawn(
+            engine.pool.clone(),
+            engine.registry.clone(),
+            engine.kick.clone(),
+            &ext,
+            engine.cancel.subscribe(),
+        );
         spawn_listener(engine.clone());
         spawn_env_watch(engine.clone());
         spawn_sweeper(engine.clone());

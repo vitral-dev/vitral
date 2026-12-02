@@ -10,6 +10,9 @@
 //! `commits` row (`origin = 'ext'`). Numbering, fan-out, `catch_up` and optimistic validation then
 //! treat it like any other commit, and it rolls back together with the data.
 //!
+//! Derived data (`index_entries`, `search_index`, `vectors`) is not touched by a raw write; the
+//! engine's reconciler (`extreconcile.rs`) rebuilds it from the current rows afterwards.
+//!
 //! The objects live in the engine's own schema and are created by [`ensure`] at boot, only when
 //! the feature is on. When it is off, [`ensure`] removes them if a previous run left them.
 
@@ -230,6 +233,13 @@ create unlogged table if not exists ext_pending (
 create index if not exists ext_pending_xid on ext_pending (xid);
 create unlogged table if not exists ext_mark (xid xid8 not null default pg_current_xact_id());
 create index if not exists ext_mark_xid on ext_mark (xid);
+-- Where the reconciler (`extreconcile.rs`) got to: the last `commits.num` it handled. A logged
+-- table, so a crash does not send it back to the start.
+create table if not exists ext_reconcile_state (
+  id boolean primary key default true check (id),
+  cursor bigint not null default 0,
+  scanned_at timestamptz not null default now()
+);
 "#;
 
 /// FNV-1a over the UTF-8 bytes, as a signed 32-bit integer: the same value as
@@ -633,10 +643,15 @@ pub async fn ensure_with(
     // leaves the capture as it is: it says nothing about the key.
     match probe_job(pool, rust_key).await {
         Ok(()) => Ok(()),
-        Err(JobError::Key(msg)) => {
-            let _ = run_locked(pool, &Job::Remove, rust_key).await;
-            Err(format!("{msg} (the capture objects were removed)"))
-        }
+        Err(JobError::Key(msg)) => match run_locked(pool, &Job::Remove, rust_key).await {
+            Ok(()) => Err(format!("{msg} (the capture objects were removed)")),
+            // The capture is still installed, on mismatched locks: say so.
+            Err(fail) => Err(format!(
+                "{msg} (removing the capture objects failed: {}; the triggers are still installed: \
+                 drop the `vitral_ext_*` triggers and functions as their owner)",
+                fail.msg
+            )),
+        },
         Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
     }
 }
