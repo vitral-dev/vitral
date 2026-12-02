@@ -158,7 +158,6 @@ async function deploy(root: string, url: string): Promise<{ code: number; out: s
 let server: TestServer;
 let root: string;
 let key: TestKey;
-const clients: VitralClient[] = [];
 
 beforeAll(async () => {
   key = await es256Key("orgs-component-k1");
@@ -175,7 +174,6 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
-  for (const client of clients.splice(0)) client.dispose();
   await server?.stop();
   if (root) rmSync(root, { recursive: true, force: true });
 }, 30_000);
@@ -194,7 +192,6 @@ async function user(sub: string): Promise<OrgsClient> {
   });
   const client = new VitralClient(server.wsUrl);
   client.setAuth(() => token);
-  clients.push(client);
   return createOrgsClient(client);
 }
 
