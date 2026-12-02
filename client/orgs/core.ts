@@ -27,7 +27,11 @@ export const ORGS_FUNCTIONS = Object.freeze({
   audit: "orgs:audit",
 } as const);
 
-/** The `internalAction` the app defines to send the invitation email. */
+/**
+ * The `internalAction` the app defines to send the invitation email when `scenes/orgs/orgs.ts` is
+ * copied into `SCENES_DIR`. Installed as a component (`@vitral-dev/orgs/component`), the app names
+ * its own function instead, bound to the `sendInvitation` hook in `vitral.config.ts`.
+ */
 export const ORGS_SEND_INVITATION = "orgs:sendInvitation";
 
 export type OrgRole = "owner" | "admin" | "member";

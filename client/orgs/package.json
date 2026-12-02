@@ -13,14 +13,29 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./component": {
+      "types": "./component.d.ts",
+      "default": "./component.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "component.js",
+    "component.d.ts",
+    "vitral.component.json",
+    "server.ts",
     "LICENSE",
     "README.md"
   ],
   "peerDependencies": {
+    "@vitral-dev/cli": "*",
     "@vitral-dev/client": "0.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@vitral-dev/cli": {
+      "optional": true
+    }
   }
 }

@@ -13,3 +13,6 @@ No dependencies. React is an optional peer (only for `./react`). Usage and the p
 
 Inside this repo the sources are consumed directly. `scripts/sdk/pack.sh` builds `dist/` (ESM and
 `.d.ts`) and checks the tarball from outside the repo; see [scripts/sdk/README.md](../scripts/sdk/README.md).
+
+`bun test` here also runs the orgs component tests (`client/orgs/test/component*.test.ts`), which
+import the CLI's sources: install `cli/` first with `(cd cli && bun install --frozen-lockfile)`.

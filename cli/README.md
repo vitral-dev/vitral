@@ -301,7 +301,7 @@ with your package manager and one line in `vitral.config.ts` at the project root
 import { defineProject } from "@vitral-dev/cli/config";
 import orgs from "@vitral-dev/orgs/component";
 
-export default defineProject({ components: [orgs()] });
+export default defineProject({ components: [orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })] });
 ```
 
 The config is optional: without it, `deploy`, `dev` and `codegen` send the app unit alone, byte
@@ -401,7 +401,7 @@ environment variable the component reads at run time, never as an option.
    [Bundling](#bundling): relative imports only, an IIFE, no source maps), with
    `__VITRAL_OPTIONS__` replaced by its options, errors prefixed with `component "<name>":`;
 4. sends it as `{"name": "<name>", "js": "<bundle>", "manifest": {…the manifest as read…}}`, plus
-   `"options": {…}` when the project passed any (a component installed as `orgs()` has no
+   `"options": {…}` when the project passed any (a component installed as `members()` has no
    `options` key, so its unit is exactly as before).
 
 The app unit is last and never has a manifest or options:

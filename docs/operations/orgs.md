@@ -6,6 +6,9 @@ Every write and its audit row land in the same mutation, so they commit together
 
 ## Adopting it
 
+These steps copy the file into `SCENES_DIR`. With an engine in push mode you can install it as a
+component instead (below, "Installing as a component").
+
 1. Copy `scenes/orgs/orgs.ts` into the deployment's `SCENES_DIR`.
 2. Remove `scenes/members.ts` if it was there. `orgs.ts` replaces it and refuses to load next to it
    (`orgs.ts replaces members.ts: remove members.ts from the deployment`). With both loaded, any org
@@ -25,6 +28,55 @@ prefix `orgs*` / `ORGS_*`, and the function names `orgs:<verb>`. Those three tab
 
 Bridge mode (an app whose org data lives elsewhere and is copied into `members`, for example with
 `syncMembers`) does not deploy `orgs.ts`.
+
+## Installing as a component
+
+With the developer CLI and an engine in push mode, install the scene as a package instead of
+copying it. The hook is then an app function you name in the config, for example
+`mail:sendInvitation`, instead of an `orgs:sendInvitation` you register:
+
+```ts
+// vitral.config.ts
+import { defineProject } from "@vitral-dev/cli/config";
+import orgs from "@vitral-dev/orgs/component";
+
+export default defineProject({ components: [orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })] });
+```
+
+```ts
+// scenes/mail.ts: the app's. Same args and rules as "The email hook" below.
+internalAction("mail:sendInvitation", {
+  args: {
+    tenantId: v.string(), invitationId: v.string(), token: v.string(), email: v.string(),
+    orgName: v.string(), inviterName: v.string(), role: v.string(), expiresAt: v.number(), resend: v.boolean(),
+  },
+  handler: async (ctx, args) => { /* send the email; never log args.token */ },
+});
+```
+
+The package (`@vitral-dev/orgs`, the same one as the client helpers, `client/orgs/`) ships this
+same file as the server entry of its `./component` export, generated from `scenes/orgs/orgs.ts`
+byte for byte, so the functions, tables, rules and errors on this page are the same. It deploys as
+the unit `orgs` (`GET /admin/functions` reports `unit: "orgs"` for the twenty `orgs:<verb>`
+functions). Its manifest (`client/orgs/vitral.component.json`):
+
+- declares the `members` table as `"shared"` (it is outside the `orgs` / `orgs_*` prefix), and no
+  `legacyNames` (every function is `orgs:<verb>`);
+- declares one hook, `sendInvitation`, an `internalAction`, not optional, with the args
+  `{ tenantId, invitationId, token, email, orgName, inviterName, role: string, expiresAt: number,
+  resend: boolean }`. The engine refuses the deploy (`component_load_error`) when
+  `options.hooks.sendInvitation` is missing, or names something that is not an `internalAction`
+  of the app whose `args` accept those fields (see
+  [Options and hooks](admin.md#options-and-hooks));
+- lists `conflicts: ["members"]`: it replaces `@vitral-dev/members`, and the two cannot be
+  installed together.
+
+The CLI inlines the install options in the component's bundle as `__VITRAL_OPTIONS__`; the scene
+schedules the invitation job with `__VITRAL_OPTIONS__.hooks.sendInvitation` when it is set, and with
+`orgs:sendInvitation` otherwise (a copy in `SCENES_DIR` has no such constant). Do not also keep a
+copy of `orgs.ts` or `members.ts` in your scenes, and do not register `orgs:sendInvitation` there:
+the app may not declare anything in the component's namespace or its `members` table. Copying the
+file into `SCENES_DIR` keeps working (`dir` mode has no components).
 
 ## Model
 
@@ -58,7 +110,7 @@ highest token. Other scenes keep using `requireMember`; in an org deployment dec
 | `mutation orgs:removeMember { tenantId, userId }` | `"admin"` | Only an owner removes an owner; last owner. For yourself use `leave`. | `member.removed { userId, role }` |
 | `mutation orgs:leave { tenantId }` | `"member"` | A user only. The last owner cannot leave. | `member.left { role }` |
 | `mutation orgs:transferOwnership { tenantId, userId }` | `{ role: ["owner"] }` | The target becomes owner and the caller admin, in one mutation (the project key only promotes). | two `member.role_changed { …, transfer: true }` |
-| `mutation orgs:invite { tenantId, email, role }` | `"admin"` | Only an owner invites an owner. Fails if a member has that email or a live invitation for it is pending (a pending one past its time becomes `expired`). At most 100 live pending. Schedules `orgs:sendInvitation`. | `member.invited { email, role }` |
+| `mutation orgs:invite { tenantId, email, role }` | `"admin"` | Only an owner invites an owner. Fails if a member has that email or a live invitation for it is pending (a pending one past its time becomes `expired`). At most 100 live pending. Schedules `orgs:sendInvitation` (as a component, the bound hook). | `member.invited { email, role }` |
 | `query orgs:invitations { tenantId }` | `"admin"` | Pending invitations, without the hash, with `expiresAt` | — |
 | `mutation orgs:resendInvitation { tenantId, invitationId }` | `"admin"` | Only an owner resends an owner invitation. New token and new expiry: the old link dies. At most 5 sends. | `member.invited { email, role, resend: true }` |
 | `mutation orgs:revokeInvitation { tenantId, invitationId }` | `"admin"` | pending → `revoked` | `invitation.cancelled { email }` |
@@ -68,7 +120,7 @@ highest token. Other scenes keep using `requireMember`; in an org deployment dec
 | `query orgs:myInvitations {}` | `"user"` | Pending invitations for my verified email, in any org, with the org name (an onboarding banner, and declining). | — |
 | `query orgs:audit { tenantId, numItems?, cursor? }` | `"admin"` | Newest first, paginated. | — |
 
-`orgs:sendInvitation` is the app's. `orgs:delete` and `orgs:transferOwnership` check `owner` in the
+`orgs:sendInvitation` (or, as a component, the function bound to the hook) is the app's. `orgs:delete` and `orgs:transferOwnership` check `owner` in the
 gate; the others that write need `admin` or `owner`.
 
 ### Permission matrix
@@ -101,7 +153,7 @@ org without an owner (a repair path, as in `members.ts`). A key scoped to the or
   and compares it with `timingSafeEqual`. A public HMAC key is enough: the input is 160 random bits;
   the key only separates domains.
 - No query, audit row or log returns the token or its hash. The token travels only in the args of
-  the `orgs:sendInvitation` job (`jobs.args`), the same way native auth handles email codes. `jobs`
+  the invitation job (`jobs.args`; `orgs:sendInvitation`, or the bound hook as a component), the same way native auth handles email codes. `jobs`
   is not visible to SQL readers or the Data Browser. It stays there until job retention
   (`VITRAL_JOB_RETENTION_DAYS`, 7 days).
 - TTL 48 hours (`ORGS_INVITE_TTL_MS`). A query cannot read the clock: previews return `expiresAt`
@@ -121,7 +173,9 @@ org without an owner (a repair path, as in `members.ts`). A key scoped to the or
 `orgs:invite` and `orgs:resendInvitation` call
 `ctx.scheduler.runAt(ctx.now(), "orgs:sendInvitation", args, { idempotencyKey: "orgs:invite:<id>:<sends>" })`
 with `args = { tenantId, invitationId, token, email, orgName, inviterName, role, expiresAt, resend }`
-(`inviterName` is `""` when unknown). The job is inserted in the same transaction: if the hook is
+(`inviterName` is `""` when unknown). Installed as a component, the name is the app function bound
+to the `sendInvitation` hook instead (`mail:sendInvitation` above), with the same args and
+idempotency key. The job is inserted in the same transaction: if the hook is
 missing or its `args` validator rejects these fields, the invite fails and writes nothing. The app
 builds the link `${APP_URL}/invitation/${tenantId}/${invitationId}#${token}`: the token goes in the
 fragment, so it never reaches the app server's logs or a `Referer`. The hook must not log it.
@@ -184,3 +238,8 @@ matrix with users, scoped and project keys, an outsider and an anonymous `httpAc
 concurrency; last owner; live `orgs:mine` and `orgs:get`; limits; a native user who refreshes and
 then accepts; a `data:write` key and the admin token get 403 `protected_table` on every write to
 the org tables (a forged owner invitation does not land). `tests/it/access_lint.rs` and `tests/it/access_repo.rs` load the org deployment in `enforce`.
+The component: `client/orgs/test/component.test.ts` (no engine: the generated entry, the manifest
+against the scene, the job name with and without options) and
+`client/orgs/test/component.integration.test.ts` (`vitral deploy` to a push-mode engine: the hook
+bound, the job scheduled under the bound name, and the deploy refused without that function or
+next to the members component).

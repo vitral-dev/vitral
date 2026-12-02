@@ -11,6 +11,9 @@
 # `vitral.config.ts`, again up to the HTTP call. Last, the members component
 # (components/members, `@vitral-dev/members`): its generated server entry, `npm pack`, and the same
 # consumer installs it through `vitral.config.ts` (tsc over its types, a bundle up to the HTTP call).
+# The orgs component ships inside `@vitral-dev/orgs` (client/orgs, its `./component` entry): its
+# generated server entry is checked in that tarball, and the CLI consumer installs it the same way
+# with its `sendInvitation` hook bound.
 # Publishes nothing: the packages stay `private: true` and `0.0.0` (npm refuses to publish them).
 # The consumers install react, typescript, @types and esbuild from the npm registry at pinned
 # versions.
@@ -48,6 +51,8 @@ done
 (cd "$repo/$cli" && bun install --frozen-lockfile && bun run build)
 # The members component's server entry: a generated copy of scenes/members.ts (gitignored).
 bun "$repo/$members/build.ts"
+# The orgs component's server entry (in client/orgs): a generated copy of scenes/orgs/orgs.ts.
+bun "$repo/client/orgs/build-component.ts"
 
 mkdir -p "$out"
 tarballs=()
@@ -57,11 +62,24 @@ for dir in "${packages[@]}"; do
   listing=$(tar -tzf "$tgz")
   # dist, license and manifest only: not sources, tests or fixtures.
   bad=$(grep -v '\.d\.ts$' <<<"$listing" | grep -E '\.test\.|/test/|\.tsx?$' || true)
+  # @vitral-dev/orgs also carries the orgs component, whose server entry is a scene (checked below).
+  [ "$dir" != client/orgs ] || bad=$(grep -vx 'package/server.ts' <<<"$bad" || true)
   [ -z "$bad" ] || { echo "$file ships sources or tests:" >&2; echo "$bad" >&2; exit 1; }
   grep -qx 'package/LICENSE' <<<"$listing" || { echo "$file: no LICENSE" >&2; exit 1; }
   echo "packed $dir -> $tgz ($(wc -l <<<"$listing") files)"
   tarballs+=("$tgz")
+  [ "$dir" != client ] || client_tgz=$tgz
+  [ "$dir" != client/orgs ] || orgs_tgz=$tgz
 done
+
+# The orgs component inside @vitral-dev/orgs: its descriptor, types, manifest and generated entry,
+# which is scenes/orgs/orgs.ts byte for byte.
+listing=$(tar -tzf "$orgs_tgz")
+for f in component.js component.d.ts vitral.component.json server.ts; do
+  grep -qx "package/$f" <<<"$listing" || { echo "$orgs_tgz: no $f (the orgs component)" >&2; exit 1; }
+done
+tar -xzOf "$orgs_tgz" package/server.ts | cmp -s - "$repo/scenes/orgs/orgs.ts" ||
+  { echo "$orgs_tgz: server.ts is not scenes/orgs/orgs.ts" >&2; exit 1; }
 
 consumer="$work/consumer"
 mkdir -p "$consumer"
@@ -113,7 +131,8 @@ printf 'export const TABLE = "notes";\n' >"$cli_consumer/scenes/lib/tables.ts"
 printf 'import { TABLE } from "./lib/tables.ts";\ndefineTable(TABLE, { text: v.string() });\n' >"$cli_consumer/scenes/notes.ts"
 (
   cd "$cli_consumer"
-  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error "$cli_tgz" "$members_tgz" typescript@5.9.3
+  npm install --no-audit --no-fund --ignore-scripts --no-package-lock --loglevel=error \
+    "$cli_tgz" "$members_tgz" "$client_tgz" "$orgs_tgz" typescript@5.9.3
   help=$(./node_modules/.bin/vitral --help)
   grep -q 'vitral <command>' <<<"$help" || { echo "vitral --help failed" >&2; exit 1; }
   [ "$(./node_modules/.bin/vitral --version)" = "0.0.0" ] || { echo "vitral --version is not 0.0.0" >&2; exit 1; }
@@ -226,5 +245,25 @@ TS
     exit 1
   }
   echo "members: @vitral-dev/members type-checks and installs through vitral.config.ts"
+
+  # @vitral-dev/orgs/component from its tarball, the same way, with its hook bound to an app function.
+  cat >orgs-check.ts <<'TS'
+import { defineProject } from "@vitral-dev/cli/config";
+import orgs from "@vitral-dev/orgs/component";
+export default defineProject({ components: [orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })] });
+TS
+  printf '{ "compilerOptions": { "strict": true, "noEmit": true, "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext", "lib": ["ES2022"], "types": [] }, "files": ["orgs-check.ts"] }\n' >tsconfig.orgs.json
+  ./node_modules/.bin/tsc -p tsconfig.orgs.json
+  cp orgs-check.ts vitral.config.ts
+  set +e
+  got=$(VITRAL_ADMIN_TOKEN=pack-check-token-0123456789 ./node_modules/.bin/vitral codegen --url http://127.0.0.1:9 2>&1)
+  code=$?
+  set -e
+  [ "$code" = 1 ] && grep -q 'cannot reach the engine at http://127.0.0.1:9' <<<"$got" || {
+    echo "vitral codegen with @vitral-dev/orgs/component failed (exit $code):" >&2
+    echo "$got" >&2
+    exit 1
+  }
+  echo "orgs: @vitral-dev/orgs/component type-checks and installs through vitral.config.ts"
 )
 echo "tarballs in $out (not published)"
