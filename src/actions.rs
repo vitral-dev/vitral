@@ -149,6 +149,70 @@ pub async fn run(
     }
 }
 
+/// Runs a `"use node"` action on a Node worker (`node::pool`), with the same step keys and
+/// permits as `run`. `unit` and `env_version` say which module and which version of the app's
+/// variables (`env`) the worker must hold.
+///
+/// Failure classes are those of `run`, except that `server busy` is kept as `Busy` when the pool
+/// had no slot in time or when a callback answered it and the action let it through unchanged
+/// (`run` reports the latter as the caller's failure).
+///
+/// The caller must enforce the function's `access` before calling this: nothing here checks it.
+///
+/// Only `ctx.runMutation` is served. `runQuery` and `runAction` answer "not supported yet": an
+/// action does not use the database. A mutation is step `n` with key `<idempotencyKey>:<n>`,
+/// numbered in the order the action made its calls (`node::host`).
+pub async fn run_node(
+    node: &crate::node::pool::NodePool,
+    unit: &crate::node::pool::Artifact,
+    env_version: i64,
+    env: &std::collections::BTreeMap<String, String>,
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+) -> Result<Value, CallFail> {
+    let scope = identity
+        .and_then(|i| i.get("$serverKey"))
+        .and_then(|k| k.get("tenantId"))
+        .and_then(Value::as_str);
+    let limit = if owner.is_none() {
+        crate::limits::HTTP_ACTION_LIMIT
+    } else {
+        ACTION_LIMIT
+    };
+    // Same as the `RunMutation` arm of `run`.
+    let mutation = |n: i64, mname: String, margs: Value| -> futures_util::future::BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let mtenant = crate::tenants::tenant_of(&margs, scope).to_string();
+            match owner {
+                Some(owner) => {
+                    let key = StepKey::new(idempotency_key, n, owner);
+                    step_mutation(pool, isolates, scenes, registry, kick, &key, &mtenant, &mname, &margs).await
+                }
+                None => match crate::quota::permit(&mtenant, crate::quota::Rate::Mutations, Duration::ZERO).await {
+                    Ok(()) => mutate::commit(pool, isolates, scenes, registry, kick, &mname, &margs, identity, None)
+                        .await
+                        .map(|out| out.result)
+                        .map_err(CallFail::into_message),
+                    Err(limited) => Err(limited.message),
+                },
+            }
+        })
+    };
+    let host = crate::node::host::ActionHost::new(Box::new(mutation), crate::logs::current());
+    let deadline = tokio::time::Instant::now() + limit;
+    node.run(unit, env_version, name, args, env, deadline, &host)
+        .await
+        .map_err(|err| host.call_fail(err))
+}
+
 /// Key of a step: `<idempotencyKey>:<n>`. `job` and `step` are also stored in columns
 /// so we can tell, without parsing the key, whether the same job has a later step.
 pub struct StepKey<'a> {
