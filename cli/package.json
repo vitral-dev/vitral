@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "license": "MIT",
-  "description": "Vitral developer CLI: watch, bundle and push scene code to a development engine, and write its types.",
+  "description": "Vitral developer CLI: watch, bundle and push scene code to a development engine, write its types, and inspect a running engine (CLI commands and an MCP server).",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/vitral-dev/vitral.git",
@@ -37,7 +37,9 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "esbuild": "0.28.2"
+    "@modelcontextprotocol/server": "2.4.0",
+    "esbuild": "0.28.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

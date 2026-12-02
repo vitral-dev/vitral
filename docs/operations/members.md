@@ -13,7 +13,7 @@ replaces this scene. The two do not load together. See `docs/operations/orgs.md`
 ## Installing as a component
 
 With the developer CLI and an engine in push mode, install the scene as a package instead of
-copying it:
+copying it (to write your own component, see [components.md](../components.md)):
 
 ```ts
 // vitral.config.ts

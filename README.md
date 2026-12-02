@@ -64,7 +64,8 @@ cd cli && bun install --frozen-lockfile && bun run build
 ```
 
 `vitral deploy` pushes once; `vitral codegen` is a dry run that writes types without applying the
-bundle. See [cli/README.md](cli/README.md).
+bundle. See [cli/README.md](cli/README.md). The same CLI inspects a running engine (`vitral status`,
+`tables`, `data`, `functions`, `logs`, `env`) and serves those tools as an MCP server (`vitral mcp start`).
 
 Without Rust on the host, `docker-compose.dev.yml` builds the engine from this repository and runs it
 with its Postgres, on 127.0.0.1 only. There is no published engine image yet, so there is nothing to
@@ -78,8 +79,8 @@ Each release publishes a signed engine image (linux/amd64 only for now) to GitHu
 
 ```bash
 docker pull ghcr.io/vitral-dev/vitral:0.1.0
-docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # pin the digest in production
-cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+docker pull ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151   # pin the digest in production
+cosign verify ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 \
   --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```

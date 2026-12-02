@@ -26,3 +26,40 @@ command except `env keygen` needs `DATABASE_URL`.
 | `vitral sql readers create <name> [--tenant T]... [--ip CIDR]... [--connections N]` | Create a read-only Postgres login for BI tools (Metabase, Looker Studio, Power BI). It sees one view per `defineTable` table, plus `_documents`, in schema `vitral_read`, only for its tenants, and nothing else. Prints the password once ([sql-read.md](operations/sql-read.md)). |
 | `vitral sql readers list \| revoke <name>` | List readers (`*` = all tenants) or revoke one (it stops seeing rows at once and its role is dropped). |
 | `vitral sql readers allow <name> [--ip CIDR]...` | Networks the SQL door lets this reader in from (none: closed). |
+
+## Developer CLI and MCP server
+
+The table above is the engine's **operations** CLI: the binary that serves, and it talks to the
+database. `cli/` (`@vitral-dev/cli`, see [cli/README.md](../cli/README.md)) is a different program
+that is also called `vitral`. It talks to a running engine over HTTP with the admin token, never
+reads `DATABASE_URL`, and is built from this repository (it is not published to npm). Besides
+`vitral dev`, `vitral deploy` and `vitral codegen` (which push and type your scenes; the
+`vitral codegen <dir>` above boots a whole engine instead) it has one set of tools to inspect an
+engine, offered three ways: as subcommands, as an MCP server (`vitral mcp start`, stdio), and as
+agent skills ([skills/](../skills/README.md)).
+
+| Developer CLI command | Engine request | Credential |
+|---|---|---|
+| `vitral status` | `GET /health`, `GET /admin/functions`, `GET /admin/components` | admin token |
+| `vitral tables [table]` | `GET /admin/data/tables` | admin token |
+| `vitral data <table> [--limit N] [--cursor C]` | `POST /admin/data/tables/{table}/rows` | admin token |
+| `vitral query <table> [--filter col:op[:value]] [--sort col[:dir]] [--count mode]` | `POST …/rows`, `POST …/count` | admin token |
+| `vitral functions` | `GET /admin/functions` | admin token |
+| `vitral run <function> [--args JSON]` | `POST /api/query`, `POST /api/mutation` | server key (`VITRAL_KEY`) and admin token |
+| `vitral logs [--function] [--tenant] [--level] [--since] [--limit]` | `GET /admin/logs` | admin token |
+| `vitral metrics` | `GET /metrics` | metrics token (`VITRAL_METRICS_TOKEN`) |
+| `vitral env list`, `vitral env get <name>`, `vitral env set <name> <value\|->`, `vitral env remove <name>` | `GET /admin/env`, `GET\|PUT\|DELETE /admin/env/{name}` | admin token |
+| `vitral keys list` | `GET /admin/keys` | admin token |
+| `vitral mcp start` | all of the above, as MCP tools | the same |
+
+The vocabulary matches the operations CLI where the admin routes allow it: `vitral logs` takes
+`--function`, `--tenant`, `--level`, `--since` and `--limit` (no `--follow`), and `vitral env unset` is
+an alias of `vitral env remove`. Differences: the developer CLI masks environment values, lists keys
+without their prefix, and has no `keys create` or `keys revoke`.
+
+Safety defaults, the same on every entry point: an engine that is not on this machine (URL host not
+`localhost` or a loopback address) is blocked unless `--dangerously-allow-remote-engine`; on such an
+engine the tools that return application data (`data`, `query`, `run`, `logs`) also need
+`--allow-remote-data`; environment values are masked unless `--reveal-env-values` on a local engine;
+`--disable-tools a,b` turns tools off. Tokens, keys and environment values never appear in output (except with `--reveal-env-values` on a local engine; a value shorter than 8 characters is not scrubbed from results and errors).
+See [cli/README.md](../cli/README.md#safety).
