@@ -33,7 +33,8 @@ Bridge mode (an app whose org data lives elsewhere and is copied into `members`,
 
 With the developer CLI and an engine in push mode, install the scene as a package instead of
 copying it. The hook is then an app function you name in the config, for example
-`mail:sendInvitation`, instead of an `orgs:sendInvitation` you register:
+`mail:sendInvitation`, instead of an `orgs:sendInvitation` you register (to write your own
+component, see [components.md](../components.md)):
 
 ```ts
 // vitral.config.ts

@@ -81,7 +81,7 @@ describe("parseArgs", () => {
   });
 
   test("the usage text names the commands and the PATH clash", () => {
-    for (const word of ["dev", "deploy", "codegen", "VITRAL_ADMIN_TOKEN", "VITRAL_URL", "npx"]) {
+    for (const word of ["dev", "deploy", "codegen", "VITRAL_ADMIN_TOKEN", "VITRAL_URL", "node_modules/.bin/vitral"]) {
       expect(USAGE).toContain(word);
     }
   });

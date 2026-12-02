@@ -4,7 +4,7 @@
 #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 # To run the published, signed engine image instead of building it, set VITRAL_IMAGE (pin the digest;
 # see docs/self-host.md, "Run the published image", for how to verify it):
-#   VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest> docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-build
+#   VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-build
 # --no-build applies to every service: build the console image once first, with
 #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env build console
 # Scenes come from ./scenes (or SCENES_HOST_DIR). See docs/operations/deployment.md.

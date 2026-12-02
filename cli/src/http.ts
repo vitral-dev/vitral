@@ -1,4 +1,5 @@
-// The engine's development admin routes: `POST /admin/deploy` and `POST /admin/codegen`.
+// The engine's development admin routes: `POST /admin/deploy` and `POST /admin/codegen`. The same
+// transport carries the requests of the developer tools (`tools/engine-api.ts`).
 //
 // It uses `node:http` / `node:https`, not `fetch`: Node's `fetch` adds `Sec-Fetch-Mode: cors`, and
 // the engine refuses any request that looks like it comes from a browser (`Origin`,
@@ -6,13 +7,20 @@
 // JSON headers and a CLI User-Agent are sent: no `Origin`, `Cookie` or `Referer`.
 import http from "node:http";
 import https from "node:https";
+import { StringDecoder } from "node:string_decoder";
 
 import { VERSION } from "./version.ts";
 
 export interface HttpRequest {
   url: string;
+  /** `POST` when absent: that is all `deploy` and `codegen` ever send. */
+  method?: string;
   headers: Record<string, string>;
   body: string;
+  /** Fails the request when the engine does not answer in this long. */
+  timeoutMs?: number;
+  /** Fails the request when the answer is larger than this. */
+  maxResponseBytes?: number;
 }
 
 export interface HttpResponse {
@@ -20,22 +28,178 @@ export interface HttpResponse {
   text: string;
 }
 
-/** Sends one POST. Tests inject a fake one. */
+/** Sends one request. Tests inject a fake one. */
 export type Transport = (request: HttpRequest) => Promise<HttpResponse>;
 
 export const nodeTransport: Transport = (request) =>
   new Promise<HttpResponse>((resolvePromise, reject) => {
     const url = new URL(request.url);
     const send = url.protocol === "https:" ? https.request : http.request;
-    const req = send(url, { method: "POST", headers: request.headers }, (res) => {
+    let failed = false;
+    // Rejects once and drops the socket; whatever the socket still emits is then ignored.
+    const fail = (err: Error) => {
+      failed = true;
+      reject(err);
+      req.destroy();
+    };
+    const req = send(url, { method: request.method ?? "POST", headers: request.headers }, (res) => {
       const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => chunks.push(chunk));
-      res.on("error", reject);
-      res.on("end", () =>
-        resolvePromise({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
-      );
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (request.maxResponseBytes !== undefined && size > request.maxResponseBytes) {
+          fail(new Error(`the answer is larger than ${request.maxResponseBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("error", fail);
+      res.on("end", () => {
+        if (failed) return;
+        resolvePromise({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+      });
     });
-    req.on("error", reject);
+    if (request.timeoutMs !== undefined) {
+      req.setTimeout(request.timeoutMs, () => fail(new Error(`no answer within ${request.timeoutMs} ms`)));
+    }
+    req.on("error", (err) => {
+      if (!failed) reject(err);
+    });
+    req.end(request.body);
+  });
+
+/** A request whose answer stays open and is read line by line (an NDJSON stream such as `GET /admin/logs?follow=1`). */
+export interface StreamRequest {
+  url: string;
+  method?: string;
+  headers: Record<string, string>;
+  body: string;
+  /**
+   * Called once per complete line (without its line break, blank lines included), in order, as the
+   * bytes arrive. Only a 2xx answer is read this way. If it throws, the request is dropped and the
+   * transport rejects with that error.
+   */
+  onLine: (line: string) => void;
+  /** Aborting drops the socket; the transport then resolves with `aborted: true`. */
+  signal?: AbortSignal;
+  /** Fails the request when one line is longer than this (there is no cap on the whole stream). */
+  maxLineBytes?: number;
+}
+
+export interface StreamResult {
+  status: number;
+  /** The start of the body of a non-2xx answer (lines are not read from it); empty otherwise. */
+  text: string;
+  /** The caller's signal ended the request. */
+  aborted: boolean;
+}
+
+/** Sends one request and reads its answer as it arrives. Tests inject a fake one. */
+export type StreamTransport = (request: StreamRequest) => Promise<StreamResult>;
+
+/**
+ * A stream failed after the engine had answered (the connection dropped, or one line was too
+ * long). Failures before the status is known (refused, no route to host) are plain errors.
+ */
+export class StreamCutError extends Error {
+  override name = "StreamCutError";
+}
+
+/** A non-2xx answer to a stream request is read up to this many bytes (it is an error message). */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+/**
+ * The streaming twin of `nodeTransport`: no overall timeout and no cap on the whole answer, so a
+ * stream can stay open for hours. Same `node:http` request, so it sends the same headers.
+ */
+export const nodeStreamTransport: StreamTransport = (request) =>
+  new Promise<StreamResult>((resolvePromise, reject) => {
+    if (request.signal?.aborted === true) {
+      resolvePromise({ status: 0, text: "", aborted: true });
+      return;
+    }
+    const url = new URL(request.url);
+    const send = url.protocol === "https:" ? https.request : http.request;
+    let settled = false;
+    let status = 0;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise({ status, text: "", aborted: true });
+      req.destroy();
+    };
+    const cleanup = () => request.signal?.removeEventListener("abort", onAbort);
+    // Settles once and drops the socket; whatever the socket still emits is then ignored.
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+      req.destroy();
+    };
+    const finish = (text: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise({ status, text, aborted: false });
+    };
+    const req = send(url, { method: request.method ?? "GET", headers: request.headers }, (res) => {
+      status = res.statusCode ?? 0;
+      // From here the engine has answered: a failure is a cut stream, not an unreachable engine.
+      const cut = (err: Error) => fail(new StreamCutError(err.message));
+      res.on("error", cut);
+      if (status < 200 || status > 299) {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (size < MAX_ERROR_BODY_BYTES) chunks.push(chunk);
+          size += chunk.length;
+        });
+        res.on("end", () => finish(Buffer.concat(chunks).toString("utf8").slice(0, MAX_ERROR_BODY_BYTES)));
+        return;
+      }
+      const decoder = new StringDecoder("utf8");
+      const maxLine = request.maxLineBytes;
+      let pending = "";
+      const emit = (line: string): boolean => {
+        try {
+          request.onLine(line);
+          return true;
+        } catch (err) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+          return false;
+        }
+      };
+      res.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        pending += decoder.write(chunk);
+        for (let at = pending.indexOf("\n"); at >= 0; at = pending.indexOf("\n")) {
+          const line = pending.slice(0, at).replace(/\r$/, "");
+          pending = pending.slice(at + 1);
+          if (!emit(line)) return;
+        }
+        if (maxLine !== undefined && Buffer.byteLength(pending, "utf8") > maxLine) {
+          cut(new Error(`a line of the stream is longer than ${maxLine} bytes`));
+        }
+      });
+      res.on("end", () => {
+        if (settled) return;
+        pending += decoder.end();
+        // An answer that ends without a final line break still has its last line.
+        if (pending !== "" && !emit(pending.replace(/\r$/, ""))) return;
+        finish("");
+      });
+      // The connection dropped before the answer was complete.
+      res.on("close", () => {
+        if (!res.complete) cut(new Error("the connection closed before the stream ended"));
+      });
+    });
+    // No idle timeout of any kind: Node's default agent sets a socket timeout (5 s since Node 19),
+    // so switch it off here instead of relying on it never ending a quiet stream.
+    req.setTimeout(0);
+    req.on("error", (err) => fail(err));
+    request.signal?.addEventListener("abort", onAbort, { once: true });
     req.end(request.body);
   });
 
