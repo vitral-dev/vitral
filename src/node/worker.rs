@@ -33,6 +33,16 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Importing the artifact runs its top-level code.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const ANALYZE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One action export of a module: `args` and `returns` are validators and `access` the declared
+/// access, as JSON (`null` when not declared; `args` is `{}` by default).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declared {
+    pub name: String,
+    pub access: Value,
+    pub args: Value,
+    pub returns: Value,
+}
 /// Longest stderr line copied to the engine log.
 const STDERR_LINE_MAX: usize = 2000;
 
@@ -301,8 +311,8 @@ impl NodeWorker {
         }
     }
 
-    /// The action exports of the loaded module: `(name, access)`, `access` as the module declared it.
-    pub async fn analyze(&mut self) -> Result<Vec<(String, Value)>, NodeError> {
+    /// The action exports of the loaded module, as the module declared them.
+    pub async fn analyze(&mut self) -> Result<Vec<Declared>, NodeError> {
         let reply = self
             .request(json!({"type": "analyze"}), "analysis", ANALYZE_TIMEOUT)
             .await?;
@@ -318,7 +328,12 @@ impl NodeWorker {
                 let name = a["name"]
                     .as_str()
                     .ok_or_else(|| NodeError::Protocol("action without a name".into()))?;
-                Ok((name.to_string(), a["access"].clone()))
+                Ok(Declared {
+                    name: name.to_string(),
+                    access: a["access"].clone(),
+                    args: a["args"].clone(),
+                    returns: a["returns"].clone(),
+                })
             })
             .collect()
     }
@@ -702,13 +717,19 @@ mod tests {
         )
         .await;
         let mut actions = w.analyze().await.unwrap();
-        actions.sort_by(|a, b| a.0.cmp(&b.0));
+        actions.sort_by(|a, b| a.name.cmp(&b.name));
+        let declared = |name: &str, access: Value| Declared {
+            name: name.to_string(),
+            access,
+            args: json!({}),
+            returns: Value::Null,
+        };
         assert_eq!(
             actions,
             vec![
-                ("hello".to_string(), json!("public")),
-                ("nothing".to_string(), Value::Null),
-                ("sync".to_string(), Value::Null),
+                declared("hello", json!("public")),
+                declared("nothing", Value::Null),
+                declared("sync", Value::Null),
             ]
         );
         let host = TestHost::default();

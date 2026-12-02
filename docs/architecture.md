@@ -99,8 +99,8 @@ async function requireSelf(ctx, tenantId) {
 
 ### Access lint
 
-`src/access_lint.rs` flags every public `query`, `mutation` and `httpAction` whose definition has no
-`access` key, every public `action` (use `internalAction`), and, only in a function declared
+`src/access_lint.rs` flags every public `query`, `mutation`, `action` and `httpAction` whose definition has no
+`access` key, and, only in a function declared
 `access: { custom: … }`, a `tenantId` in the inline `args` with no `requireMember` (or access helper
 from the same file). It runs in `cargo test` (`tests/it/access_lint.rs`, over `scenes/`,
 `templates/scenes-repo/scenes/` and `templates/dev/scenes/`) and prints a warning to stderr when
@@ -222,8 +222,9 @@ function Tasks({ tenantId }: { tenantId: string }) {
 
 From a server, use `new VitralHttpClient(url, { apiKey })` with `query(path, args)` and
 `mutation(path, args, { idempotencyKey })`; errors throw `VitralHttpError` (`statusCode`,
-`message`, `errorData`). The key is optional and is sent only on a mutation. `action()` exists
-only to match that client shape and receives the server's 400.
+`message`, `errorData`). The key is optional and is sent only on a mutation. `action(path, args)`
+calls `POST /api/action` and returns the handler's value; it sends no key and a failed call is not
+retried by the client.
 
 ### WebSocket protocol
 
@@ -279,11 +280,12 @@ curl -s https://api.example.com/api/query \
 | 400 | bad JSON, missing `path`, `args` not an object, a `format` other than `json` (`format must be json`), invalid arguments or a function error |
 | 401 | missing, invalid or revoked key (`invalid key`; `key or token is required` when user auth is on and there is no Bearer), invalid JWT (`invalid token`) |
 | 403 | a browser request (`Origin`, `Sec-Fetch-Mode: cors`/`navigate`, or `Sec-Fetch-Site` other than `none`) that is not a JWT from an `allowedOrigins` origin; also any `OPTIONS` from another origin; a server key (`vtk_`) from a browser is always 403 |
-| 404 | function not registered, or an unknown `/api/…` path |
+| 404 | function not registered (an internal function included), or an unknown `/api/…` path |
 | 405 | a method other than `POST` |
 | 413 | body over 1 MiB |
 | 429 | a [tenant limit](operations/limits.md), with `Retry-After` |
 | 500 | `internal error` (the cause is never shown) |
+| 503 | `/api/action` only: `server busy`, or a runtime this engine does not have (`node_runtime_unavailable`) |
 
 The credential is checked before the body is read. CORS depends on the origin, not on the
 credential: every response to a request whose `Origin` is in `allowedOrigins` carries
@@ -291,10 +293,25 @@ credential: every response to a request whose `Origin` is in `allowedOrigins` ca
 that origin is still 403). An `OPTIONS` preflight from that origin answers 204. Requests without an
 allowed `Origin` get no CORS headers.
 
-`POST /api/action` answers 400 and neither schedules nor runs anything. An action only runs as a job
-created in the same transaction as a mutation (`ctx.scheduler.runAt` with an `idempotencyKey`): if
-that mutation fails, the job does not exist, and the worker never repeats steps already done. Call
-`POST /api/mutation` on the mutation that schedules it.
+`POST /api/action` runs a public `action` synchronously and answers with its value, as
+`{"status":"success","value":…,"logLines":[]}` (no `commit`: an action is not a transaction, and
+`idempotencyKey` is not read). It takes the same body and credential as the other two routes and
+checks, in this order: the key or JWT, the tenant's action rate, that the function exists, is public
+and is an action (404 `function not registered: …` otherwise, 400 `it is not an action`), its
+arguments (400), that it declares `access` (400 `access not declared`, in `warn` too: an action
+reaches outside the engine, and none that no client could call before becomes callable by upgrading),
+and its `access` gate (400, the same texts as for a mutation). Then the handler runs as its caller,
+with the same 30 s cap as an `httpAction`, nothing stored (no job, no durable steps, no retries), and
+its value is checked against `returns`. A handler error is 400, like a mutation's. Errors that are
+the engine's: 503 `server busy` when no isolate (or Node worker) is free, 503 with
+`node_runtime_unavailable: …` for a `"use node"` action on an engine started without Node (see
+[node-actions.md](node-actions.md)), and 429 on a tenant limit.
+
+The same function can also run as a job: `ctx.scheduler.runAt` with an `idempotencyKey` inserts it in
+the mutation's transaction, so if that mutation fails the job does not exist, and a worker repeats no
+step already done. A job and a client call go through one dispatcher (`actions::dispatch`), which picks
+the runtime of the function: strict isolates, or a Node worker for a `"use node"` action. A `"use web"`
+action is not supported yet and fails with a clear error.
 
 ### HTTP actions
 

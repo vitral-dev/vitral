@@ -43,11 +43,11 @@ mutation("addTask", {
 });
 ```
 
-Every public `query`, `mutation` and `httpAction` declares `access` (`"member"`, `{ role: ["admin"] }`,
+Every public `query`, `mutation`, `action` and `httpAction` declares `access` (`"member"`, `{ role: ["admin"] }`,
 `"self"`, `"user"`, `"server"`, `"project"`, `{ public: "reason" }` or `{ custom: "reason" }`). With
 `VITRAL_ACCESS=enforce` a function without it stops the engine from starting; the default, `warn`,
-logs a warning and the function runs as before. A public `action` cannot be called from outside, so
-it is written as `internalAction`. All the scenes of a deployment share one global scope (no
+logs a warning and the function runs as before (a public `action` without it is never callable from a
+client). An action only jobs and crons run is an `internalAction`. All the scenes of a deployment share one global scope (no
 `import`), so each file prefixes its top-level names (see [A single namespace](operations/access.md#a-single-namespace)).
 
 

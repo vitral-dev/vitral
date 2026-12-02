@@ -56,7 +56,7 @@ fn lint_looks_at_real_scenes() {
     assert!(found.iter().any(|f| f.name == "listTasks" && f.message.starts_with("missing access")), "{found:?}");
     assert!(found.iter().any(|f| f.name == "addTask" && f.message.starts_with("missing access")), "{found:?}");
     assert!(access_lint::check_source("board.ts", &sample).is_empty());
-    // So is a public action.
+    // So is a public action: it is gated like a mutation.
     let effects = std::fs::read_to_string(dir.join("effects.ts")).unwrap();
     let found = access_lint::check_source("effects.ts", &effects.replace("internalAction(\"deliverPing\"", "action(\"deliverPing\""));
     assert!(found.iter().any(|f| f.name == "deliverPing" && f.kind == "action"), "{found:?}");

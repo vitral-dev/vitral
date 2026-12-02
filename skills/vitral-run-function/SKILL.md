@@ -18,8 +18,8 @@ developer CLI built from the Vitral repository, not the engine binary; see
    ```
 
    Use `name`, `kind` and the `args` / `returns` types. Only `public` queries and mutations can be
-   called. An **action** cannot be called over HTTP (the engine answers 400): call the mutation that
-   schedules it.
+   called by `run`. `run` does not call an **action** (it reaches outside the engine): call the mutation
+   that schedules it.
 
 2. **Check a server key is available.** `run` needs `VITRAL_KEY` in the environment, a server key
    (`vtk_...`), in addition to `VITRAL_ADMIN_TOKEN`. The engine's `/api` routes do not accept the admin

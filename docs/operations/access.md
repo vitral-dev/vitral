@@ -1,6 +1,6 @@
 # Access for public functions (`access`)
 
-A public `query`, `mutation` or `httpAction` can declare who may call it. The engine checks this
+A public `query`, `mutation`, `action` or `httpAction` can declare who may call it. The engine checks this
 **after validating the arguments and before the handler**: if the check fails, the handler does not
 run and nothing is written.
 
@@ -63,14 +63,18 @@ httpAction({ path: "/hooks/events", method: "POST", access: { public: "webhook s
 
 ## `VITRAL_ACCESS`
 
-| Value | A public `query`/`mutation`/`httpAction` **without** `access` |
+| Value | A public `query`/`mutation`/`action`/`httpAction` **without** `access` |
 |---|---|
 | `warn` (default) | warning on stderr at startup; the function runs as before |
 | `enforce` | startup fails and names every function that is missing it |
 
-A public `action` cannot be called from outside (`POST /api/action` answers 400): under `warn` it is
-a warning and under `enforce` an error that asks for `internalAction`. An invalid declaration (unknown
-mode, `public` without a reason, `access` on an internal function or on an `action`, a tenant mode
+A public `action` is called with `POST /api/action` and takes `access` like a mutation: the gate runs
+on its own before the handler, with the caller's identity. An action that is only meant for jobs and
+crons should be an `internalAction`, which no client can call. One without `access` is a warning
+under `warn` and an error under `enforce`, and `POST /api/action` refuses it (`access not declared`)
+in both modes. A `"use node"` action cannot use `{ custom }`: it has no `ctx.auth` to check with.
+An invalid declaration (unknown
+mode, `public` without a reason, `access` on an internal function, a tenant mode
 without a mandatory `tenantId: v.string()`, `server`/`member`/`admin`/`role`/`self`/`custom` on an httpAction, or an `http:…` name that does not belong to an httpAction) is
 an error in both modes. The mode belongs to each engine, not to the process.
 
@@ -90,9 +94,8 @@ Every scene that ships from the repo declares `access`, starts under `enforce` w
 | | `membersList` | `"member"` |
 | `templates/dev/scenes/notes.ts` | `myNotes`, `addNote` (the `tenantId` is the caller's `tokenIdentifier`, not an argument) | `"user"` |
 
-`deliverPing` (`effects.ts`) is an `internalAction`: a public `action` cannot be called from outside
-and does not load under `enforce`. `ctx.scheduler.runAt` schedules an internal one the same way as a
-public one.
+`deliverPing` (`effects.ts`) is an `internalAction`: only jobs run it, no client can call it.
+`ctx.scheduler.runAt` schedules an internal one the same way as a public one.
 
 ## A single namespace
 
@@ -109,7 +112,7 @@ that starts with `__` and, as a registered function name, the `http:` prefix (it
 ## Codegen and types
 
 `scenes/vitral.d.ts` declares `Access` (query and mutation) and `HttpAccess` (`"user" | "project" |
-{ public: string }`; no `server` and no tenant modes) and marks `action` as `@deprecated`. `vitral codegen`
+{ public: string }`; no `server` and no tenant modes); `action` takes `access` like `mutation`. `vitral codegen`
 writes into `api.d.ts` a comment `/** access: <mode>[ — reason] */` before each function (`access: undeclared`
 if it is missing).
 
@@ -184,13 +187,11 @@ vitral access check [DIR] [--strict]
   does: a function that does not exist or an `httpAction` as the target), so a directory that passes
   `--strict` may still fail to start because of that.
 - One line per public function, `<name>\t<kind>\t<mode|MISSING>\t<reason or suggestion>`,
-  and a summary by mode. A public `action` is also listed as `MISSING` (it asks for
-  `internalAction`). Internal ones are not listed.
+  and a summary by mode. A public `action` is listed like a query or mutation. Internal ones are not listed.
 - The suggestion is text to paste, not a rewrite. It comes from reading the handler (a text heuristic,
   like the lint): `requireMember(args.tenantId)` with no options → `"member"`; with a literal
   `{ role: … }` → that `role`; a `// vitral:public — reason` marker → `{ custom: "reason" }`; a
-  comparison `serverKey().tenantId === null` → `"project"` (unless with `getUserIdentity` or `||`); `ctx.auth.kind !== "server"` → `"server"`; an `action` →
-  `internalAction`; an `httpAction` that calls `ctx.crypto.hmacSha256` → `{ public: "signed webhook" }`.
+  comparison `serverKey().tenantId === null` → `"project"` (unless with `getUserIdentity` or `||`); `ctx.auth.kind !== "server"` → `"server"`; an `httpAction` that calls `ctx.crypto.hmacSha256` → `{ public: "signed webhook" }`.
   With no evidence, the general advice is given. Review each one: the handler does not change and
   `requireMember` stays.
   Limits of the heuristic: it only reads the first `requireMember(` in the handler; it does not
@@ -198,7 +199,7 @@ vitral access check [DIR] [--strict]
   `||` (the `requireSelf` guard lets a user through); if two files define the same name, the one
   loaded later wins, as with a repeated `function`.
 - It exits with 0 even if something is missing. With `--strict`, it exits with an error if there is a
-  function without `access` or a public `action` (the listing is printed anyway, before the error).
+  function without `access`, an action included (the listing is printed anyway, before the error).
 - With `GITHUB_ACTIONS=true` it adds a line `::warning title=access::<name> …` for each `MISSING`.
 
 ```
@@ -206,9 +207,9 @@ $ vitral access check scenes
 closeTask	mutation	MISSING	access: { role: ["admin"] }
 http:POST /hook	httpAction	MISSING	access: { public: "signed webhook" } (the handler checks the signature)
 listTasks	query	MISSING	access: "member"
-sync	action	MISSING	internalAction (a public action cannot be called from outside)
+sync	action	MISSING	if a user credential is enough, add access: "user"; if it is open on purpose, access: { public: "reason" }
 whoami	query	user	-
-summary: 5 public functions · user=1 · without access=3 · public actions=1
+summary: 5 public functions · user=1 · without access=4
 ```
 
 Before `enforce` becomes the default, run the command with `--strict` on every known scenes repo.

@@ -5,9 +5,10 @@
 // `functions` reads those lines so the tool can show types without a second route.
 //
 // `run` goes through `POST /api/query` and `POST /api/mutation`. Those routes take a server key
-// (`vtk_…`, `VITRAL_KEY`), never the admin token (http_api.rs), so `run` needs one in addition. An
-// action cannot be called over HTTP at all (`POST /api/action` answers 400 and runs nothing): an
-// action runs as a job scheduled by a mutation, so `run` calls that mutation instead.
+// (`vtk_…`, `VITRAL_KEY`), never the admin token (http_api.rs), so `run` needs one in addition. It
+// does not call actions, although `POST /api/action` runs them: an action reaches outside the engine,
+// so an agent that holds this tool is not given that (`tools.safety.test.ts`). It points at the mutation
+// that schedules the action instead.
 import { z } from "zod";
 
 import { InputError, ToolError } from "./errors.ts";
@@ -226,8 +227,8 @@ async function runHandler(ctx: ToolContext, args: z.output<typeof runInput>): Pr
   }
   if (found.kind === "action") {
     throw new ToolError(
-      `${found.name} is an action. The engine does not run actions over HTTP (POST /api/action answers 400); ` +
-        "an action runs as a job scheduled by a mutation, so call the mutation that schedules it",
+      `${found.name} is an action: this tool does not call actions (they reach outside the engine). ` +
+        "A server calls one with POST /api/action; or call the mutation that schedules it",
       400,
       "action_over_http",
     );
@@ -265,7 +266,7 @@ export const run: ToolDef<typeof runInput, RunResult> = {
   description:
     "Call a public query or mutation by name with JSON arguments and return its result. A mutation CHANGES DATA. " +
     "Needs a server key (VITRAL_KEY / --key) in addition to the admin token: the engine's /api routes do not accept the " +
-    "admin token. Actions cannot be called over HTTP; call the mutation that schedules them. Returns application " +
+    "admin token. Actions are not called by this tool; call the mutation that schedules them. Returns application " +
     "data, possibly personal data. Blocked on an engine that is not on this machine unless both " +
     "--dangerously-allow-remote-engine and --allow-remote-data are set.",
   input: runInput,

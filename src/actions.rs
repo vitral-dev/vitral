@@ -14,8 +14,93 @@ use crate::db;
 use crate::isolate::{self, CallFail, Fail, Pool};
 use crate::limits::{ACTION_LIMIT, MAX_FETCH_BODY_BYTES};
 use crate::mutate;
-use crate::registry::Registry;
+use crate::registry::{Registry, Tier};
 use crate::script;
+
+/// Runs action `name` on the tier it is registered for: strict isolates (`run`), a Node worker
+/// (`run_node`), or nothing yet for the web tier. Jobs and `/api/action` both come through here.
+///
+/// The arguments are as in `run`. `owner` is the job that runs it, if any: with one, steps are
+/// stored and replayed; without (a client's call) nothing is stored and `idempotency_key` only
+/// names the engine-added `Idempotency-Key` of a strict `fetch`. The caller enforces `access`
+/// first (`Engine::action_logged`); a job runs as `system` and has no gate.
+///
+/// A name that is not registered goes to `run`, which fails it the way it always did.
+pub async fn dispatch(
+    pool: &PgPool,
+    isolates: &Pool,
+    scenes: &crate::script::Scenes,
+    registry: &Arc<Mutex<Registry>>,
+    kick: &Kick,
+    name: &str,
+    args: &Value,
+    attempt: i32,
+    idempotency_key: &str,
+    owner: Option<Owner<'_>>,
+    identity: Option<&Value>,
+) -> Result<Value, CallFail> {
+    let func = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?
+        .get(name)
+        .map(|func| (func.tier, func.returns.clone()));
+    match func {
+        None | Some((Tier::Strict, _)) => {
+            run(pool, isolates, scenes, registry, kick, name, args, attempt, idempotency_key, owner, identity).await
+        }
+        Some((Tier::Web, _)) => Err(CallFail::Unavailable(format!(
+            "{name} is a web action, and the web tier is not supported yet"
+        ))),
+        Some((Tier::Node, returns)) => {
+            let node = scenes.node();
+            let (Some(workers), Some(module)) = (node.pool(), node.module()) else {
+                return Err(CallFail::Unavailable(node.unavailable()));
+            };
+            // The app's variables, as `process.env` is for a strict action; `version` is what a
+            // worker's warm key follows.
+            let env = scenes.env();
+            let vars = env.vars.iter().map(|(k, (v, _))| (k.clone(), v.clone())).collect();
+            let value = run_node(
+                workers, &module, env.version, &vars, pool, isolates, scenes, registry, kick, name, args,
+                idempotency_key, owner, identity,
+            )
+            .await?;
+            // A strict action checks `returns` inside its isolate, before the call ends.
+            if let Some(returns) = returns {
+                crate::registry::validate_value(&returns, &value)
+                    .map_err(|err| CallFail::caller(format!("returns: {err}")))?;
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// A public action called by a client (`/api/action`): the same checks a query or mutation gets,
+/// in the same order. An internal function does not exist for the caller, and a public action
+/// that declares no `access` is refused whatever `VITRAL_ACCESS` says: nothing a client could not
+/// call before becomes callable by deploying this engine, and an action reaches outside the
+/// engine. Returns the function so the caller can read its `access`.
+pub(crate) fn ensure_action(
+    registry: &Arc<Mutex<Registry>>,
+    name: &str,
+    args: &Value,
+) -> Result<crate::registry::Func, CallFail> {
+    let registry = registry
+        .lock()
+        .map_err(|_| CallFail::internal("registry lock poisoned"))?;
+    let func = registry.get(name).ok_or_else(|| CallFail::not_registered(name))?;
+    if func.internal {
+        return Err(CallFail::not_registered(name));
+    }
+    if func.kind != crate::registry::Kind::Action {
+        return Err(CallFail::caller("it is not an action"));
+    }
+    crate::registry::validate_args(&func.args, args).map_err(CallFail::caller)?;
+    if func.access.is_none() {
+        return Err(CallFail::caller(crate::access::NOT_DECLARED));
+    }
+    Ok(func.clone())
+}
 
 /// Runs the action outside the transaction that claimed the job.
 /// Each `fetch` and each `runMutation` is a step `n` with key `<idempotencyKey>:<n>`.
@@ -43,7 +128,7 @@ pub async fn run(
             .map_err(|_| CallFail::internal("registry lock poisoned"))?
             .get(name)
             .and_then(crate::access::expected_policy),
-        gate_only: false,
+        ..Default::default()
     };
     let source = script::build_checked(
         scenes,
@@ -619,6 +704,79 @@ fn fetch_body_too_large(status: u64) -> String {
     format!(
         "fetch response (status {status}) exceeds the limit of {MAX_FETCH_BODY_BYTES} bytes"
     )
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::access::Access;
+    use crate::registry::{Func, Kind, V};
+
+    fn func(kind: Kind, tier: Tier, internal: bool, access: Option<Access>) -> Func {
+        let mut args = BTreeMap::new();
+        args.insert("n".to_string(), V::Number);
+        Func { kind, args, returns: None, internal, http: false, access, tier }
+    }
+
+    fn registry() -> Arc<Mutex<Registry>> {
+        let mut reg = Registry::default();
+        reg.insert("open".into(), func(Kind::Action, Tier::Strict, false, Some(Access::User)));
+        reg.insert("noAccess".into(), func(Kind::Action, Tier::Strict, false, None));
+        reg.insert("hidden".into(), func(Kind::Action, Tier::Strict, true, None));
+        reg.insert("read".into(), func(Kind::Query, Tier::Strict, false, Some(Access::User)));
+        reg.insert("web".into(), func(Kind::Action, Tier::Web, false, Some(Access::User)));
+        reg.insert("node".into(), func(Kind::Action, Tier::Node, false, Some(Access::User)));
+        Arc::new(Mutex::new(reg))
+    }
+
+    #[test]
+    fn a_client_call_sees_only_public_actions_with_access_and_valid_args() {
+        let reg = registry();
+        let good = json!({ "n": 1 });
+        assert!(ensure_action(&reg, "open", &good).is_ok());
+        assert!(matches!(ensure_action(&reg, "missing", &good), Err(CallFail::NotRegistered(_))));
+        // An internal function does not exist for a client, whatever the arguments are.
+        assert!(matches!(ensure_action(&reg, "hidden", &json!({})), Err(CallFail::NotRegistered(_))));
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "read", &good) else { panic!("a query is not an action") };
+        assert_eq!(text, "it is not an action");
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "open", &json!({ "n": "x" })) else { panic!("bad args") };
+        assert!(text.contains("n"), "{text}");
+        // Nothing becomes callable from outside by being deployed without `access`.
+        let Err(CallFail::Caller(text)) = ensure_action(&reg, "noAccess", &good) else { panic!("no access") };
+        assert_eq!(text, "access not declared");
+    }
+
+    async fn dispatch_on(reg: &Arc<Mutex<Registry>>, name: &str) -> Result<Value, CallFail> {
+        // Neither tier below reaches the database or an isolate: the pool never connects.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let isolates = Pool::new(1, 1);
+        let scenes = script::Scenes::new(String::new(), Default::default());
+        dispatch(&pool, &isolates, &scenes, reg, &Kick::new(), name, &json!({}), 1, "key", None, None).await
+    }
+
+    #[tokio::test]
+    async fn the_web_tier_is_not_supported_yet() {
+        let Err(CallFail::Unavailable(text)) = dispatch_on(&registry(), "web").await else {
+            panic!("expected Unavailable")
+        };
+        assert!(text.contains("not supported yet"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_node_action_without_node_says_node_runtime_unavailable() {
+        // No runtime is set on these scenes: Node is off.
+        let Err(err) = dispatch_on(&registry(), "node").await else { panic!("expected an error") };
+        assert!(err.is_engine(), "it is the engine's to fix, not the caller's");
+        let CallFail::Unavailable(text) = err else { panic!("expected Unavailable") };
+        assert!(text.starts_with("node_runtime_unavailable: "), "{text}");
+        assert!(text.contains("VITRAL_NODE"), "{text}");
+    }
 }
 
 #[cfg(test)]

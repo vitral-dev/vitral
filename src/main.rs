@@ -133,9 +133,8 @@ async fn access_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String
     print!("{}", report.render(env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")));
     if strict && report.has_problems() {
         return Err(format!(
-            "access check --strict: {} function(s) without access and {} public action(s)",
-            report.missing.len(),
-            report.public_actions.len()
+            "access check --strict: {} function(s) without access",
+            report.missing.len()
         ));
     }
     Ok(())

@@ -217,7 +217,7 @@ async fn run_mutation_job(
             .map_err(|_| "registry lock poisoned".to_string())?
             .get(&claimed.name)
             .and_then(crate::access::expected_policy),
-        gate_only: false,
+        ..Default::default()
     };
     let log_mark = crate::logs::mark();
     for attempt in 1..=MAX_ATTEMPTS {
@@ -512,7 +512,7 @@ async fn finish_action(
         job_id: claimed.id,
         token,
     };
-    match actions::run(
+    match actions::dispatch(
         pool,
         isolates,
         scenes,

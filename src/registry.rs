@@ -69,6 +69,29 @@ fn reserved_table(name: &str) -> Result<(), String> {
     }
 }
 
+/// Where an action runs. Queries and mutations are always `Strict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tier {
+    /// The deterministic isolates inside the engine.
+    #[default]
+    Strict,
+    /// A `"use web"` file: web-standard APIs in an isolate group of its own. Nothing registers
+    /// this tier yet; dispatch answers "not supported yet".
+    Web,
+    /// A `"use node"` file: a Node.js worker process (`node/`).
+    Node,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Web => "web",
+            Self::Node => "node",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Func {
     pub kind: Kind,
@@ -80,6 +103,8 @@ pub struct Func {
     pub http: bool,
     /// Declared `access`; `None` if the scene does not declare it (see `access.rs`).
     pub access: Option<crate::access::Access>,
+    /// Where an action runs (`Strict` for every query and mutation).
+    pub tier: Tier,
 }
 
 /// `"internal:mutation"` → (Mutation, true). `"query"` → (Query, false).
@@ -369,6 +394,14 @@ impl Registry {
 
     pub fn get(&self, name: &str) -> Option<&Func> {
         self.funcs.get(name)
+    }
+
+    /// Moves a registered function to another tier (a Node action is registered like any action
+    /// and then marked).
+    pub fn set_tier(&mut self, name: &str, tier: Tier) {
+        if let Some(func) = self.funcs.get_mut(name) {
+            func.tier = tier;
+        }
     }
 
     pub fn funcs(&self) -> impl Iterator<Item = (&String, &Func)> {

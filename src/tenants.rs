@@ -24,9 +24,10 @@ pub enum Class {
     Mutation = 1,
     Subscribe = 2,
     Http = 3,
+    Action = 4,
 }
-const CLASSES: usize = 4;
-const CLASS_NAMES: [&str; CLASSES] = ["query", "mutation", "subscribe", "http"];
+const CLASSES: usize = 5;
+const CLASS_NAMES: [&str; CLASSES] = ["query", "mutation", "subscribe", "http", "action"];
 
 #[derive(Default)]
 pub struct Usage {

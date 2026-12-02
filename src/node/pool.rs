@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
 use super::config::{Mode, NodeConfig};
-use super::worker::{NodeError, NodeHost, NodeWorker, warn_spawn_unsafe};
+use super::worker::{Declared, NodeError, NodeHost, NodeWorker, warn_spawn_unsafe};
 
 /// A bundled `"use node"` module: `hash` identifies the content, `source` is the ES module.
 #[derive(Debug, Clone)]
@@ -187,6 +187,23 @@ impl NodePool {
     /// Workers waiting for a call.
     pub fn idle(&self) -> usize {
         lock(&self.state).idle.len()
+    }
+
+    /// What the module of `unit` exports (a deploy asks, to register its actions). It runs on a
+    /// worker of its own, started for this and dropped (killed) after: the module's top-level code
+    /// runs here, so a worker that served it is not kept for calls. Takes a slot like a call.
+    pub async fn analyze(&self, unit: &Artifact, deadline: Instant) -> Result<Vec<Declared>, NodeError> {
+        let _permit = match timeout_at(deadline, self.slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(NodeError::Unavailable("the node pool is closed".into())),
+            Err(_) => return Err(NodeError::Busy),
+        };
+        let mut worker = timeout_at(deadline, NodeWorker::spawn(&self.cfg)).await.map_err(|_| NodeError::Busy)??;
+        self.spawned.fetch_add(1, Ordering::Relaxed);
+        timeout_at(deadline, worker.load(&unit.source, &unit.hash))
+            .await
+            .map_err(|_| NodeError::Busy)??;
+        timeout_at(deadline, worker.analyze()).await.map_err(|_| NodeError::Timeout)?
     }
 
     /// Runs action `name` of `unit` on a warm worker, or on a new one. `deadline` covers the wait

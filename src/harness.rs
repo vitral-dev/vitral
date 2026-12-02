@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::db;
 use crate::server;
+use crate::node::runtime::NodeRuntime;
 use crate::subscribe::Engine;
 
 pub struct TestServer {
@@ -49,7 +50,13 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
-        Self::start_inner(dir, worker, access, source, None).await
+        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off()).await
+    }
+
+    /// Push mode with the Node tier configured (never read from the environment).
+    pub async fn start_node(dir: &Path, worker: bool, node: NodeRuntime) -> Result<Self, String> {
+        Self::start_inner(dir, worker, crate::access::Mode::Enforce, crate::deploy::ScenesSource::Push, None, node)
+            .await
     }
 
     /// Starts with the external-writes capture configured (never read from the environment). The
@@ -62,6 +69,7 @@ impl TestServer {
             crate::access::Mode::Enforce,
             crate::deploy::ScenesSource::Dir,
             Some(ext),
+            NodeRuntime::off(),
         )
         .await
     }
@@ -72,6 +80,7 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
         ext: Option<crate::extwrites::Config>,
+        node: NodeRuntime,
     ) -> Result<Self, String> {
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
@@ -99,11 +108,16 @@ impl TestServer {
                 return Err(err);
             }
         };
+        // The tests never read `VITRAL_NODE` or the external-writes variables from the environment.
+        let ext = match ext {
+            Some(ext) => Ok(ext),
+            None => crate::extwrites::Config::from_env(),
+        };
         let booted = match ext {
-            Some(ext) => {
-                Engine::boot_with_ext(pool, dir, worker, file_root.clone(), access, source, ext).await
+            Ok(ext) => {
+                Engine::boot_with_node(pool, dir, worker, file_root.clone(), access, source, ext, node).await
             }
-            None => Engine::boot_with_source(pool, dir, worker, file_root.clone(), access, source).await,
+            Err(err) => Err(err),
         };
         let engine = match booted {
             Ok(engine) => engine,

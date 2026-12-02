@@ -60,6 +60,10 @@ export class VitralHttpClient {
     return this.call("mutation", path, args, opts?.idempotencyKey);
   }
 
+  /**
+   * Runs a public action once and returns its value. Nothing is stored and the engine never retries
+   * it; a caller that retries a failed call may run it twice. No `idempotencyKey` is sent.
+   */
   action(path: string, args: Args): Promise<Json> {
     return this.call("action", path, args);
   }

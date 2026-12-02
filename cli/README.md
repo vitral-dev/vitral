@@ -208,9 +208,9 @@ the environment over flags, which other users of the machine can see in the proc
   is "filtered, sorted rows plus a count", which is what the data browser offers.
 - `functions` reads the argument and return types from the `api` declarations the engine generates
   for its live registry (`GET /admin/functions`), one line per public function.
-- `run` uses `POST /api/query` and `POST /api/mutation`. The engine does not run actions over HTTP
-  (`POST /api/action` answers 400): an action runs as a job scheduled by a mutation, so `run` refuses
-  one and says to call that mutation. Only `public` functions can be called.
+- `run` uses `POST /api/query` and `POST /api/mutation`. It does not call actions, although
+  `POST /api/action` runs them: an action reaches outside the engine, so `run` refuses one and says to
+  call the mutation that schedules it. Only `public` functions can be called.
 - `vitral logs --follow` streams `GET /admin/logs?follow=1` (NDJSON: the last `--limit` lines, then each
   new one, polled by the engine every half second). It prints each line as it arrives (no `last id:`
   trailer); lines appear about 2 s after they are written, because while following the engine sends

@@ -87,6 +87,7 @@ internalMutation("internalOne", { args: {}, handler: async (ctx, args) => 1 });
 query("noAccess", { args: { tenantId: v.string() }, handler: async (ctx, args) => 1 });
 mutation("noAccessNoTenant", { args: {}, handler: async (ctx, args) => 1 });
 action("publicAction", { args: {}, handler: async (ctx, args) => 1 });
+action("actionUser", { args: {}, access: "user", handler: async (ctx, args) => 1 });
 "#;
 
 #[tokio::test]
@@ -116,15 +117,16 @@ async fn access_check_lists_modes_and_gaps() {
         assert_eq!(mode, "MISSING", "{name}");
         assert!(!detail.trim().is_empty() && detail != "-", "{name}: {detail:?}");
     }
+    // A public action is a public function like the others: it lists its mode, or is missing it.
     assert_eq!(at("publicAction").0, "action");
+    assert_eq!(at("actionUser"), ("action".into(), "user".into(), "-".into()));
     assert!(at("noAccess").2.contains("member"), "with tenantId it suggests member: {text}");
     assert!(report.has_problems());
-    assert_eq!(report.missing.len(), 2);
-    assert_eq!(report.public_actions, vec!["publicAction".to_string()]);
+    assert_eq!(report.missing.len(), 3);
     // The summary counts by mode.
     let summary = text.lines().last().unwrap();
-    assert!(summary.starts_with("summary: 13 public functions"), "{summary}");
-    for part in ["member=1", "admin=1", "role=1", "self=1", "user=1", "server=1", "project=1", "public=2", "custom=1", "without access=2", "public actions=1"] {
+    assert!(summary.starts_with("summary: 14 public functions"), "{summary}");
+    for part in ["member=1", "admin=1", "role=1", "self=1", "user=2", "server=1", "project=1", "public=2", "custom=1", "without access=3"] {
         assert!(summary.contains(part), "{part} in {summary}");
     }
     // Without GITHUB_ACTIONS there are no annotations; with it, one per function that is missing access.
@@ -133,7 +135,7 @@ async fn access_check_lists_modes_and_gaps() {
     let warnings: Vec<&str> = annotated.lines().filter(|l| l.starts_with("::warning title=access::")).collect();
     assert_eq!(warnings.len(), 3, "{annotated}");
     assert!(warnings.iter().any(|w| w.contains("noAccess does not declare access")));
-    assert!(warnings.iter().any(|w| w.contains("publicAction is a public action")));
+    assert!(warnings.iter().any(|w| w.contains("publicAction does not declare access")));
 }
 
 const SUGGEST: &str = r#"
@@ -254,7 +256,7 @@ fn access_check_strict_exits_with_error() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("open\tquery\tMISSING\t"), "{stdout}");
 
-    // With --strict, the missing one and the public action exit with an error; the clean one with 0.
+    // With --strict, a function without access (an action too) exits with an error; the clean one with 0.
     for dir in [&missing, &action] {
         let out = bin(&["access", "check", &path(dir), "--strict"]);
         assert!(!out.status.success(), "should have failed: {}", String::from_utf8_lossy(&out.stdout));
@@ -296,6 +298,6 @@ fn access_check_repo_is_clean() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!stdout.contains("MISSING\t"), "[{rel}] {stdout}");
-        assert!(stdout.contains("without access=0 · public actions=0"), "[{rel}] {stdout}");
+        assert!(stdout.contains("without access=0"), "[{rel}] {stdout}");
     }
 }

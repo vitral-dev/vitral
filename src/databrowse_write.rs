@@ -623,6 +623,7 @@ mod tests {
             internal: false,
             http: false,
             access: Some(access),
+            tier: crate::registry::Tier::Strict,
         }
     }
 

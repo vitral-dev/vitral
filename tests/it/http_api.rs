@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use vitral::apikeys::{self, AuthError};
 use vitral::harness::{self, TestServer, WsClient};
-use vitral::http_api::ACTION_HTTP_ERROR;
 use vitral::limits::MAX_API_BODY_BYTES;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -446,7 +445,7 @@ async fn query_and_mutation_with_key_and_websocket_still_works() {
 }
 
 #[tokio::test]
-async fn action_neither_schedules_nor_runs() {
+async fn an_internal_action_is_not_callable_and_runs_nothing() {
     let server = TestServer::start(&harness::scenes_dir(), false)
         .await
         .unwrap();
@@ -481,7 +480,9 @@ async fn action_neither_schedules_nor_runs() {
         &[],
     )
     .await;
-    assert_error(&res, 400, ACTION_HTTP_ERROR);
+    // `deliverPing` is an `internalAction`: for a client it does not exist, as for a query. Public
+    // actions are covered by `action_dispatch`.
+    assert_error(&res, 404, "function not registered: deliverPing");
 
     let after: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM jobs")
         .fetch_one(server.pool())

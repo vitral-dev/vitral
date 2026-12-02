@@ -98,15 +98,69 @@ pub fn sha256_hex(text: &str) -> String {
 /// component (`components.rs`).
 pub const APP_UNIT: &str = "app";
 
+/// Largest `"use node"` module a deploy accepts, in bytes. It travels in the same request body as
+/// the scene bundle (`MAX_DEPLOY_BODY_BYTES`).
+pub const MAX_NODE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The bundled `"use node"` module of the app unit (an ES module, bundled by the CLI for
+/// `platform: "node"`) and the actions it exports.
+///
+/// A request carries only `{"js": "<module>"}`. The engine asks a Node worker what the module
+/// exports (`Engine::deploy`, `node::pool::NodePool::analyze`) and keeps the answer in `actions`;
+/// what a client says about the exports is not read. The unit is stored as `{"hash", "actions"}`
+/// and the module itself once, by hash, in `node_artifacts`, so a boot needs no Node to register
+/// the actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeUnit {
+    /// SHA-256 of the module's source, lowercase hex.
+    pub hash: String,
+    /// The module. Empty only for a stored unit whose artifact has not been read back yet (`latest`).
+    pub source: String,
+    /// What the module exports. Empty until analyzed.
+    pub actions: Vec<NodeAction>,
+}
+
+/// One export of a `"use node"` module, as the worker reports it: the declaration of a strict
+/// `action(...)`, in the same JSON (`args` and `returns` are validators, `access` is the
+/// declared access).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAction {
+    pub name: String,
+    pub args: Value,
+    pub returns: Option<Value>,
+    pub access: Option<Value>,
+}
+
+impl NodeAction {
+    fn to_json(&self) -> Value {
+        json!({ "name": self.name, "args": self.args, "returns": self.returns, "access": self.access })
+    }
+
+    fn parse(value: &Value) -> Result<Self, String> {
+        let name = value.get("name").and_then(Value::as_str).filter(|name| !name.is_empty());
+        let args = value.get("args").filter(|args| args.is_object());
+        match (name, args) {
+            (Some(name), Some(args)) => Ok(Self {
+                name: name.to_string(),
+                args: args.clone(),
+                returns: value.get("returns").filter(|v| !v.is_null()).cloned(),
+                access: value.get("access").filter(|v| !v.is_null()).cloned(),
+            }),
+            _ => Err("each action needs a name and an args object".into()),
+        }
+    }
+}
+
 /// One unit of a deploy: a name, its scene script (an IIFE that registers at runtime) and, for a
 /// component, its manifest and optional install `options` (`components::parse_options`). The app
-/// unit has neither.
+/// unit has neither, and may carry a `"use node"` module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
     pub js: String,
     pub manifest: Option<crate::components::Manifest>,
     pub options: Option<Value>,
+    pub node: Option<NodeUnit>,
 }
 
 /// The units of a deploy, as `POST /admin/deploy` and `POST /admin/codegen` receive them and as
@@ -139,11 +193,27 @@ const UNITS_SHAPE: &str = r#"{"units": [{"name": "app", "js": "<bundle>"}]}"#;
 impl Units {
     /// The single `app` unit with `js`.
     pub fn app(js: impl Into<String>) -> Self {
-        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into(), manifest: None, options: None }])
+        Self(vec![Unit { name: APP_UNIT.to_string(), js: js.into(), manifest: None, options: None, node: None }])
     }
 
     pub fn list(&self) -> &[Unit] {
         &self.0
+    }
+
+    /// The app unit's `"use node"` module, if it has one.
+    pub fn node(&self) -> Option<&NodeUnit> {
+        self.0.iter().find(|unit| unit.name == APP_UNIT).and_then(|unit| unit.node.as_ref())
+    }
+
+    pub fn node_mut(&mut self) -> Option<&mut NodeUnit> {
+        self.0.iter_mut().find(|unit| unit.name == APP_UNIT).and_then(|unit| unit.node.as_mut())
+    }
+
+    /// The module as the Node pool loads it.
+    pub fn node_module(&self) -> Option<Arc<crate::node::pool::Artifact>> {
+        self.node().map(|node| {
+            Arc::new(crate::node::pool::Artifact { hash: node.hash.clone(), source: node.source.clone() })
+        })
     }
 
     /// The `app` unit's script.
@@ -206,6 +276,16 @@ impl Units {
     /// `options` that pass `components::parse_options` (code `bad_request` otherwise); no name
     /// twice. Other properties of a unit are ignored and not kept.
     pub fn parse(value: &Value) -> Result<Self, UnitsError> {
+        Self::parse_as(value, false)
+    }
+
+    /// `parse` for a stored row (`scene_bundles.units`): the app unit's `node` is
+    /// `{"hash", "actions"}`, without the module (`latest` reads it back).
+    fn parse_stored(value: &Value) -> Result<Self, UnitsError> {
+        Self::parse_as(value, true)
+    }
+
+    fn parse_as(value: &Value, stored: bool) -> Result<Self, UnitsError> {
         let Value::Array(items) = value else {
             return Err(UnitsError::bad(format!("\"units\" must be an array: expected {UNITS_SHAPE}")));
         };
@@ -236,6 +316,15 @@ impl Units {
                     format!("units[{at}]: unit {name:?} appears twice")
                 }));
             }
+            let node = match map.get("node") {
+                None | Some(Value::Null) => None,
+                Some(_) if name != APP_UNIT => {
+                    return Err(UnitsError::bad(format!(
+                        "units[{at}]: only the \"{APP_UNIT}\" unit can carry a \"node\" module"
+                    )));
+                }
+                Some(raw) => Some(parse_node(at, raw, stored)?),
+            };
             let (manifest, options) = if name == APP_UNIT {
                 if map.contains_key("manifest") {
                     return Err(UnitsError::bad(format!(
@@ -267,7 +356,7 @@ impl Units {
                 };
                 (Some(manifest), options)
             };
-            units.push(Unit { name: name.clone(), js: js.clone(), manifest, options });
+            units.push(Unit { name: name.clone(), js: js.clone(), manifest, options, node });
         }
         if !units.iter().any(|unit| unit.name == APP_UNIT) {
             return Err(UnitsError::bad(format!(
@@ -291,6 +380,12 @@ impl Units {
                     if let Some(options) = &unit.options {
                         out["options"] = options.clone();
                     }
+                    if let Some(node) = &unit.node {
+                        out["node"] = json!({
+                            "hash": node.hash,
+                            "actions": node.actions.iter().map(NodeAction::to_json).collect::<Vec<_>>(),
+                        });
+                    }
                     out
                 })
                 .collect(),
@@ -299,8 +394,8 @@ impl Units {
 
     /// The canonical encoding the bundle hash is taken over. Compact JSON (no whitespace) of the
     /// array of units in list order; each unit is an object with its keys in lexicographic order:
-    /// `js` and `name` for the app, `js`, `manifest`, `name` and (only when the unit has them)
-    /// `options` for a component; the manifest and the options have their object keys sorted at
+    /// `js` and `name` for the app (plus `node`, the module's SHA-256, when it has one), `js`,
+    /// `manifest`, `name` and (only when the unit has them) `options` for a component; the manifest and the options have their object keys sorted at
     /// every level (`components::canonical_json`); strings are
     /// escaped as `serde_json` writes them, which for any valid UTF-8 text is what
     /// `JSON.stringify` writes too (and so are integers). For the app unit alone:
@@ -315,10 +410,14 @@ impl Units {
                 let manifest = unit.manifest.as_ref().map_or(String::new(), |manifest| {
                     format!("\"manifest\":{},", crate::components::canonical_json(&manifest.raw))
                 });
+                let node = unit
+                    .node
+                    .as_ref()
+                    .map_or(String::new(), |node| format!(",\"node\":{}", text(&node.hash)));
                 let options = unit.options.as_ref().map_or(String::new(), |options| {
                     format!(",\"options\":{}", crate::components::canonical_json(options))
                 });
-                format!("{{\"js\":{},{manifest}\"name\":{}{options}}}", text(&unit.js), text(&unit.name))
+                format!("{{\"js\":{},{manifest}\"name\":{}{node}{options}}}", text(&unit.js), text(&unit.name))
             })
             .collect();
         format!("[{}]", items.join(","))
@@ -329,6 +428,37 @@ impl Units {
     pub fn sha256(&self) -> String {
         sha256_hex(&self.canonical())
     }
+}
+
+/// The `node` of a unit: `{"js"}` in a request, `{"hash", "actions"}` in a stored row.
+fn parse_node(at: usize, raw: &Value, stored: bool) -> Result<NodeUnit, UnitsError> {
+    let bad = |what: &str| UnitsError::bad(format!("units[{at}].node {what}"));
+    let Value::Object(map) = raw else {
+        return Err(bad("must be an object: {\"js\": \"<ES module>\"}"));
+    };
+    if !stored {
+        let Some(Value::String(js)) = map.get("js").filter(|js| js.as_str().is_some_and(|s| !s.is_empty())) else {
+            return Err(bad("needs a non-empty string \"js\": the bundled ES module"));
+        };
+        if js.contains('\0') {
+            return Err(bad("contains the NUL character (\\u0000)"));
+        }
+        if js.len() > MAX_NODE_BYTES {
+            return Err(bad(&format!("is too large: {} bytes (limit {MAX_NODE_BYTES})", js.len())));
+        }
+        return Ok(NodeUnit { hash: sha256_hex(js), source: js.clone(), actions: Vec::new() });
+    }
+    let hash = map.get("hash").and_then(Value::as_str).filter(|h| !h.is_empty());
+    let actions = map.get("actions").and_then(Value::as_array);
+    let (Some(hash), Some(actions)) = (hash, actions) else {
+        return Err(bad("is stored without its hash and actions"));
+    };
+    let actions = actions
+        .iter()
+        .map(NodeAction::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| bad(&err))?;
+    Ok(NodeUnit { hash: hash.to_string(), source: String::new(), actions })
 }
 
 /// Reads the units of a `POST /admin/deploy` or `POST /admin/codegen` body. A top-level `js` body
@@ -369,13 +499,31 @@ pub async fn latest(pool: &PgPool) -> Result<Option<Bundle>, String> {
     .fetch_optional(pool)
     .await
     .map_err(|err| format!("scene_bundles: {err}"))?;
-    Ok(row.map(|(id, sha256, js, units, applied_at)| {
-        let units = match units {
-            None => Ok(Units::app(js)),
-            Some(stored) => Units::parse(&stored).map_err(|err| format!("stored units: {}", err.message)),
-        };
-        Bundle { id, sha256, units, applied_at }
-    }))
+    let Some((id, sha256, js, units, applied_at)) = row else {
+        return Ok(None);
+    };
+    let units = match units {
+        None => Ok(Units::app(js)),
+        Some(stored) => match Units::parse_stored(&stored) {
+            Ok(units) => hydrate_node(pool, units).await,
+            Err(err) => Err(format!("stored units: {}", err.message)),
+        },
+    };
+    Ok(Some(Bundle { id, sha256, units, applied_at }))
+}
+
+/// Reads the app unit's module back from `node_artifacts`.
+async fn hydrate_node(pool: &PgPool, mut units: Units) -> Result<Units, String> {
+    let Some(node) = units.node_mut() else {
+        return Ok(units);
+    };
+    let source: Option<String> = sqlx::query_scalar("SELECT source FROM node_artifacts WHERE sha256 = $1")
+        .bind(&node.hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| format!("node_artifacts: {err}"))?;
+    node.source = source.ok_or_else(|| format!("the stored node module {} is missing", node.hash))?;
+    Ok(units)
 }
 
 /// Stores a bundle that passed validation and reconciliation, and prunes old history. `Engine::deploy`
@@ -394,11 +542,28 @@ pub(crate) async fn store(pool: &PgPool, sha256: &str, units: &Units) -> Result<
     .fetch_one(&mut *tx)
     .await
     .map_err(e)?;
+    if let Some(node) = units.node() {
+        sqlx::query("INSERT INTO node_artifacts (sha256, source) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING")
+            .bind(&node.hash)
+            .bind(&node.source)
+            .execute(&mut *tx)
+            .await
+            .map_err(e)?;
+    }
     sqlx::query(
         "DELETE FROM scene_bundles WHERE id NOT IN \
          (SELECT id FROM scene_bundles ORDER BY id DESC LIMIT $1)",
     )
     .bind(BUNDLE_HISTORY)
+    .execute(&mut *tx)
+    .await
+    .map_err(e)?;
+    // A module no remaining bundle refers to goes with the bundles that did.
+    sqlx::query(
+        "DELETE FROM node_artifacts a WHERE NOT EXISTS ( \
+           SELECT 1 FROM scene_bundles b, jsonb_array_elements(coalesce(b.units, '[]'::jsonb)) u \
+           WHERE u->'node'->>'hash' = a.sha256)",
+    )
     .execute(&mut *tx)
     .await
     .map_err(e)?;
@@ -418,6 +583,9 @@ pub enum DeployError {
     PushRequired,
     /// Another deploy is running in this process.
     InProgress,
+    /// The app unit carries a `"use node"` module and this engine runs without Node
+    /// (`VITRAL_NODE`). Nothing changed. The text names what to set.
+    NodeUnavailable(String),
     /// The JS of all units together exceeds `MAX_BUNDLE_BYTES`.
     TooLarge(usize),
     /// Evaluation, registration, `access` or cron validation failed. Nothing changed.
@@ -441,7 +609,7 @@ impl DeployError {
             Self::TooLarge(len) => {
                 format!("bundle too large: {len} bytes of JS across all units (limit {MAX_BUNDLE_BYTES})")
             }
-            Self::Invalid(err) | Self::Component(err) => err.clone(),
+            Self::Invalid(err) | Self::Component(err) | Self::NodeUnavailable(err) => err.clone(),
             Self::Reconcile(err) => format!("reconcile failed: {err}"),
             Self::Store(err) => format!("could not store the bundle: {err}"),
         }
@@ -451,6 +619,7 @@ impl DeployError {
         match self {
             Self::PushRequired => "push_mode_required",
             Self::InProgress => "deploy_in_progress",
+            Self::NodeUnavailable(_) => crate::node::runtime::UNAVAILABLE_CODE,
             Self::TooLarge(_) => "bundle_too_large",
             Self::Invalid(_) => "invalid_bundle",
             Self::Component(_) => "component_load_error",
@@ -461,7 +630,7 @@ impl DeployError {
 
     fn status(&self) -> StatusCode {
         match self {
-            Self::PushRequired | Self::InProgress => StatusCode::CONFLICT,
+            Self::PushRequired | Self::InProgress | Self::NodeUnavailable(_) => StatusCode::CONFLICT,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Invalid(_) | Self::Component(_) | Self::Reconcile(_) => StatusCode::BAD_REQUEST,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -471,7 +640,7 @@ impl DeployError {
     /// A failed attempt worth showing in `GET /admin/functions`. A refused one (wrong mode,
     /// another deploy running) is not.
     fn is_attempt(&self) -> bool {
-        !matches!(self, Self::PushRequired | Self::InProgress)
+        !matches!(self, Self::PushRequired | Self::InProgress | Self::NodeUnavailable(_))
     }
 }
 
@@ -627,6 +796,7 @@ pub fn functions_json(registry: &Registry) -> Value {
                 "name": name,
                 "unit": registry.func_unit(name),
                 "kind": func.kind.as_str(),
+                "runtime": func.tier.as_str(),
                 "visibility": visibility,
                 "access": func.access.as_ref().map(|access| access.label()),
             })

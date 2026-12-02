@@ -1354,6 +1354,7 @@ mod tests {
             internal: true,
             http: false,
             access: None,
+            tier: crate::registry::Tier::Strict,
         };
         let declare = |reg: &mut Registry, unit: &str, name: &str| {
             reg.set_unit(unit.into());
@@ -1664,7 +1665,15 @@ mod tests {
         let args = args.iter().map(|(field, v)| (field.to_string(), v.clone())).collect();
         reg.insert(
             name.into(),
-            crate::registry::Func { kind, args, returns: None, internal, http, access: None },
+            crate::registry::Func {
+                kind,
+                args,
+                returns: None,
+                internal,
+                http,
+                access: None,
+                tier: crate::registry::Tier::Strict,
+            },
         );
     }
 

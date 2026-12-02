@@ -295,7 +295,7 @@ async fn commit_attempts(
             .map_err(|_| CallFail::internal("registry lock poisoned"))?
             .get(name)
             .and_then(crate::access::expected_policy),
-        gate_only: false,
+        ..Default::default()
     };
     // A retry after a conflict does not keep the earlier attempt's log lines.
     let log_mark = crate::logs::mark();

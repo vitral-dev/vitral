@@ -1,9 +1,8 @@
 //! Cheap access lint. This is a text heuristic, not a program analysis.
 //!
 //! It flags, at file level:
-//! - a public `query`, `mutation`, or `httpAction` whose definition has no `access` key
+//! - a public `query`, `mutation`, `action`, or `httpAction` whose definition has no `access` key
 //!   ("missing access"): this is what `VITRAL_ACCESS=enforce` rejects at load time;
-//! - a public `action` ("use internalAction"): it is not called from outside and does not load under `enforce`;
 //! - a `query` or `mutation` with `access: { custom: … }` whose `args` declares `tenantId` and whose
 //!   body never calls `requireMember` (nor an access helper in the same file): the guard for
 //!   a `custom` policy belongs in the handler, and `tenantId` in the arguments is chosen by the caller.
@@ -821,12 +820,6 @@ pub fn check_source(file: &str, source: &str) -> Vec<Finding> {
         };
         let line = line_of(source, start);
         let finding = |message: String| Finding { file: file.to_string(), line, kind, name: name.clone(), message };
-        if kind == "action" {
-            findings.push(finding(
-                "public action: cannot be called from outside and does not load under enforce; change it to internalAction".to_string(),
-            ));
-            continue;
-        }
         match declared_access(&sc, source, open, close) {
             Declared::Missing => {
                 findings.push(finding(missing_message(kind, declares_tenant_id(&sc, source, open, close))));
@@ -1004,7 +997,6 @@ fn only_project_key_check(text: &str) -> bool {
 /// | calls it with a literal `{ role: … }` | `{ role: [...] }` |
 /// | compares `serverKey().tenantId === null` (not in an `||` chain) and does not call `getUserIdentity` | `"project"` |
 /// | compares `kind !== "server"` | `"server"` |
-/// | is a public `action` | `internalAction` |
 /// | is an `httpAction` that calls `ctx.crypto.hmacSha256` | `{ public: "signed webhook" }` |
 pub fn suggest(source: &str) -> Vec<(String, String)> {
     let sc = scan(source);
@@ -1018,9 +1010,7 @@ pub fn suggest(source: &str) -> Vec<(String, String)> {
             _ => def_name(source, code, open),
         };
         let text = compact(code, open, close + 1);
-        let suggestion = if kind == "action" {
-            Some("internalAction (a public action cannot be called from outside)".to_string())
-        } else if let Some(reason) = marker_text(&sc, PUBLIC_TAG, stmt, close) {
+        let suggestion = if let Some(reason) = marker_text(&sc, PUBLIC_TAG, stmt, close) {
             Some(format!("access: {{ custom: {reason:?} }} (the guard goes in the handler; marked `{PUBLIC_TAG}`)"))
         } else if kind == "httpAction" {
             calls(code, open, close, "hmacSha256", true)
@@ -1429,14 +1419,15 @@ query("a", { args: { tenantId: v.string() }, handler: async () => 1 });"#,
     }
 
     #[test]
-    fn public_action_is_a_finding_and_internal_is_not() {
+    fn public_action_needs_access_like_a_mutation_and_internal_does_not() {
         let found = lint(
             r#"action("deliverPing", { args: {}, handler: async () => 1 });
+action("declared", { args: {}, access: "user", handler: async () => 1 });
 internalAction("ok", { args: {}, handler: async () => 1 });"#,
         );
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].kind, found[0].name.as_str()), ("action", "deliverPing"));
-        assert!(found[0].message.contains("internalAction"), "{}", found[0]);
+        assert!(found[0].message.starts_with("missing access"), "{}", found[0]);
         // A method call named `action` is not a definition.
         assert!(lint("ctx.action(\"x\", {});").is_empty());
     }
