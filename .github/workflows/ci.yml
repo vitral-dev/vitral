@@ -145,6 +145,14 @@ jobs:
       - name: OpenAI app (bun test)
         working-directory: apps/openai
         run: bun test
+      # The Resend app (apps/resend): its integration test deploys it to target/debug/vitral with a
+      # project that binds onResult. It never calls the Resend API. The CLI install is repeated here
+      # so this step does not depend on the members step above (a no-op when already installed).
+      - name: Resend app (bun test)
+        working-directory: apps/resend
+        run: |
+          (cd ../../cli && bun install --frozen-lockfile)
+          bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -220,6 +228,15 @@ jobs:
         working-directory: apps/openai
         run: |
           bun test test/openai.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
+      # The Resend app without an engine or a network: its manifest, its descriptor, server.ts (and
+      # the action and lib files it imports) bundled by the CLI and run against a fake ctx, then its
+      # public types and its server code against the scene globals.
+      - name: Resend app (unit tests, tsc)
+        working-directory: apps/resend
+        run: |
+          bun test test/resend.test.ts
           bunx -p typescript@5.9.3 tsc -p tsconfig.json
           bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
       # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts

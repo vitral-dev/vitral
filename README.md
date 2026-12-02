@@ -138,7 +138,7 @@ In this repo:
 - [docs/cli.md](docs/cli.md): the engine's operations CLI (`vitral keys`, `vitral logs`, …)
 - [cli/README.md](cli/README.md): the developer CLI (`vitral dev`, `vitral deploy`, `vitral codegen`)
   and installable components (`vitral.config.ts`; [members](components/members/README.md)) and apps
-  ([Stripe](apps/stripe/README.md), [OpenAI](apps/openai/README.md))
+  ([Stripe](apps/stripe/README.md), [OpenAI](apps/openai/README.md), [Resend](apps/resend/README.md))
 - [docs/roadmap.md](docs/roadmap.md): what is not there yet
 
 ## Community
@@ -158,6 +158,6 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 The engine, `ui/data-browser`, and `ui/console-core` are licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
 The client packages (`client/`, `client/auth/`, `client/orgs/`, `ui/auth-ui/`, `cli/`), the members
-component (`components/members/`), the Stripe and OpenAI apps (`apps/stripe/`, `apps/openai/`), and the copy-in typings and
+component (`components/members/`), the Stripe, OpenAI and Resend apps (`apps/stripe/`, `apps/openai/`, `apps/resend/`), and the copy-in typings and
 templates under `scenes/` and `templates/` are licensed under the MIT License (see each folder's `LICENSE` and [NOTICE](NOTICE)).
 "Vitral" is a trademark of its owner; the license does not grant permission to use it.

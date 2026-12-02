@@ -25,6 +25,7 @@ cargo test
 (cd components/members && bun test)   # after the cli install; starts target/debug/vitral
 (cd apps/stripe && bun test)          # same; no call to Stripe
 (cd apps/openai && bun test)          # the OpenAI app; same; no network and no real key
+(cd apps/resend && bun test)          # the Resend app; test/resend.test.ts alone needs no engine
 ```
 
 The tests in `tests/` are the contract. A change in behaviour comes with a test that fails
