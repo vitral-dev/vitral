@@ -223,7 +223,6 @@ describe("which engine is local", () => {
       "http://localhost.example.com",
       "http://notlocalhost",
       "http://dev.localhost:8080",
-      "http://localhost.example.com",
       "http://128.0.0.1",
       "http://[::2]",
       "http://[::ffff:10.0.0.1]",

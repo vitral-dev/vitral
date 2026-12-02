@@ -113,7 +113,9 @@ describe.skipIf(SKIP)("the engine tools against a real engine", () => {
     mkdirSync(join(root, "scenes"), { recursive: true });
     writeFileSync(join(root, "scenes/app.ts"), SCENE);
     server = await startServer({
-      dbPrefix: "vitral_cli_tools_",
+      // startServer appends 32 hex chars and the engine rejects database names over 48 bytes
+      // (the browser role must fit in 63), so the prefix must stay at 16 characters or fewer.
+      dbPrefix: "vitral_tools_",
       env: {
         VITRAL_SCENES_SOURCE: "push",
         VITRAL_ADMIN_TOKEN: ADMIN_TOKEN,

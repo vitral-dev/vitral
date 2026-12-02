@@ -192,7 +192,7 @@ describe("skills", () => {
   });
 });
 
-const NPM_INSTALL = /npm (install|i|add) (-g )?@vitral-dev\/cli|npx @vitral-dev\/cli|npx vitral mcp|bunx vitral mcp|npm install -g vitral/g;
+const NPM_INSTALL = /npm (install|i|add) (-g )?@vitral-dev\/cli|npx @vitral-dev\/cli|\b(?:npx|bunx) (?:-{1,2}[\w-]+ )*vitral\b(?: [\w-]+)?|npm install -g vitral/g;
 const WARNING = /\b(do not|don't|never)\b/i;
 
 /**
@@ -246,6 +246,10 @@ describe("docs", () => {
     expect(npmInstallClaims("Install it with `npm install @vitral-dev/cli`.")).toEqual(["npm install @vitral-dev/cli"]);
     // The warning covers its own sentence only: a later sentence is an instruction again.
     expect(npmInstallClaims("Do not use npm. Run `npx vitral mcp` to start.")).toEqual(["npx vitral mcp"]);
+    // Any `npx vitral` / `bunx vitral` form is a claim, not just `mcp`.
+    expect(npmInstallClaims("Run `npx vitral doctor`.")).toEqual(["npx vitral doctor"]);
+    expect(npmInstallClaims("Run `bunx -y vitral` first.")).toEqual(["bunx -y vitral"]);
+    expect(npmInstallClaims("Never run bunx vitral env list.")).toEqual([]);
     expect(npmInstallClaims(`${warning}\nnpm i -g @vitral-dev/cli`)).toEqual(["npm i -g @vitral-dev/cli"]);
   });
 });

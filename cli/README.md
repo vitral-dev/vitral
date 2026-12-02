@@ -29,10 +29,11 @@ program with the same name, and whichever comes first on your `PATH` wins. Run t
 your project's dependencies, not a global install:
 
 ```sh
-npx vitral dev            # npm
-bunx vitral dev           # bun
 ./node_modules/.bin/vitral dev
 ```
+
+This package is not published to npm, so `npx` and `bunx` have nothing to fetch: build it from this
+repository and call the binary by path.
 
 The two programs overlap in vocabulary on purpose, so a command you know from the operations CLI
 means the same thing here. They differ in how they work:
@@ -152,7 +153,7 @@ same arguments, apply the same safety rules and return the same data. Nothing el
 | `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
 | `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
 | `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
-| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin. **Changes the engine** | `PUT /admin/env/{name}` |
+| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --version` prints 0.0.0, the developer CLI, before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
 | `vitral env remove <name>` | Remove a variable from the engine's table (a container variable stays). Also spelled `vitral env unset`. **Changes the engine** | `DELETE /admin/env/{name}` |
 | `vitral keys list` | Server keys: id, name, tenant scope, created, last used, revoked. Never the key, a prefix of it or its hash | `GET /admin/keys` |
 | `vitral mcp start` | The same tools as an MCP server (below) | |

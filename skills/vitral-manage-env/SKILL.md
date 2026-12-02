@@ -24,6 +24,7 @@ vitral env remove ACME_API_KEY --json      # `vitral env unset` is the same comm
 - **Set a value without putting it on the command line.** `vitral env set NAME VALUE` works, but a
   value in an argument is visible to other users of the machine and lands in shell history. Pipe it
   instead, from where the user keeps it, with `-` as the value: `printf %s "$ACME_API_KEY" | vitral env set ACME_API_KEY -`. Without `-` the command does not read stdin.
+  The engine image's own `vitral env set NAME -` stores a literal `-` (it only reads stdin when the value is left out), so check that `vitral --version` prints 0.0.0 (the developer CLI) before piping a secret.
   Never invent, generate or look up a secret yourself: use only a value the user gave you for this.
   The command never echoes the value.
 - The engine applies a change at once, without a restart. A name starts with a letter and has only
