@@ -29,11 +29,13 @@ infrastructure.
 - No Redis or pub/sub to operate
 - A scheduler for delayed and recurring work
 - Auth built in
+- A self-host console: data browser, logs, env vars, API keys, SQL readers, and metrics
+- Installable components, configured in `vitral.config.ts` (members ships in this repo)
 - Self-hostable as a single Rust binary
 
 ## Quick start
 
-You need Rust, Docker, and (for the client tests) Bun.
+You need Rust, Docker, and Bun (Bun is used for the developer CLI, the console, and the client tests).
 
 ```bash
 docker compose up -d postgres                       # Postgres 17 + pgvector on 127.0.0.1:54329
@@ -48,8 +50,9 @@ cd client && bun test
 
 ### `vitral dev`
 
-For development, start the engine with `VITRAL_SCENES_SOURCE=push` and use the npm CLI in `cli/`
-(`@vitral-dev/cli`) to bundle your scenes and push them on every save:
+For development, start the engine with `VITRAL_SCENES_SOURCE=push` and use the developer CLI in `cli/`
+(`@vitral-dev/cli`, not published to npm yet) to bundle your scenes and push them on every save.
+Build it from this repository; do not `npm install @vitral-dev/cli` or `npx vitral`.
 
 ```bash
 export VITRAL_SCENES_SOURCE=push
@@ -64,8 +67,26 @@ cd cli && bun install --frozen-lockfile && bun run build
 bundle. See [cli/README.md](cli/README.md). The same CLI inspects a running engine (`vitral status`,
 `tables`, `data`, `functions`, `logs`, `env`) and serves those tools as an MCP server (`vitral mcp start`).
 
-Without Rust on the host, `docker-compose.dev.yml` builds and runs the engine with its Postgres, on
-127.0.0.1 only; see [docs/self-host.md](docs/self-host.md#without-rust-the-engine-in-docker).
+Without Rust on the host, `docker-compose.dev.yml` builds the engine from this repository and runs it
+with its Postgres, on 127.0.0.1 only. There is no published engine image yet, so there is nothing to
+`docker pull`; the first `--build` compiles it. See
+[docs/self-host.md](docs/self-host.md#without-rust-the-engine-in-docker).
+
+### Run the published image
+
+Each release publishes a signed engine image (linux/amd64 only for now) to GitHub Container Registry
+(verifying needs cosign 3.x or later):
+
+```bash
+docker pull ghcr.io/vitral-dev/vitral:0.1.0
+docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # pin the digest in production
+cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+  --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Mount your scenes at `/app/scenes`. See [Run the published image](docs/self-host.md#run-the-published-image)
+for `docker run`, Docker Compose and `gh attestation verify`.
 
 ## How it works
 
@@ -99,9 +120,12 @@ In this repo:
   tenants and access, clients, the WebSocket protocol and the HTTP API
 - [docs/self-host.md](docs/self-host.md): running it locally, deploying it, and the operations
   guides in [docs/operations/](docs/operations)
-- [ui/console-core/README.md](ui/console-core/README.md): the self-host console (admin login and data browser)
+- [ui/console-core/README.md](ui/console-core/README.md): the self-host console (data browser, logs,
+  env vars, API keys, SQL readers, and metrics)
 - [docs/configuration.md](docs/configuration.md): environment variables
-- [docs/cli.md](docs/cli.md): the `vitral` CLI
+- [docs/cli.md](docs/cli.md): the engine's operations CLI (`vitral keys`, `vitral logs`, …)
+- [cli/README.md](cli/README.md): the developer CLI (`vitral dev`, `vitral deploy`, `vitral codegen`)
+  and installable components (`vitral.config.ts`; [members](components/members/README.md))
 - [docs/roadmap.md](docs/roadmap.md): what is not there yet
 
 ## Community
@@ -120,7 +144,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 The engine, `ui/data-browser`, and `ui/console-core` are licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
-The client packages (`client/`, `client/auth/`, `client/orgs/`, `ui/auth-ui/`, `cli/`) and the copy-in typings
-and templates under `scenes/` and `templates/` are licensed under the MIT License (see each folder's
-`LICENSE` and [NOTICE](NOTICE)). "Vitral" is a trademark of its owner; the license does not grant
-permission to use it.
+The client packages (`client/`, `client/auth/`, `client/orgs/`, `ui/auth-ui/`, `cli/`), the members
+component (`components/members/`), and the copy-in typings and templates under `scenes/` and
+`templates/` are licensed under the MIT License (see each folder's `LICENSE` and [NOTICE](NOTICE)).
+"Vitral" is a trademark of its owner; the license does not grant permission to use it.
