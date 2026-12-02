@@ -20,13 +20,18 @@
 //!   batch is run again with each document isolated: that document's entries are cleared, it is
 //!   counted, and the rest continue. The sync is idempotent, so a crash between a batch and the
 //!   cursor update only repeats work.
-//! - Any other error on a document (a timeout, a trigger that fails, anything the database does not
-//!   attribute to the content) fails the pass: the cursor stays and the pass is retried. Such a
-//!   failure is counted per document in `ext_reconcile_skipped`, across passes and restarts. After
-//!   `quarantine_after` failed passes in a row (default 5) the document is quarantined
-//!   (`ext_reconcile_quarantined`): its derived entries are left as they are (clearing them could
-//!   hide a loss), a table walk (including the rebuild after a gap) skips it, and a commit that
-//!   names it is still tried, without failing the pass. A later successful sync removes it.
+//! - Any other error on a document (a trigger that fails, anything the database does not attribute
+//!   to the content) fails the pass: the cursor stays and the pass is retried. An error that the
+//!   database attributes to the statement is counted per document in `ext_reconcile_skipped`
+//!   (one row from the first failure), across passes and restarts. An environmental error (no
+//!   SQLSTATE, or class 08, 53, 55, 57 or 40: a lost connection, a timeout, a lock not available,
+//!   a shutdown) fails the pass but is never counted. At `quarantine_after` failed passes in a row
+//!   (default 5; `attempts >= quarantine_after`) the document is quarantined
+//!   (`ext_reconcile_quarantined`, a per-process counter): its derived entries are left as they
+//!   are (clearing them could hide a loss), and it is still tried by a commit that names it and by
+//!   every table walk, without being able to fail the pass. A later successful sync removes it
+//!   (`DELETE FROM ext_reconcile_skipped` does the same by hand). A content error on a quarantined
+//!   document clears its entries and counts it as invalid, as for any other document.
 //! - A coarse change (`id: "*"`, from a statement over the row cap, an untrusted tenant or a
 //!   transaction over its cap) is rebuilt per table (and tenant, when it names one): the table's
 //!   documents are walked by id in batches, then the entries whose document no longer exists are
@@ -114,7 +119,7 @@ pub fn spawn(
         pool,
         registry,
         kick: Arc::clone(&kick),
-        quarantine_after: cfg.quarantine_after as i32,
+        quarantine_after: i32::try_from(cfg.quarantine_after).unwrap_or(i32::MAX),
     };
     tokio::spawn(async move {
         // Held for as long as this task is the reconciler; closing the connection releases it.
@@ -234,6 +239,27 @@ impl From<String> for BatchFail {
     fn from(msg: String) -> Self {
         Self { msg, doc: None }
     }
+}
+
+/// A quarantined document that failed again and was left as it is. `counts`: the error says
+/// something about the document (see [`counts_against_document`]), so it is counted.
+struct Left {
+    msg: String,
+    counts: bool,
+}
+
+/// Whether a failed sync is counted towards quarantining the document. Only an error the database
+/// attributes to the statement or the data counts. No SQLSTATE (a lost connection, a pool
+/// timeout) and the environmental classes do not: connection (08), resources (53), operator
+/// intervention (57, which includes `57014` statement timeout) and object not in prerequisite
+/// state (55, which includes `55P03` lock not available), and transaction rollback (40). Those
+/// fail the pass and it is retried with the cursor in place.
+fn counts_against_document(sqlstate: Option<&str>) -> bool {
+    sqlstate.is_some_and(|state| {
+        !["08", "53", "57", "55", "40"]
+            .iter()
+            .any(|class| state.starts_with(class))
+    })
 }
 
 /// Longest `last_error` kept in `ext_reconcile_skipped`.
@@ -548,27 +574,30 @@ impl Worker {
 
     /// One batch, and if it fails (a deadlock, a lost connection, or one document the database
     /// cannot store entries for) once more with each document isolated. `walk`: the documents come
-    /// from a table walk, not from commits that name them; a quarantined document is left out of
-    /// a walk (a commit that names it is a write to it, so it is tried again).
+    /// from a table walk, not from commits that name them. A quarantined document is tried again
+    /// either way, without being able to fail the pass.
     ///
-    /// A document whose sync fails in the isolated run with an error that does not classify it as
-    /// invalid is counted in `ext_reconcile_skipped`. At `quarantine_after` failed passes in a row
-    /// it is quarantined: its entries are left as they are, and the batch runs again without it
-    /// failing, so the cursor can move on.
+    /// A document whose sync fails in the isolated run with an error that counts against it (see
+    /// [`counts_against_document`]) is counted in `ext_reconcile_skipped`. At `quarantine_after`
+    /// failed passes in a row it is quarantined: its entries are left as they are, and the batch
+    /// runs again without it failing, so the cursor can move on.
     async fn batch_retrying(&self, docs: &[Doc], walk: bool) -> Result<(), String> {
+        // Documents counted in this call: the rerun that follows must not count them again.
+        let mut counted = BTreeSet::new();
         loop {
-            let first = match self.batch(docs, false, walk).await {
+            let first = match self.batch(docs, false, walk, &counted).await {
                 Ok(done) => return finish(&done),
                 Err(first) => first,
             };
             tokio::time::sleep(Duration::from_millis(200)).await;
-            match self.batch(docs, true, walk).await {
+            match self.batch(docs, true, walk, &counted).await {
                 Ok(done) => return finish(&done),
                 Err(second) => {
                     if let Some((table, id)) = &second.doc {
                         let attempts = note_failure(&self.pool, table, id, &second.msg).await?;
                         self.log_failure(table, id, &second.msg, attempts);
                         if attempts == self.quarantine_after {
+                            counted.insert((table.clone(), id.clone()));
                             continue;
                         }
                     }
@@ -605,9 +634,15 @@ impl Worker {
     /// an invalid vector) has its entries cleared and is counted instead of failing the batch; any
     /// other error still fails it, so the pass is retried and the cursor stays, except for a
     /// quarantined document, which is left as it is. `walk`: a table walk (no `ext-reconcile`
-    /// commit per batch; quarantined documents are skipped). Otherwise the `ext-reconcile` commit
-    /// is written in this transaction.
-    async fn batch(&self, docs: &[Doc], isolate: bool, walk: bool) -> Result<Done, BatchFail> {
+    /// commit per batch). Otherwise the `ext-reconcile` commit is written in this transaction.
+    /// `counted`: documents already counted by the caller on this pass, not counted again.
+    async fn batch(
+        &self,
+        docs: &[Doc],
+        isolate: bool,
+        walk: bool,
+        counted: &BTreeSet<(String, String)>,
+    ) -> Result<Done, BatchFail> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let mut session = Session::new(Mode::Mutation, now_ms(), Arc::clone(&self.registry));
         let mut done = Done::default();
@@ -616,9 +651,6 @@ impl Worker {
         for doc in docs {
             let attempts = failing.get(&(doc.table.clone(), doc.id.clone())).copied();
             let quarantined = attempts.is_some_and(|n| n >= self.quarantine_after);
-            if walk && quarantined {
-                continue;
-            }
             let (mut tenant, data) = lock_row(&mut tx, doc).await?;
             let mut outcome = self
                 .sync_one(&mut tx, &mut session, doc, &tenant, data.as_ref(), isolate, quarantined, &mut done)
@@ -633,10 +665,20 @@ impl Worker {
                         .await?;
                 }
             }
-            if let Some(msg) = outcome {
+            if let Some(left) = outcome {
                 // Quarantined and still failing: its entries are as they were.
-                let attempts = note_failure(&mut *tx, &doc.table, &doc.id, &msg).await?;
-                self.log_failure(&doc.table, &doc.id, &msg, attempts);
+                if !left.counts {
+                    eprintln!(
+                        "vitral: external writes reconcile: {}.{}: {}; left as it is",
+                        doc.table,
+                        doc.id,
+                        crate::envvars::logged(&left.msg)
+                    );
+                } else if !counted.contains(&(doc.table.clone(), doc.id.clone())) {
+                    let attempts =
+                        note_failure(&mut *tx, &doc.table, &doc.id, &left.msg).await?;
+                    self.log_failure(&doc.table, &doc.id, &left.msg, attempts);
+                }
                 continue;
             }
             if attempts.is_some() {
@@ -671,8 +713,10 @@ impl Worker {
     }
 
     /// Rebuilds the entries of one document from `data` (`None`: remove them), in a savepoint.
-    /// `Ok(None)`: done. `Ok(Some(error))`: only for a `tolerate`d (quarantined) document whose
-    /// sync failed with an error that does not classify it as invalid; nothing changed for it.
+    /// `Ok(None)`: done. `Ok(Some(left))`: only for a `tolerate`d (quarantined) document whose
+    /// sync failed with an error that does not classify it as invalid; nothing changed for it. A
+    /// content error (`Fail::User`, class 22 or 54) is handled the same way for a `tolerate`d
+    /// document as in an isolated run: its entries are cleared and it is counted as invalid.
     #[allow(clippy::too_many_arguments)]
     async fn sync_one(
         &self,
@@ -684,7 +728,7 @@ impl Worker {
         isolate: bool,
         tolerate: bool,
         done: &mut Done,
-    ) -> Result<Option<String>, BatchFail> {
+    ) -> Result<Option<Left>, BatchFail> {
         let mut savepoint = tx.begin().await.map_err(db_err)?;
         session.last_sqlstate = None;
         let synced = crate::search::sync_document_lenient(
@@ -719,7 +763,7 @@ impl Worker {
             // an index key or a text that is too big) is isolated. A timeout or a lost connection
             // says nothing about the document, and clearing its entries would be a silent loss.
             Err(Fail::Internal(msg))
-                if isolate
+                if (isolate || tolerate)
                     && session
                         .last_sqlstate
                         .as_deref()
@@ -727,21 +771,23 @@ impl Worker {
             {
                 msg
             }
-            // Any other error: the pass fails and is counted against this document until it is
-            // quarantined; after that the document is left as it is and the batch goes on.
+            // Any other error: the pass fails. If it counts against this document it is counted
+            // until the document is quarantined; after that the document is left as it is and the
+            // batch goes on. An environmental error is never counted.
             Err(Fail::Internal(msg)) => {
+                let counts = counts_against_document(session.last_sqlstate.as_deref());
                 if tolerate {
                     savepoint.rollback().await.map_err(db_err)?;
-                    return Ok(Some(msg));
+                    return Ok(Some(Left { msg, counts }));
                 }
                 return Err(BatchFail {
                     msg: format!("{}.{}: {msg}", doc.table, doc.id),
-                    doc: Some((doc.table.clone(), doc.id.clone())),
+                    doc: counts.then(|| (doc.table.clone(), doc.id.clone())),
                 });
             }
         };
         savepoint.rollback().await.map_err(db_err)?;
-        if !isolate {
+        if !isolate && !tolerate {
             return Err(format!("{}.{}: {msg}", doc.table, doc.id).into());
         }
         // This document alone cannot be synced: leave no stale entry behind.
@@ -750,18 +796,20 @@ impl Worker {
             doc.table, doc.id
         );
         let mut clear = tx.begin().await.map_err(db_err)?;
+        session.last_sqlstate = None;
         let cleared = crate::search::sync_document(
             &mut clear, session, &doc.table, &doc.id, tenant, None, None,
         )
         .await;
         if cleared.is_err() {
+            let counts = counts_against_document(session.last_sqlstate.as_deref());
             if tolerate {
                 clear.rollback().await.map_err(db_err)?;
-                return Ok(Some(msg));
+                return Ok(Some(Left { msg, counts }));
             }
             return Err(BatchFail {
                 msg: format!("{}.{}: {msg}", doc.table, doc.id),
-                doc: Some((doc.table.clone(), doc.id.clone())),
+                doc: counts.then(|| (doc.table.clone(), doc.id.clone())),
             });
         }
         clear.commit().await.map_err(db_err)?;

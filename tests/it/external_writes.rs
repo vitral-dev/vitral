@@ -440,9 +440,16 @@ async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
     assert_eq!(coarse[0]["id"], "*");
     assert_eq!(coarse[0]["tenantId"], "A");
     // The documented over-invalidation: no tenant on record, so it re-runs (and sees nothing).
-    // Exactly two re-runs: the `ext` commit and the reconcile commit of the table rebuild.
-    wait_runs(&c, "any", after_row + 2).await;
-    assert_eq!(c.results("any").len(), after_row + 2, "{:?}", c.messages("any"));
+    // One or two re-runs: the `ext` commit and the reconcile commit of the table rebuild may be
+    // handled as one batch by fan-out, so the count is not exact.
+    wait_runs(&c, "any", after_row + 1).await;
+    quiesce(&server, &c).await;
+    let runs = c.results("any").len();
+    assert!(
+        (after_row + 1..=after_row + 2).contains(&runs),
+        "{runs} runs after {after_row}: {:?}",
+        c.messages("any")
+    );
     let last = c.results("any").pop().unwrap();
     assert!(last["result"].is_null(), "{last}");
     server.shutdown().await;

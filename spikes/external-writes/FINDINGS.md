@@ -119,9 +119,10 @@ holds only these notes: the code is in the engine.
   state and that an `ext-reconcile` commit after the update's `ext` commit names the old tenant.
 - A document whose sync fails every time with an error that is not about its content (a trigger on
   `index_entries` raising `XX000` for one id) is quarantined after the configured number of passes
-  (`ext_reconcile_quarantined`, a row in `ext_reconcile_skipped`): the documents around it are
-  indexed, the cursor reaches the newest commit, its entries are untouched, and a later successful
-  sync removes the row.
+  (`attempts >= N` in `ext_reconcile_skipped`, `ext_reconcile_quarantined`): the documents around
+  it are indexed, the cursor reaches the newest commit, its entries (indexed beforehand) are
+  untouched, a later commit that still fails does not fail the pass, and a later successful sync
+  removes the row. Environmental errors (no SQLSTATE, classes 08, 53, 55, 57, 40) never count.
 - The cursor persists; a second engine started after the first stopped catches up on the writes
   made in between; replaying everything from cursor 0 leaves the entries identical.
 - Engine writes are not walked, tables without derived structures write no extra commit, only one
@@ -166,7 +167,8 @@ tick plus the re-run.
      isolated retry (a timeout, a lost connection) stops the pass and it is retried, cursor
      unmoved, until the same document has failed 5 passes in a row and is quarantined. A transient
      error in the middle of a gap rebuild still restarts that rebuild from the beginning (it is not
-     resumable).
+     resumable), and a failing document that is not yet quarantined aborts the walk once per
+     counted pass, so a rebuild with several of them restarts several times.
    - Each document of a batch runs in its own savepoint, so a batch of 100 that writes can overflow
      the backend's subtransaction cache (64) while it is open. Only the isolated retry needs them.
    - The gap rule looks at when the last pass ended, not at how old the oldest unhandled commit is: a

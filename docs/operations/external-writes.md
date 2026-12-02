@@ -156,13 +156,23 @@ overwrite a newer engine write with an older state and always ends at the latest
   tried again with each document alone, and that document's entries are all removed and counted the
   same way. The row itself stays in `documents`. Only an error about the document (a data exception
   or a size limit) is handled like this; a timeout, a lost connection or any other error stops the
-  pass without moving the cursor, and it is tried again later. If the same document fails that way
-  in 5 passes in a row (`VITRAL_EXT_QUARANTINE_AFTER`), it is quarantined: it gets a row in
-  `ext_reconcile_skipped` (table, id, attempts, last error), the failure is logged with its
-  attempts, `ext_reconcile_quarantined` counts it, and the cursor moves on, so one bad row cannot
-  hold back the others. Its derived entries are left as they were (nothing is cleared). Table
-  rebuilds, the one after a gap included, skip it; a later external write of the row tries it
-  again, and a sync that succeeds removes the row from `ext_reconcile_skipped`.
+  pass without moving the cursor, and it is tried again later. If another error that the database
+  attributes to the statement (a trigger that fails, for example) hits the same document, each
+  failed pass is counted in a row of `ext_reconcile_skipped` (table, id, attempts, last error),
+  which exists from the first failure, and logged. Environmental errors are never counted: no
+  SQLSTATE (a lost connection), or class 08 (connection), 53 (resources), 55 (for example `55P03`
+  lock not available), 57 (for example `57014` statement timeout, a shutdown) or 40 (rollback).
+  They stop the pass and it is retried, as before. A document is quarantined when `attempts` reaches
+  5 (`VITRAL_EXT_QUARANTINE_AFTER`; filter the table by `attempts >= 5`). Then the cursor moves on,
+  so one bad row cannot hold back the others, and its derived entries are left as they were
+  (nothing is cleared). A quarantined document is still tried by a later commit that names it and
+  by every table rebuild (the one after a gap included), and it cannot fail them; a sync that
+  succeeds removes its row from `ext_reconcile_skipped`. If the document then fails with an error
+  about its content, its entries are cleared and it is counted as invalid, like any other. To make
+  the reconciler forget a document (or all of them) by hand, run
+  `DELETE FROM ext_reconcile_skipped [WHERE table_name = '…' AND id = '…']` and write the row again.
+  `ext_reconcile_quarantined` is a counter of this process only: after a restart it starts at 0 and
+  the table is the source of truth.
 - **Restarts.** The task stores the number of the last external commit it handled
   (`ext_reconcile_state`) and resumes from it; at start-up it catches up. The work is idempotent, so
   a crash only repeats some of it. If it has not completed a pass for 20 hours (the engine keeps
@@ -172,8 +182,8 @@ overwrite a newer engine write with an older state and always ends at the latest
   capture but no reconciler starts with the cursor at 0 and only walks the last 24 hours of
   external commits, so rows written raw before that keep stale derived entries: write to the row
   again, or make a coarse change to the table (for example `UPDATE documents SET data = data WHERE
-  table_name = '…'` over the statement row cap) to rebuild it. Quarantined documents are kept in
-  `ext_reconcile_skipped` across restarts.
+  table_name = '…'` over the statement row cap) to rebuild it (a rebuild also tries quarantined
+  documents). The failure counts in `ext_reconcile_skipped` are kept across restarts.
 - **One worker.** The task holds a session-level advisory lock (one connection) so that two engines
   on the same database do not both work; the other waits and takes over if the first stops. The
   documented deployment is one engine replica.
