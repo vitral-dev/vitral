@@ -360,6 +360,34 @@ Clients are cached per (host, checked address), at most 256.
 Not covered: a deployment that must send traffic through an egress proxy (the guard pins the
 address, which a proxy would resolve itself), and any destination filtering by port.
 
+### Web-APIs action runtime (in progress, not yet exposed)
+
+Actions that run npm SDKs (Stripe, OpenAI, Resend, Cloudflare) need the standard web APIs, which the
+deterministic isolates above do not have. `src/webrt.rs` is a second kind of isolate for them. It is
+built and tested as a self-contained module and is **not reachable from a deployment yet**: nothing
+deploys, schedules or routes to it, and it has no `fetch`. A guarded `fetch` (on `src/outbound.rs`) and the
+wiring into deploy and the HTTP/WebSocket action path come in later changes.
+
+- **APIs.** `deno_core` plus `deno_webidl`, `deno_web` and `deno_crypto`: `URL`, `URLSearchParams`,
+  `TextEncoder`/`TextDecoder`, streams, `Blob`, events, `AbortController`, timers, `atob`/`btoa`,
+  `structuredClone`, `performance`, `crypto.subtle`, `getRandomValues`, `randomUUID`, and a `console`.
+  There is no `Deno` namespace, no `node:` built-ins, no file system, sockets, subprocess or FFI; a test
+  pins the full list of registered ops, so a dependency upgrade cannot add one unnoticed.
+- **Not deterministic.** `Date` and `Math.random` are real. `FinalizationRegistry`, `WeakRef` and the
+  async `WebAssembly` entry points are removed, because their callbacks run when V8 decides, outside any
+  call. `process` has only a frozen `env`.
+- **One artifact per isolate.** An isolate evaluates one bundled ES module once and stays warm for that
+  (artifact hash, env version); module-level state therefore persists across calls, and both changing
+  creates a new runtime. This is accepted for this tier.
+- **Calls.** An export is called with one JSON argument and returns JSON, both capped at 1 MiB like the
+  action API. The promise is awaited while timers and async ops run, under a wall-clock deadline
+  (a watchdog terminates a runaway script) and a 128 MiB heap cap. `console.*` lines are captured with
+  the same caps as the strict tier (256 lines, 4 KiB a line, 64 KiB a call).
+- **Nothing outlives a call.** When a call ends, however it ends, every timer (`AbortSignal.timeout`
+  included) is cleared, resources opened during it are closed, microtasks are drained and the event loop
+  is polled; if anything is still pending, or the call timed out or hit the heap cap, the isolate is marked
+  not reusable and its owner discards it.
+
 ### Other endpoints
 
 | route | what |

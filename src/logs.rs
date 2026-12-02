@@ -149,7 +149,7 @@ impl Sink {
     }
 
     /// The lines (already stripped of variable values: see `push`), plus the cap line if needed.
-    fn take(&self) -> Vec<Line> {
+    pub fn take(&self) -> Vec<Line> {
         let mut buf = std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()));
         if buf.dropped > 0 {
             crate::metrics::bump(crate::metrics::Counter::LogLinesCut, buf.dropped as u64);

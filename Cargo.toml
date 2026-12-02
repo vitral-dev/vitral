@@ -34,6 +34,11 @@ uuid = { version = "1", features = ["v4"] }
 deno_core = "=0.412.0"
 deno_ast = { version = "=0.53.3", features = ["transpiling"] }
 deno_error = "=0.7.1"
+# Web-APIs action runtime (src/webrt.rs): only the pure-compute Deno crates, no deno_fetch/deno_net/deno_fs.
+# Pinned to the release train that matches deno_core 0.412.0 (see spikes/web-apis).
+deno_webidl = "=0.259.0"
+deno_web = "=0.290.0"
+deno_crypto = "=0.273.0"
 futures-util = "0.3"
 tokio-tungstenite = "0.26"
 crossbeam-channel = "0.5"
