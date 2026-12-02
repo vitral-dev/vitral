@@ -469,14 +469,36 @@ describe("keys_create", () => {
     }
   });
 
-  test("when the rejection message repeats the key (a name that is the key), the scrubber has it", async () => {
+  test("when the engine echoes the key as the name, the error does not repeat the name, nor any 60- or 64-character prefix of the key", async () => {
     const engine = fakeEngine();
+    expect(NEW_KEY).toHaveLength(68);
     engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY, key: NEW_KEY } });
     const err = await call("keys_create", { name: "a" }, engine, ON).catch((e) => e);
-    expect(err.message).toContain("the engine created a key named");
-    expect(err.message).toContain("[redacted]");
-    expect(err.message).not.toContain(NEW_KEY);
-    expect(err.stack).not.toContain(NEW_KEY);
+    expect(err).toBeInstanceOf(ToolError);
+    expect(err.message).toContain("a different name");
+    expect(err.message).toContain("keys_list");
+    for (const text of [err.message, err.stack]) {
+      expect(text).not.toContain(NEW_KEY);
+      expect(text).not.toContain(NEW_KEY.slice(0, 64));
+      expect(text).not.toContain(NEW_KEY.slice(0, 60));
+    }
+  });
+
+  test("a transport failure after the request was sent says the key may exist; a 409 and a 400 do not", async () => {
+    const engine = fakeEngine();
+    engine.down.value = true;
+    const lost = await call("keys_create", { name: "a" }, engine, ON).catch((e) => e);
+    expect(lost).toBeInstanceOf(ToolError);
+    expect(lost.status).toBe(0);
+    expect(lost.message).toContain("cannot reach the engine at http://127.0.0.1:8080: connect ECONNREFUSED");
+    expect(lost.message).toContain("may have been created");
+    expect(lost.message).toContain("keys_list");
+    expect(lost.message).toContain("keys_revoke");
+    const live = fakeEngine();
+    const taken = await call("keys_create", { name: "ci" }, live, ON).catch((e) => e);
+    live.override.set("POST /admin/keys", { status: 400, body: { error: "invalid name" } });
+    const refused = await call("keys_create", { name: "fine" }, live, ON).catch((e) => e);
+    for (const err of [taken, refused]) expect(err.message).not.toContain("may have been created");
   });
 
   test("the plaintext is not put in the environment, and the success result is the only place it appears", async () => {
@@ -550,7 +572,7 @@ describe("keys_revoke", () => {
   test("refuses ., .., an empty value, a path, an over-long value and a key itself, before any URL is built", async () => {
     const engine = fakeEngine();
     const cut = `vtk_${"0f".repeat(16)}`;
-    for (const nameOrId of [".", "..", "", "a/b", "../keys", "a b", "%2e%2e", "a%2Fb", "a?x=1", "x".repeat(65), KEY, `vak_${"ab".repeat(32)}`, cut, `vak_${"ab".repeat(16)}`, "name\n"]) {
+    for (const nameOrId of [".", "..", "", "a/b", "../keys", "a b", "%2e%2e", "a%2Fb", "a?x=1", "x".repeat(65), KEY, `vak_${"ab".repeat(32)}`, cut, `vak_${"ab".repeat(16)}`, `vtk_${"0f".repeat(4)}`, `vak_${"AB".repeat(5)}`, "name\n"]) {
       const err = await call("keys_revoke", { nameOrId }, engine, ON).catch((e) => e);
       const shown = nameOrId.length > 20 ? "(long)" : nameOrId;
       expect({ nameOrId: shown, error: err instanceof InputError }).toEqual({ nameOrId: shown, error: true });
@@ -562,6 +584,9 @@ describe("keys_revoke", () => {
     // A name that merely starts with vtk_ is a name.
     const named = await call("keys_revoke", { nameOrId: "vtk_ci" }, engine, ON).catch((e) => e);
     expect(named.status).toBe(404);
+    // So does a short hex tail (under 8 characters) after the prefix.
+    const short = await call("keys_revoke", { nameOrId: "vtk_abc1234" }, engine, ON).catch((e) => e);
+    expect(short.status).toBe(404);
   });
 });
 

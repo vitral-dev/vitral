@@ -289,17 +289,18 @@ describe("key management over MCP", () => {
   test("a handler that throws after it saw the key leaks it neither to the caller nor to the error log", async () => {
     const engine = fakeEngine();
     // The engine answers 201 with a name that is the key itself: the create tool rejects it after
-    // reading the plaintext, and the rejection message repeats the name.
-    engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY.slice(0, 60), prefix: "vtk_fake", key: NEW_KEY.slice(0, 60) } });
+    // reading the plaintext, and the rejection must not repeat the name (nor any prefix of it).
+    engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY, prefix: "vtk_fake", key: NEW_KEY } });
     const c = await client({ policy: { allowKeyManagement: true }, engine });
     const r = await c.call("keys_create", { name: "good-name" });
     expect(r.isError).toBe(true);
-    expect(r.text).toContain("the engine created a key named");
-    expect(r.text).toContain("[redacted]");
-    expect(r.text).not.toContain(NEW_KEY.slice(0, 60));
-    expect(c.raw.join("\n")).not.toContain(NEW_KEY.slice(0, 60));
+    expect(r.text).toContain("a different name");
     expect(c.stderr.join("\n")).toContain("keys_create: ToolError");
-    expect(c.stderr.join("\n")).not.toContain(NEW_KEY.slice(0, 60));
+    for (const leak of [NEW_KEY, NEW_KEY.slice(0, 64), NEW_KEY.slice(0, 60)]) {
+      expect(r.text).not.toContain(leak);
+      expect(c.raw.join("\n")).not.toContain(leak);
+      expect(c.stderr.join("\n")).not.toContain(leak);
+    }
   });
 });
 

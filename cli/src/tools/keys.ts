@@ -38,8 +38,8 @@ const nameOrId = z
   .regex(NAME, `the name or id is ${NAME_RULE}; a key itself is never an argument, only its name or id`)
   .refine((value) => value !== "." && value !== "..", "the name or id cannot be . or ..")
   // The 64-character limit already keeps out a whole key (`vtk_` / `vak_` plus 64 hex characters); this
-  // also keeps out a cut-off one: the plaintext is hex after the prefix.
-  .refine((value) => !/^v[ta]k_[0-9a-fA-F]{32,}$/.test(value), "that looks like a key, not a name or id: a key itself is never an argument")
+  // also keeps out a cut-off one (8 or more hex characters): the plaintext is hex after the prefix.
+  .refine((value) => !/^v[ta]k_[0-9a-fA-F]{8,}$/.test(value), "that looks like a key, not a name or id: a key itself is never an argument")
   .describe("The key's name (an active key's) or its id, as `keys_list` shows them.");
 
 const listInput = z.object({});
@@ -126,7 +126,7 @@ function keyMaterial(res: { json: unknown; text: string }): string[] {
   return [...found];
 }
 
-/** The created key out of a 2xx answer. The messages never repeat the answer's text, except a name (capped, and scrubbed by the caller). */
+/** The created key out of a 2xx answer. The messages never repeat any of the answer's text. */
 function issued(res: { json: unknown }, args: { name: string; tenant?: string | undefined }): CreatedKey {
   const body = res.json;
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
@@ -136,7 +136,12 @@ function issued(res: { json: unknown }, args: { name: string; tenant?: string | 
   if (typeof row.id !== "string" || row.id === "") throw new ToolError("the engine answered the create request without a key id", 0, "bad_answer");
   if (typeof row.key !== "string" || row.key === "") throw new ToolError("the engine answered the create request without the key", 0, "bad_answer");
   if (row.name !== args.name) {
-    throw new ToolError(`the engine created a key named ${JSON.stringify(String(row.name).slice(0, 64))}, not ${JSON.stringify(args.name)}`, 0, "bad_answer");
+    // The engine's name is not repeated: it could be the key itself, or most of it.
+    throw new ToolError(
+      `the engine created a key with a different name than ${JSON.stringify(args.name)}; check keys_list and revoke the stray key (keys_revoke) if it is not wanted`,
+      0,
+      "bad_answer",
+    );
   }
   return { id: row.id, name: row.name, tenant: args.tenant ?? "*", key: row.key };
 }
@@ -158,6 +163,15 @@ async function createHandler(ctx: ToolContext, args: z.output<typeof createInput
         );
       }
       if (err.status === 400) throw new ToolError(`the engine refused the name or tenant: ${err.detail}`, 400, "invalid");
+    }
+    // The request may have reached the engine before the transport failed (a timeout, a dropped
+    // connection): the key may exist, and its plaintext was never seen. (Not said for 400/409: no key was made.)
+    if (err instanceof ToolError && err.status === 0 && err.code === "unreachable") {
+      throw new ToolError(
+        `${err.message}. The key may have been created before the connection failed: check keys_list and, if it is there, revoke it (keys_revoke) and create it again`,
+        0,
+        "unreachable",
+      );
     }
     throw err;
   }

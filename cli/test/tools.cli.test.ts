@@ -306,8 +306,10 @@ describe("key management on the command line", () => {
       engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY, key: NEW_KEY } });
       const r = await vitral(["keys", "create", "other", ...json], { env: ON, engine });
       expect(r.code).toBe(1);
-      expect(r.out + r.err).toContain("[redacted]");
+      expect(r.out + r.err).toContain("a different name");
       expect(r.out + r.err).not.toContain(NEW_KEY);
+      expect(r.out + r.err).not.toContain(NEW_KEY.slice(0, 64));
+      expect(r.out + r.err).not.toContain(NEW_KEY.slice(0, 60));
     }
   });
 

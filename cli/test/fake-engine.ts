@@ -11,7 +11,7 @@ export const KEY = `vtk_${"ab".repeat(32)}`;
 /** The value of ACME_API_KEY in the fake engine: it must never show up in any output. */
 export const ENV_SECRET = "s3cr3t-value-of-the-api-key-9f8e7d";
 /** The plaintext the fake engine "issues" on `POST /admin/keys`: obviously fake, and it must show up only in a create result. */
-export const NEW_KEY = "vtk_fake-created-key-for-tests-0123456789";
+export const NEW_KEY = `vtk_${"0123456789abcdef".repeat(4)}`;
 export const LOCAL = "http://127.0.0.1:8080";
 export const REMOTE = "https://engine.example.com";
 
