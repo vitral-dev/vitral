@@ -66,6 +66,21 @@ bundle. See [cli/README.md](cli/README.md).
 Without Rust on the host, `docker-compose.dev.yml` builds and runs the engine with its Postgres, on
 127.0.0.1 only; see [docs/self-host.md](docs/self-host.md#without-rust-the-engine-in-docker).
 
+### Run the published image
+
+Each release publishes a signed engine image (linux/amd64 only for now) to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/vitral-dev/vitral:0.1.0
+docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # pin the digest in production
+cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Mount your scenes at `/app/scenes`. See [Run the published image](docs/self-host.md#run-the-published-image)
+for `docker run`, Docker Compose and `gh attestation verify`.
+
 ## How it works
 
 Your app subscribes to a query over WebSocket. Vitral runs that query against your Postgres.

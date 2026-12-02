@@ -14,8 +14,9 @@ cd client && bun test
 [Environment variables](configuration.md#environment-variables)). The engine creates its tables at start-up and
 loads every top-level `*.ts` file in `SCENES_DIR` (default `./scenes`, `*.d.ts` excluded, in name
 order; scene files do not `import` each other). The root `docker-compose.yml` only starts the
-development Postgres. The engine image comes from the `Dockerfile`, and `deploy/docker-compose.yml`
-starts a complete deployment (see [docs/operations/deployment.md](operations/deployment.md)).
+development Postgres. The engine image is published (see [Run the published image](#run-the-published-image))
+or built from the `Dockerfile`, and `deploy/docker-compose.yml` starts a complete deployment (see
+[docs/operations/deployment.md](operations/deployment.md)).
 
 A minimal scene:
 
@@ -50,11 +51,81 @@ it is written as `internalAction`. All the scenes of a deployment share one glob
 `import`), so each file prefixes its top-level names (see [A single namespace](operations/access.md#a-single-namespace)).
 
 
+## Run the published image
+
+Each release tag (`v0.1.0`) publishes the engine image to GitHub Container Registry as
+`ghcr.io/vitral-dev/vitral`, tagged with the version (`0.1.0`, no leading `v`) and the short commit
+(`sha-<short sha>`). There is no `latest` tag.
+
+```bash
+docker pull ghcr.io/vitral-dev/vitral:0.1.0
+docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # the same image, pinned by its digest
+```
+
+A tag can be moved; a digest cannot. **In production, pin the digest.** The digest of each release is
+in the summary of the "Publish image" workflow run for its tag, and `docker buildx imagetools inspect
+ghcr.io/vitral-dev/vitral:0.1.0` prints it.
+
+**Verify it before you run it.** The image is signed without a key: the signature comes from the
+publish workflow's GitHub identity, so there is nothing to download or trust but that identity. You
+need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x or later:
+
+```bash
+cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The build provenance, which says which commit and workflow built the image, is attested too. With the
+[GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:<digest> --repo vitral-dev/vitral
+```
+
+The image is **linux/amd64 only** for now. On Apple Silicon and other arm64 hosts Docker runs it
+under emulation, which is slower; or build it from source with the `Dockerfile`
+(`docker build -t vitral .`).
+
+The image ships without scenes: mount your scenes directory read-only at `/app/scenes`. It needs a
+Postgres 17 with pgvector (see [Your own Postgres](operations/deployment.md#your-own-postgres-and-container-platform)).
+A minimal run, with the same variables as `deploy/docker-compose.yml`:
+
+```bash
+docker run -d --name vitral \
+  -e DATABASE_URL=postgres://<user>:<password>@<host>:5432/<database> \
+  -e VITRAL_ACCESS=enforce \
+  -e VITRAL_ADMIN_TOKEN=<16 characters or more> \
+  -p 127.0.0.1:8787:8787 \
+  -v "$PWD/scenes:/app/scenes:ro" \
+  -v vitral-files:/data/files \
+  -v vitral-backups:/data/backups \
+  ghcr.io/vitral-dev/vitral@sha256:<digest>
+curl -fsS http://127.0.0.1:8787/health
+```
+
+To run the complete deployment (Postgres, engine and console) with the published image, set
+`VITRAL_IMAGE` for `deploy/docker-compose.yml` and start it without building. You can also put
+`VITRAL_IMAGE` in `deploy/.env`:
+
+```bash
+cp deploy/.env.example deploy/.env   # and fill in the secrets
+export VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest>
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env build console   # Bun only, no Rust
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --no-build
+```
+
+`--no-build` makes Compose pull the engine image instead of building it. It applies to every
+service, so the first command builds the console image (from `ui/`, with Bun only) beforehand; skip
+it if you already built the console. Without `VITRAL_IMAGE`, the same file builds the engine from the
+`Dockerfile`, as before.
+
 ## Without Rust: the engine in Docker
 
 `docker-compose.dev.yml` builds the engine from the `Dockerfile` and starts it with its own Postgres
 (project `vitral-dev`, apart from the test Postgres above). Every port is bound to `127.0.0.1`.
-There is no published image yet: the first `--build` compiles the engine inside Docker.
+This stack always builds the engine from the `Dockerfile`, so the first `--build` compiles the engine
+inside Docker. To use the published image instead, see [Run the published image](#run-the-published-image).
 
 ```bash
 bun scripts/dev-identity.ts init                    # .vitral-dev/: dev key, auth.config.json, example scene, console.env

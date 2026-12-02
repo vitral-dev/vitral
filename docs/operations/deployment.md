@@ -33,6 +33,10 @@ docker run --rm vitral env keygen
 docker run --rm -e DATABASE_URL=... vitral keys create ci
 ```
 
+You do not have to build it: each release is also published, signed, as
+`ghcr.io/vitral-dev/vitral` (linux/amd64). Pin it by digest and verify the signature as described in
+[Run the published image](../self-host.md#run-the-published-image).
+
 ## Scenes: mount them or bake them in
 
 - **Mount** (a single server, testing): a read-only volume on `/app/scenes`, as
@@ -58,7 +62,9 @@ cp deploy/.env.example deploy/.env   # POSTGRES_PASSWORD, CONSOLE_SESSION_SECRET
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ```
 
-This builds the image from the root `Dockerfile` and starts Postgres 17 with pgvector
+This builds the image from the root `Dockerfile` (to use the published image instead, set
+`VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest>` and start with `--no-build`; see
+[Run the published image](../self-host.md#run-the-published-image)) and starts Postgres 17 with pgvector
 (`max_connections=300`) and the engine with the scenes from `./scenes`, publishing port 8787 on
 `127.0.0.1` only: put a TLS proxy in front (tokens and keys travel over it). On first database
 init, Postgres runs `deploy/postgres/00-app-role.sh` (creates the non-superuser `vitral_app` role the
@@ -91,7 +97,8 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env exec vitral v
 ```
 
 To upgrade, update the checkout and run the same `up -d --build` command: Compose stops the old
-container and then starts the new one, which is the order "Updates" below requires.
+container and then starts the new one, which is the order "Updates" below requires. With the
+published image, set `VITRAL_IMAGE` to the new release's digest and run the same `up -d --no-build`.
 
 ## Your own Postgres and container platform
 
