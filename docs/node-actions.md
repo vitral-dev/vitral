@@ -6,8 +6,10 @@ needs `VITRAL_NODE=spawn-unsafe`, so today it is a local-development feature. Wi
 unset, which is the default, the engine never starts Node, nothing changes for an existing
 deployment, and a deploy that carries a Node module is refused (see [Deploying](#deploying)).
 
-Not there yet: the egress proxy, the `sidecar` mode, the web tier (`"use web"`) and a retry-free
-(at-most-once) policy for scheduled Node actions.
+Not there yet: the `sidecar` mode (and with it an outbound guard that is enforced rather than
+advisory), `ctx.runQuery`, `ctx.runAction` and `ctx.auth` in Node actions, the web tier (`"use web"`),
+a per-deployment rate limit on outbound requests, and a retry-free (at-most-once) policy for
+scheduled Node actions.
 
 ## What `"use node"` is for
 
@@ -111,6 +113,7 @@ Other settings:
 | `VITRAL_NODE_BIN` | first `node` on `PATH` | `spawn-unsafe` only: absolute path of the `node` to start. |
 | `VITRAL_NODE_WORKERS` | `4` | Worker processes, 1 to 64. One invocation at a time per process. |
 | `VITRAL_NODE_EGRESS` | `guarded` | `guarded` or `direct`. See [Outbound network](#outbound-network). |
+| `VITRAL_NODE_EGRESS_DEBUG` | unset | Any non-empty value: the egress proxy logs the destination host (nothing else) of each request, allowed or refused. |
 
 ## Workers
 
@@ -230,16 +233,53 @@ answered `server busy` and the action let it through unchanged.
 ## Outbound network
 
 Node code uses the real `fetch`, `http` and sockets, so the engine's per-request guard does not
-apply by itself.
+apply by itself. `VITRAL_NODE_EGRESS` decides what happens instead:
 
-- **`spawn-unsafe`: the guard is not enforced yet.** Workers connect directly. A later change will
-  route `fetch`, `http` and `https` through a proxy inside the engine (with `NODE_USE_ENV_PROXY`).
-  Even then it is advisory: the proxy only sees connections that choose to use it, and a raw
-  socket or a custom agent bypasses it.
-- **`sidecar` container (target):** will be enforced by the network. The container's only peer will be the engine, so
-  nothing else will be reachable, and raw TCP such as SMTP or Postgres will be blocked.
-- `VITRAL_NODE_EGRESS=direct` is for a single-owner self-host that needs SMTP or a database
-  driver: no guard at all.
+| Setting | Path | Guard |
+|---|---|---|
+| `guarded` (default), `spawn-unsafe` | `fetch`, `http` and `https` go through a forward proxy inside the engine | **Advisory.** Every connection that uses the proxy gets the guard of `ctx.fetch`; a raw socket (`node:net`, `node:tls`, `dgram`) or an agent made with `new http.Agent()` goes around it. |
+| `guarded`, `sidecar` container (target) | The same proxy, in a container with no other route out | Will be enforced by the network: raw TCP such as SMTP or Postgres is blocked too. Not implemented. |
+| `direct` | Straight out | None. For a single-owner self-host that needs SMTP or a database driver. The engine logs a warning at startup. |
+
+**The proxy.** With `guarded`, the engine starts a forward proxy when the Node pool is created. It
+listens on `127.0.0.1`, on a port the OS picks, and stops with the pool. Each worker is started with
+`HTTP_PROXY`, `HTTPS_PROXY` (and the lowercase names) set to it, an empty `NO_PROXY` (so loopback is
+not skipped) and `NODE_USE_ENV_PROXY=1`, which makes `fetch`, `http` and `https` honor them. The worker
+talks to the engine over stdin and stdout, so there is no callback address that would have to bypass the proxy.
+`direct` sets none of this. The worker's environment is cleared in both cases.
+
+For every request the proxy resolves the host once and refuses it if any address is internal
+(private, loopback, link-local such as `169.254.169.254`, IP literals in any spelling, `localhost`
+names, IPv4-mapped IPv6): the checks are those of `ctx.fetch` (`src/netguard.rs`). It connects to the
+address it checked, not to the name again. Plain HTTP requests are forwarded and HTTPS goes through
+`CONNECT`; after the head the proxy only copies bytes (no body is buffered), and it never follows a
+redirect: a `3xx` goes back to the client, and the next request comes back through the proxy and is
+checked again. What a refusal looks like:
+
+| Status | Meaning |
+|---|---|
+| 403 | The destination is not allowed, or the name does not resolve (one message for both, as in `ctx.fetch`). |
+| 502 | The connection to the checked address failed or timed out (10 s). |
+| 400 | Not a proxy request (origin-form target, `https://` target without `CONNECT`, a bad `CONNECT` target). |
+| 503 | More than 256 connections are open. |
+
+The body is a short text and the response has `X-Vitral-Egress: refused`. For plain `http` the code
+reaches the program as an ordinary response. For `https` (and for `fetch`, which tunnels everything)
+the client only sees that the tunnel failed, for example `fetch failed`. A connection with no traffic
+for 60 s is closed, and so is a request head that takes more than 10 s. Bodies, headers and credentials are
+never logged; the destination host is logged only with `VITRAL_NODE_EGRESS_DEBUG`.
+
+**Node versions.** `NODE_USE_ENV_PROXY` exists from Node 22.21 (and 24.5). On an older Node the
+variable is ignored and requests would go out directly, so a guarded worker refuses to start there,
+with a message that says to upgrade Node or set `VITRAL_NODE_EGRESS=direct`. There is no fallback
+agent. The worker imports `node:http` and `node:https` before it clears `process.env` for the first
+call, because their global agents read the proxy variables when they are created.
+
+**What it is not.** The proxy is not a sandbox. Node code can open a socket itself, or build an agent
+without the proxy, and nothing stops it in `spawn-unsafe`. The address of the proxy and
+`VITRAL_NODE_EGRESS` are the hook for the container form, where the network enforces what the proxy
+only requests. Outbound requests of Node actions are not rate limited per deployment yet: the
+`fetch` rate of `ctx.fetch` is per tenant, and the proxy cannot see the tenant.
 
 Node is not a sandbox. Isolation comes from the operating system or the container, not from a flag
 in the worker.

@@ -40,6 +40,8 @@ deno_webidl = "=0.259.0"
 deno_web = "=0.290.0"
 deno_crypto = "=0.273.0"
 futures-util = "0.3"
+# Request-head parser of the Node egress proxy (src/node/egress.rs); already in the tree through hyper.
+httparse = "1"
 tokio-tungstenite = "0.26"
 crossbeam-channel = "0.5"
 rand = "0.8"

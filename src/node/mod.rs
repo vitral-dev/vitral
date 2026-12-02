@@ -7,6 +7,7 @@
 //! unset the engine never starts Node. See docs/node-actions.md.
 
 pub mod config;
+pub mod egress;
 pub mod frame;
 pub mod host;
 pub mod invocation;
