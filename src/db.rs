@@ -56,9 +56,10 @@ impl Session {
     }
 
     /// Records a read and, when known, the only tenant whose changes can affect it.
-    pub fn read(&mut self, read: Read, tenant: Option<&str>) {
+    pub fn read(&mut self, mut read: Read, tenant: Option<&str>) {
         if let Some(t) = tenant {
             self.read_tenants.insert(self.reads.len(), t.to_string());
+            read.set_tenant(t);
         }
         self.reads.push(read);
     }
@@ -128,6 +129,10 @@ async fn connect_pool(
     let mut opts = options_for(url, schema)?;
     if let Some(name) = application_name {
         opts = opts.application_name(name);
+    } else if crate::extwrites::Config::from_env().is_ok_and(|cfg| cfg.enabled()) {
+        // The external-writes triggers skip sessions with this name: the engine's own writes
+        // already have their commit row.
+        opts = opts.application_name(crate::extwrites::ENGINE_APP);
     }
     let pool = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(crate::limits::acquire_timeout())
@@ -861,7 +866,7 @@ async fn get_doc(
         .as_ref()
         .map(|r| r.tenant_id.clone())
         .or_else(|| tenant.clone());
-    session.read(Read::Point { table, id }, tenant_hint.as_deref());
+    session.read(Read::Point { table, id, tenant: None }, tenant_hint.as_deref());
     Ok(row
         .filter(|row| in_tenant(&tenant, &row.tenant_id))
         .map(|row| row.data)
@@ -968,6 +973,7 @@ fn finish_list(
                 Read::Point {
                     table: table.clone(),
                     id: id.to_string(),
+                    tenant: None,
                 },
                 tenant,
             );
@@ -1705,5 +1711,20 @@ mod tests {
             prepare_replace("a", "t", json!(1)),
             Err(OpErr::User(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod read_tenant_tests {
+    use super::*;
+
+    #[test]
+    fn session_read_records_the_tenant_hint_on_point_reads() {
+        let mut session = Session::new(Mode::Query, 0, Arc::new(std::sync::Mutex::new(Registry::default())));
+        session.read(Read::Point { table: "t".into(), id: "1".into(), tenant: None }, Some("A"));
+        session.read(Read::Point { table: "t".into(), id: "2".into(), tenant: None }, None);
+        assert!(matches!(&session.reads[0], Read::Point { tenant: Some(t), .. } if t == "A"));
+        assert!(matches!(&session.reads[1], Read::Point { tenant: None, .. }));
+        assert_eq!(session.read_tenants.get(&0).map(String::as_str), Some("A"));
     }
 }

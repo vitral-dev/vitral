@@ -151,7 +151,7 @@ async fn run_once(
     let tagged: Result<(i64, Vec<i64>), sqlx::Error> = sqlx::query_as(
         "SELECT (SELECT coalesce(max(num), 0)::bigint FROM commits), \
                 ARRAY(SELECT id FROM commits WHERE num IS NULL \
-                      AND ($1::text[] IS NULL OR tenants && $1::text[]))",
+                      AND ($1::text[] IS NULL OR wide OR tenants && $1::text[]))",
     )
     .bind(&tenants)
     .fetch_one(&mut *tx)
@@ -181,7 +181,7 @@ async fn run_once(
                            FROM commits WHERE id = ANY($1::bigint[])) \
              SELECT tag, done AND NOT EXISTS (SELECT 1 FROM commits \
                      WHERE num > $2 AND num <= tag AND NOT id = ANY($1::bigint[]) \
-                     AND ($3::text[] IS NULL OR tenants && $3::text[])) \
+                     AND ($3::text[] IS NULL OR wide OR tenants && $3::text[])) \
              FROM seen",
         )
         .bind(&unnumbered)

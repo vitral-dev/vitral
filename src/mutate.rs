@@ -775,7 +775,7 @@ pub async fn validate_timed(
         Scope::Tenants(tenants) => sqlx::query_as(
             "SELECT id, changed FROM commits \
              WHERE xid >= pg_snapshot_xmin($1::pg_snapshot) \
-               AND NOT pg_visible_in_snapshot(xid, $1::pg_snapshot) AND tenants && $2 ORDER BY id",
+               AND NOT pg_visible_in_snapshot(xid, $1::pg_snapshot) AND (wide OR tenants && $2) ORDER BY id",
         )
         .bind(snapshot)
         .bind(tenants)

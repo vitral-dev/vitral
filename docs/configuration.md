@@ -228,6 +228,18 @@ a cron.
 | `VITRAL_PG_DUMP` | `pg_dump` | `pg_dump` binary (client 17 or newer). |
 | `VITRAL_PG_RESTORE` | `pg_restore` | `pg_restore` binary. |
 
+### Writes made directly in Postgres (experimental)
+
+Off unless `VITRAL_EXTERNAL_WRITES` names tables. More in
+[docs/operations/external-writes.md](operations/external-writes.md).
+
+| variable | default | what it does |
+|---|---|---|
+| `VITRAL_EXTERNAL_WRITES` | off | Comma-separated document tables whose rows may be written straight to Postgres and still wake live queries: `orders,imports_*`, or `*` for every table that is not reserved. `off`, empty or unset: nothing is installed (and anything an earlier run installed is removed at start-up). A name with a character other than letters, digits, `_`, `-`, `.` and `*` prevents start-up. |
+| `VITRAL_EXT_STMT_ROW_CAP` | `200` | A statement that changes more rows than this is recorded as one coarse change per (table, tenant) instead of one change per row. |
+| `VITRAL_EXT_TXN_ROW_CAP` | `500` | A transaction whose row-level changes add up to more than this is collapsed the same way at COMMIT. |
+| `VITRAL_EXT_TENANT_CAP` | `64` | A transaction that touches more tenants than this is recorded as table-wide. |
+
 ### Per-tenant limits
 
 More in [docs/operations/limits.md](operations/limits.md).

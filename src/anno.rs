@@ -7,6 +7,10 @@ pub enum Read {
     Point {
         table: String,
         id: String,
+        /// The only tenant whose commits can affect this read, when it was known while reading
+        /// (filled by `Session::read` from its hint). `None`: unknown, so any tenant's coarse
+        /// change may hit it.
+        tenant: Option<String>,
     },
     Equality {
         table: String,
@@ -22,6 +26,8 @@ pub enum Read {
         table: String,
         fields: Vec<String>,
         range: crate::indexes::Range,
+        /// Same meaning as on `Point`.
+        tenant: Option<String>,
     },
     /// Liveness read of `auth_sessions`. It is not a document: the scene cannot name it.
     /// Fan-out wakes it with a commit whose table is `auth_sessions` and whose id is the `sid`.
@@ -74,6 +80,13 @@ pub fn overlaps(reads: &[Read], changes: &[Change]) -> bool {
 }
 
 impl Read {
+    /// Records the tenant a `Point` or `Index` read is confined to (other reads name theirs).
+    pub fn set_tenant(&mut self, hint: &str) {
+        if let Read::Point { tenant, .. } | Read::Index { tenant, .. } = self {
+            *tenant = Some(hint.to_string());
+        }
+    }
+
     pub fn table(&self) -> &str {
         match self {
             Read::Point { table, .. }
@@ -106,6 +119,8 @@ struct IndexedChange {
     num: i64,
     omitted: bool,
     keys: Vec<Vec<u8>>,
+    /// The change is coarse (`$unknown` before/after): the tenant it names, `*` for all.
+    coarse: Option<String>,
 }
 
 impl<'a> ChangeIndex<'a> {
@@ -141,6 +156,7 @@ impl<'a> ChangeIndex<'a> {
                 let docs = docs.into_iter().flatten();
                 IndexedChange {
                     num: *num,
+                    coarse: coarse_tenant(change).map(str::to_string),
                     omitted: docs.clone().any(|doc| {
                         fields
                             .iter()
@@ -159,13 +175,33 @@ impl<'a> ChangeIndex<'a> {
 
     /// The first commit after `after` that touches this read.
     fn first_touch_one(&self, read: &Read, after: i64) -> Option<i64> {
+        // A global change (`table: "*"`, from `TRUNCATE documents`) touches every document read.
+        let global = if matches!(read, Read::Session { .. }) {
+            None
+        } else {
+            self.by_table
+                .get(GLOBAL)
+                .and_then(|changes| changes.iter().map(|(num, _)| *num).filter(|n| *n > after).min())
+        };
+        let own = self.first_touch_in_table(read, after);
+        match (global, own) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn first_touch_in_table(&self, read: &Read, after: i64) -> Option<i64> {
         let (table, changes) = self.by_table.get_key_value(read.table())?;
-        if let Read::Index { fields, range, .. } = read {
+        if let Read::Index { fields, range, tenant, .. } = read {
             return self
                 .index_keys(table, fields)
                 .iter()
                 .filter(|c| {
-                    c.num > after && (c.omitted || c.keys.iter().any(|k| range.contains(k)))
+                    c.num > after
+                        && match &c.coarse {
+                            Some(owner) => coarse_hits(tenant.as_deref(), owner),
+                            None => c.omitted || c.keys.iter().any(|k| range.contains(k)),
+                        }
                 })
                 .map(|c| c.num)
                 .min();
@@ -191,9 +227,55 @@ impl<'a> ChangeIndex<'a> {
     }
 }
 
+/// `Change.table` of a change that touches every table (`TRUNCATE documents`).
+pub const GLOBAL: &str = "*";
+/// `Change.tenant_id` of a change that touches every tenant of its table.
+pub const ALL_TENANTS: &str = "*";
+
+/// Marker value of `before` / `after` in a coarse change: the rows are not listed, only the
+/// (table, tenant) they belong to. Written by the external-writes triggers.
+pub fn is_unknown(value: &Value) -> bool {
+    value.as_object().is_some_and(|o| o.len() == 1 && o.get("$unknown") == Some(&Value::Bool(true)))
+}
+
+/// The tenant a coarse change (`$unknown` rows) names; `None` for an ordinary change.
+fn coarse_tenant(change: &Change) -> Option<&str> {
+    let unknown = [change.before.as_ref(), change.after.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(is_unknown);
+    unknown.then_some(change.tenant_id.as_str())
+}
+
+/// What a coarse change of `owner` (a tenant, or `*`) does to a read confined to `tenant`.
+/// A read whose tenant is not known is hit by every tenant's coarse change: over-invalidated,
+/// never missed.
+fn coarse_hits(tenant: Option<&str>, owner: &str) -> bool {
+    owner == ALL_TENANTS || tenant.is_none_or(|t| t == owner)
+}
+
 fn hit(read: &Read, change: &Change) -> bool {
+    if let Read::Session { sid } = read {
+        return change.table == "auth_sessions" && change.id == *sid;
+    }
+    if change.table == GLOBAL {
+        return true;
+    }
+    if let Some(owner) = coarse_tenant(change) {
+        if change.table != read.table() {
+            return false;
+        }
+        return match read {
+            Read::Point { tenant, .. } | Read::Index { tenant, .. } => coarse_hits(tenant.as_deref(), owner),
+            Read::Equality { equals, .. } => {
+                coarse_hits(equals.get("tenantId").and_then(Value::as_str), owner)
+            }
+            Read::Collection { tenant_id, .. } => coarse_hits(Some(tenant_id), owner),
+            Read::Session { .. } => false,
+        };
+    }
     match read {
-        Read::Point { table, id } => change.table == *table && change.id == *id,
+        Read::Point { table, id, .. } => change.table == *table && change.id == *id,
         Read::Equality { table, equals } => {
             change.table == *table
                 && (matches_where(change.after.as_ref(), equals)
@@ -213,6 +295,7 @@ fn hit(read: &Read, change: &Change) -> bool {
             table,
             fields,
             range,
+            ..
         } => {
             change.table == *table
                 && [change.before.as_ref(), change.after.as_ref()]
@@ -230,7 +313,7 @@ fn hit(read: &Read, change: &Change) -> bool {
                     || tenant_of(change.before.as_ref()) == Some(tenant_id.as_str())
                     || change.tenant_id == *tenant_id)
         }
-        Read::Session { sid } => change.table == "auth_sessions" && change.id == *sid,
+        Read::Session { .. } => false,
     }
 }
 
@@ -394,7 +477,7 @@ mod scope_tests {
         let reads = vec![
             Read::Collection { table: "n".into(), tenant_id: "b".into(), field: "x".into() },
             Read::Equality { table: "n".into(), equals: json!({"tenantId": "c", "k": 1}).as_object().unwrap().clone() },
-            Read::Point { table: "n".into(), id: "1".into() },
+            Read::Point { table: "n".into(), id: "1".into(), tenant: None },
         ];
         let hints = HashMap::from([(2, "a".to_string())]);
         let changes = vec![change("n", "2", "d", json!({"tenantId": "d"}))];
@@ -422,6 +505,7 @@ mod scope_tests {
             table: "n".into(),
             fields: vec!["text".into()],
             range: crate::indexes::Range { lo: vec![0xff], hi: Some(vec![0xff, 0xff]) },
+            tenant: None,
         };
         assert!(overlaps(&[idx], &slimmed));
     }
@@ -446,7 +530,7 @@ mod change_index_tests {
     fn only_checks_read_tables_and_later_commits() {
         let batch = vec![(5, vec![change("notes", "a", "t1")]), (7, vec![change("calls", "b", "t1"), change("notes", "c", "t2")])];
         let index = ChangeIndex::new(&batch);
-        let point = |table: &str, id: &str| Read::Point { table: table.into(), id: id.into() };
+        let point = |table: &str, id: &str| Read::Point { table: table.into(), id: id.into(), tenant: None };
         assert!(index.touches(&[point("notes", "a")], 4));
         assert!(!index.touches(&[point("notes", "a")], 5), "an already seen commit does not count");
         assert!(index.touches(&[point("notes", "c")], 5));
@@ -500,6 +584,7 @@ mod change_index_parity_tests {
                 fields: by_tenant.clone(),
                 range: crate::indexes::bounds(&by_tenant, &json!({"eq": [["tenantId", t]]}))
                     .unwrap(),
+                tenant: None,
             });
             for room in 0..4 {
                 reads.push(Read::Index {
@@ -510,12 +595,14 @@ mod change_index_parity_tests {
                         &json!({"eq": [["tenantId", t], ["room", room]]}),
                     )
                     .unwrap(),
+                    tenant: None,
                 });
             }
         }
         reads.push(Read::Point {
             table: "events".into(),
             id: "e3".into(),
+            tenant: None,
         });
         for read in &reads {
             for after in 0..=12 {
@@ -579,5 +666,121 @@ mod change_index_parity_tests {
             Scope::All,
             "a list without a tenant is still exclusive"
         );
+    }
+}
+
+#[cfg(test)]
+mod coarse_tests {
+    use super::{overlaps, Change, ChangeIndex, Read};
+    use serde_json::{json, Value};
+
+    fn coarse(table: &str, tenant: &str) -> Change {
+        Change {
+            table: table.into(),
+            id: "*".into(),
+            tenant_id: tenant.into(),
+            before: Some(json!({"$unknown": true})),
+            after: Some(json!({"$unknown": true})),
+        }
+    }
+
+    fn point(tenant: Option<&str>) -> Read {
+        Read::Point { table: "orders".into(), id: "o1".into(), tenant: tenant.map(str::to_string) }
+    }
+
+    fn index(tenant: Option<&str>) -> Read {
+        let fields = vec!["tenantId".to_string()];
+        Read::Index {
+            table: "orders".into(),
+            range: crate::indexes::bounds(&fields, &json!({"eq": [["tenantId", "B"]]})).unwrap(),
+            fields,
+            tenant: tenant.map(str::to_string),
+        }
+    }
+
+    fn equality(tenant: Option<&str>) -> Read {
+        let mut equals = serde_json::Map::new();
+        equals.insert("status".into(), Value::String("open".into()));
+        if let Some(t) = tenant {
+            equals.insert("tenantId".into(), Value::String(t.into()));
+        }
+        Read::Equality { table: "orders".into(), equals }
+    }
+
+    fn collection(tenant: &str) -> Read {
+        Read::Collection { table: "orders".into(), tenant_id: tenant.into(), field: "tenantId".into() }
+    }
+
+    /// Both ways of asking (a read against a change, and through the batch index) agree.
+    fn hits(read: &Read, change: &Change) -> bool {
+        let direct = overlaps(std::slice::from_ref(read), std::slice::from_ref(change));
+        let batch = [(5, vec![change.clone()])];
+        let indexed = ChangeIndex::new(&batch).touches(std::slice::from_ref(read), 4);
+        assert_eq!(direct, indexed, "{read:?} vs {change:?}");
+        direct
+    }
+
+    #[test]
+    fn a_coarse_change_hits_its_own_tenant_and_reads_with_no_tenant_but_never_another() {
+        let a = coarse("orders", "A");
+        assert!(hits(&point(Some("A")), &a));
+        assert!(!hits(&point(Some("B")), &a));
+        assert!(hits(&point(None), &a), "unknown tenant: over-invalidate");
+        assert!(hits(&index(Some("A")), &a));
+        assert!(!hits(&index(Some("B")), &a));
+        assert!(hits(&index(None), &a));
+        assert!(hits(&equality(Some("A")), &a));
+        assert!(!hits(&equality(Some("B")), &a));
+        assert!(hits(&equality(None), &a));
+        assert!(hits(&collection("A"), &a));
+        assert!(!hits(&collection("B"), &a));
+    }
+
+    #[test]
+    fn a_coarse_change_only_touches_its_table() {
+        let other = coarse("notes", "A");
+        for read in [point(Some("A")), index(Some("A")), equality(Some("A")), collection("A")] {
+            assert!(!hits(&read, &other), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_tenant_hits_every_tenant_of_the_table() {
+        let all = coarse("orders", "*");
+        for read in [point(Some("B")), index(Some("B")), equality(Some("B")), collection("B"), point(None)] {
+            assert!(hits(&read, &all), "{read:?}");
+        }
+        assert!(!hits(&point(Some("B")), &coarse("notes", "*")));
+    }
+
+    #[test]
+    fn a_global_change_hits_every_document_read_but_not_a_session() {
+        let global = coarse("*", "*");
+        for read in [point(Some("B")), index(Some("B")), equality(Some("B")), collection("B")] {
+            assert!(hits(&read, &global), "{read:?}");
+        }
+        assert!(!hits(&Read::Session { sid: "s".into() }, &global));
+    }
+
+    #[test]
+    fn a_coarse_change_is_not_mistaken_for_a_row() {
+        // `id: "*"` is a marker, not a row id: a point read of the literal id "*" in another
+        // tenant is not hit either.
+        let a = coarse("orders", "A");
+        let star = Read::Point { table: "orders".into(), id: "*".into(), tenant: Some("B".into()) };
+        assert!(!hits(&star, &a));
+    }
+
+    #[test]
+    fn set_tenant_only_changes_point_and_index_reads() {
+        let mut p = point(None);
+        p.set_tenant("A");
+        assert_eq!(p, point(Some("A")));
+        let mut i = index(None);
+        i.set_tenant("B");
+        assert_eq!(i, index(Some("B")));
+        let mut e = equality(None);
+        e.set_tenant("A");
+        assert_eq!(e, equality(None));
     }
 }

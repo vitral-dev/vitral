@@ -1,0 +1,1083 @@
+//! Rows of `documents` written straight to Postgres (a plain connection, no engine marker) wake
+//! live queries when the opt-in capture is on, and only then. Each test starts its own engine in
+//! its own schema with an explicit configuration (never the process environment).
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool};
+use vitral::extwrites::Config;
+use vitral::harness::{self, TestServer, WsClient};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn dir() -> PathBuf {
+    harness::fixtures_dir().join("external")
+}
+
+async fn start(spec: &str) -> TestServer {
+    TestServer::start_ext(&dir(), Config::parse(spec).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A session as psql would open it: same schema, no engine marker in `application_name`.
+async fn raw(server: &TestServer) -> PgConnection {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let opts = vitral::db::options_for(&url, server.schema())
+        .unwrap()
+        .application_name("psql");
+    PgConnection::connect_with(&opts).await.unwrap()
+}
+
+async fn run(conn: &mut PgConnection, sql: &str) {
+    sqlx::raw_sql(sql)
+        .execute(conn)
+        .await
+        .unwrap_or_else(|err| panic!("{err} in: {sql}"));
+}
+
+fn doc_sql(table: &str, id: &str, tenant: &str) -> String {
+    format!(
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('{table}', '{id}', '{tenant}', \
+          '{{\"id\":\"{id}\",\"tenantId\":\"{tenant}\",\"n\":1,\"status\":\"open\"}}', 1)"
+    )
+}
+
+async fn count(pool: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+async fn ext_commits(pool: &PgPool) -> i64 {
+    count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext'").await
+}
+
+/// Capture triggers and functions of this engine's schema (the catalogs are database-wide).
+async fn triggers(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+         WHERE t.tgname LIKE 'vitral\\_ext\\_%' AND c.relnamespace = current_schema()::regnamespace",
+    )
+    .await
+}
+
+async fn functions(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM pg_proc WHERE proname LIKE 'vitral\\_%' \
+         AND pronamespace = current_schema()::regnamespace",
+    )
+    .await
+}
+
+/// Nothing staged is left behind, whatever the transaction did.
+async fn assert_staging_empty(pool: &PgPool) {
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM ext_pending").await,
+        0,
+        "ext_pending"
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM ext_mark").await,
+        0,
+        "ext_mark"
+    );
+}
+
+fn ids(msg: &Value) -> Vec<String> {
+    let mut out: Vec<String> = msg["result"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+async fn sub_list(c: &WsClient, id: &str, table: &str, tenant: &str) -> Value {
+    let first = c
+        .subscribe(id, "list", json!({"table": table, "tenantId": tenant}))
+        .await
+        .unwrap();
+    assert_eq!(first["type"], "result", "{first}");
+    first
+}
+
+async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    c.wait_result(id, |m| ids(m) == want, WAIT)
+        .await
+        .unwrap_or_else(|err| panic!("{id} never showed {want:?}: {err}"));
+}
+
+async fn wait_runs(c: &WsClient, id: &str, at_least: usize) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while c.results(id).len() < at_least {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} was not re-run: {:?}",
+            c.messages(id)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn insert_update_delete_wake_a_subscriber() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    let first = sub_list(&c, "s", "orders", "A").await;
+    assert!(ids(&first).is_empty());
+    let mut psql = raw(&server).await;
+
+    run(&mut psql, &doc_sql("orders", "o1", "A")).await;
+    wait_ids(&c, "s", &["o1"]).await;
+
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{n}', '2') WHERE table_name = 'orders' AND id = 'o1'",
+    )
+    .await;
+    c.wait_result("s", |m| m["result"][0]["n"] == 2, WAIT)
+        .await
+        .unwrap();
+
+    run(
+        &mut psql,
+        "DELETE FROM documents WHERE table_name = 'orders' AND id = 'o1'",
+    )
+    .await;
+    wait_ids(&c, "s", &[]).await;
+
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        3,
+        "one commit per statement outside a transaction"
+    );
+    assert_staging_empty(server.pool()).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_wakes_a_subscriber() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let mut psql = raw(&server).await;
+    let mut copy = psql
+        .copy_in_raw("COPY documents (table_name, id, tenant_id, data, version) FROM STDIN")
+        .await
+        .unwrap();
+    let rows = "orders\tc1\tA\t{\"id\":\"c1\",\"tenantId\":\"A\"}\t1\n\
+                orders\tc2\tA\t{\"id\":\"c2\",\"tenantId\":\"A\"}\t1\n";
+    copy.send(rows.as_bytes()).await.unwrap();
+    copy.finish().await.unwrap();
+    wait_ids(&c, "s", &["c1", "c2"]).await;
+    assert_staging_empty(server.pool()).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn truncate_wakes_every_subscriber() {
+    let server = start("orders").await;
+    harness::seed(server.pool(), "orders", "o1", "A", json!({}))
+        .await
+        .unwrap();
+    harness::seed(server.pool(), "notes", "n1", "B", json!({}))
+        .await
+        .unwrap();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    assert_eq!(ids(&sub_list(&c, "a", "orders", "A").await), ["o1"]);
+    assert_eq!(ids(&sub_list(&c, "b", "notes", "B").await), ["n1"]);
+    let mut psql = raw(&server).await;
+    run(&mut psql, "TRUNCATE documents").await;
+    wait_ids(&c, "a", &[]).await;
+    wait_ids(&c, "b", &[]).await;
+    let (wide, table): (bool, String) =
+        sqlx::query_as("SELECT wide, changed -> 0 ->> 'table' FROM commits WHERE origin = 'ext'")
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(wide);
+    assert_eq!(table, "*");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn merge_wakes_a_subscriber() {
+    let server = start("orders").await;
+    harness::seed(server.pool(), "orders", "m1", "A", json!({"n": 1}))
+        .await
+        .unwrap();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let mut psql = raw(&server).await;
+    run(
+        &mut psql,
+        "MERGE INTO documents d USING (VALUES ('orders', 'm1', 'A'), ('orders', 'm2', 'A')) \
+           AS v(t, i, ten) ON d.table_name = v.t AND d.id = v.i \
+         WHEN MATCHED THEN UPDATE SET data = jsonb_set(d.data, '{n}', '9') \
+         WHEN NOT MATCHED THEN INSERT (table_name, id, tenant_id, data, version) \
+           VALUES (v.t, v.i, v.ten, '{\"id\":\"m2\",\"tenantId\":\"A\",\"n\":5}', 1)",
+    )
+    .await;
+    wait_ids(&c, "s", &["m1", "m2"]).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rollback_wakes_nobody() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql(&doc_sql("orders", "gone", "A"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_staging_empty(server.pool()).await;
+    // A committed write after it wakes the subscriber: the rolled-back row is not in the result.
+    run(&mut psql, &doc_sql("orders", "kept", "A")).await;
+    wait_ids(&c, "s", &["kept"]).await;
+    assert!(
+        c.results("s")
+            .iter()
+            .all(|m| !ids(m).contains(&"gone".to_string()))
+    );
+    assert_eq!(ext_commits(server.pool()).await, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_table_outside_the_allowlist_wakes_nobody() {
+    let server = start("orders,imports_*").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "notes", "notes", "A").await;
+    sub_list(&c, "imp", "imports_2026", "A").await;
+    sub_list(&c, "ord", "orders", "A").await;
+    let mut psql = raw(&server).await;
+    run(&mut psql, &doc_sql("notes", "n1", "A")).await;
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        0,
+        "nothing staged for a table that is not listed"
+    );
+    // The pattern and the exact name do capture; the write that follows wakes them.
+    run(&mut psql, &doc_sql("imports_2026", "i1", "A")).await;
+    run(&mut psql, &doc_sql("orders", "o1", "A")).await;
+    wait_ids(&c, "imp", &["i1"]).await;
+    wait_ids(&c, "ord", &["o1"]).await;
+    harness::settle_fanout(&server.engine, &c).await;
+    assert_eq!(
+        c.results("notes").len(),
+        1,
+        "the unlisted table's subscriber never re-ran"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn off_by_default_installs_nothing() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    assert_eq!(triggers(server.pool()).await, 0);
+    assert_eq!(functions(server.pool()).await, 0);
+    let mut psql = raw(&server).await;
+    run(&mut psql, &doc_sql("orders", "o1", "A")).await;
+    assert_eq!(
+        count(server.pool(), "SELECT count(*) FROM commits").await,
+        0
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn turning_it_on_and_off_installs_and_removes_the_objects() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    let pool = server.pool();
+    let on = Config::parse("orders").unwrap();
+    // Two engines starting at once install it once, with no "tuple concurrently updated".
+    let (a, b) = tokio::join!(
+        vitral::extwrites::ensure(pool, &on),
+        vitral::extwrites::ensure(pool, &on)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    // Same configuration: nothing to do.
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+
+    // An allowlist change alone replaces the functions.
+    let mut psql = raw(&server).await;
+    run(&mut psql, &doc_sql("notes", "n1", "A")).await;
+    assert_eq!(ext_commits(pool).await, 0);
+    vitral::extwrites::ensure(pool, &Config::parse("orders,notes").unwrap())
+        .await
+        .unwrap();
+    run(&mut psql, &doc_sql("notes", "n2", "A")).await;
+    assert_eq!(ext_commits(pool).await, 1);
+
+    // Off again: triggers and functions go; the staging tables stay.
+    vitral::extwrites::ensure(pool, &Config::off())
+        .await
+        .unwrap();
+    assert_eq!(triggers(pool).await, 0);
+    assert_eq!(functions(pool).await, 0);
+    run(&mut psql, &doc_sql("notes", "n3", "A")).await;
+    assert_eq!(ext_commits(pool).await, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tenant_a_writes_do_not_rerun_tenant_b_readers() {
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.stmt_row_cap = 3;
+    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    harness::seed(
+        server.pool(),
+        "orders",
+        "ob1",
+        "B",
+        json!({"status": "open"}),
+    )
+    .await
+    .unwrap();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "a", "orders", "A").await;
+    // Tenant B: a list (Equality plus a Point per row), an index read, a point read.
+    sub_list(&c, "b-list", "orders", "B").await;
+    let by_index = c
+        .subscribe(
+            "b-index",
+            "byIndex",
+            json!({"tenantId": "B", "status": "open"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_index["type"], "result", "{by_index}");
+    c.subscribe(
+        "b-get",
+        "get",
+        json!({"table": "orders", "id": "ob1", "tenantId": "B"}),
+    )
+    .await
+    .unwrap();
+    // A read that never learned a tenant: a coarse change of any tenant may re-run it.
+    c.subscribe("any", "getAny", json!({"table": "orders", "id": "nope"}))
+        .await
+        .unwrap();
+    let mut psql = raw(&server).await;
+
+    // Row level: one row.
+    run(&mut psql, &doc_sql("orders", "oa1", "A")).await;
+    wait_ids(&c, "a", &["oa1"]).await;
+    harness::settle_fanout(&server.engine, &c).await;
+    for id in ["b-list", "b-index", "b-get", "any"] {
+        assert_eq!(
+            c.results(id).len(),
+            1,
+            "{id} re-ran for a tenant A row change"
+        );
+    }
+
+    // Coarse: one statement over the cap (three rows).
+    let many: Vec<String> = (2..=6).map(|i| format!("('orders', 'oa{i}', 'A', '{{\"id\":\"oa{i}\",\"tenantId\":\"A\",\"status\":\"open\"}}', 1)")).collect();
+    run(
+        &mut psql,
+        &format!(
+            "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES {}",
+            many.join(", ")
+        ),
+    )
+    .await;
+    wait_ids(&c, "a", &["oa1", "oa2", "oa3", "oa4", "oa5", "oa6"]).await;
+    harness::settle_fanout(&server.engine, &c).await;
+    for id in ["b-list", "b-index", "b-get"] {
+        assert_eq!(
+            c.results(id).len(),
+            1,
+            "{id} re-ran for a tenant A coarse change"
+        );
+    }
+    let coarse: Value = sqlx::query_scalar(
+        "SELECT changed FROM commits WHERE origin = 'ext' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    assert_eq!(coarse.as_array().unwrap().len(), 1, "{coarse}");
+    assert_eq!(coarse[0]["id"], "*");
+    assert_eq!(coarse[0]["tenantId"], "A");
+    // The documented over-invalidation: no tenant on record, so it re-runs (and sees nothing).
+    wait_runs(&c, "any", 2).await;
+    let last = c.results("any").pop().unwrap();
+    assert!(last["result"].is_null(), "{last}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tenant_change_hits_both_tenants_and_is_not_wide() {
+    let server = start("orders").await;
+    harness::seed(server.pool(), "orders", "mv", "A", json!({}))
+        .await
+        .unwrap();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    assert_eq!(ids(&sub_list(&c, "a", "orders", "A").await), ["mv"]);
+    sub_list(&c, "b", "orders", "B").await;
+    sub_list(&c, "other", "orders", "C").await;
+    let mut psql = raw(&server).await;
+    run(
+        &mut psql,
+        "UPDATE documents SET tenant_id = 'B', data = jsonb_set(data, '{tenantId}', '\"B\"') \
+         WHERE table_name = 'orders' AND id = 'mv'",
+    )
+    .await;
+    wait_ids(&c, "a", &[]).await;
+    wait_ids(&c, "b", &["mv"]).await;
+    harness::settle_fanout(&server.engine, &c).await;
+    assert_eq!(
+        c.results("other").len(),
+        1,
+        "an unrelated tenant did not re-run"
+    );
+    let (wide, tenants): (bool, Vec<String>) =
+        sqlx::query_as("SELECT wide, tenants FROM commits WHERE origin = 'ext'")
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(!wide);
+    assert_eq!(tenants, ["A", "B"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mismatched_tenant_goes_table_wide_on_either_side() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "a", "orders", "A").await;
+    sub_list(&c, "c", "orders", "C").await;
+    let mut psql = raw(&server).await;
+
+    // NEW side: the column says A, the document says B.
+    run(
+        &mut psql,
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('orders', 'x1', 'A', '{\"id\":\"x1\",\"tenantId\":\"B\"}', 1)",
+    )
+    .await;
+    wait_runs(&c, "a", 2).await;
+    wait_runs(&c, "c", 2).await;
+    let wide = count(
+        server.pool(),
+        "SELECT count(*) FROM commits WHERE origin = 'ext' AND wide",
+    )
+    .await;
+    assert_eq!(wide, 1);
+
+    // OLD side only: the row on disk is already inconsistent (written by the engine's pool), the
+    // update makes it consistent, so only OLD disagrees.
+    sqlx::query(
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('orders', 'x2', 'A', '{\"id\":\"x2\",\"tenantId\":\"B\"}', 1)",
+    )
+    .execute(server.pool())
+    .await
+    .unwrap();
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{tenantId}', '\"A\"') \
+         WHERE table_name = 'orders' AND id = 'x2'",
+    )
+    .await;
+    wait_runs(&c, "c", 3).await;
+    let wide = count(
+        server.pool(),
+        "SELECT count(*) FROM commits WHERE origin = 'ext' AND wide",
+    )
+    .await;
+    assert_eq!(wide, 2);
+
+    // Consistent rows stay per tenant: C does not re-run.
+    harness::settle_fanout(&server.engine, &c).await;
+    let before = c.results("c").len();
+    run(&mut psql, &doc_sql("orders", "x3", "A")).await;
+    wait_ids(&c, "a", &["x1", "x2", "x3"]).await;
+    harness::settle_fanout(&server.engine, &c).await;
+    assert_eq!(c.results("c").len(), before);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_writes_are_not_captured_twice() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let done = c
+        .mutate(
+            "m1",
+            "put",
+            json!({"table": "orders", "id": "e1", "tenantId": "A", "n": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["type"], "mutation_ok", "{done}");
+    wait_ids(&c, "s", &["e1"]).await;
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        0,
+        "marker: the trigger returned at once"
+    );
+    assert_eq!(
+        count(
+            server.pool(),
+            "SELECT count(*) FROM commits WHERE origin = 'engine'"
+        )
+        .await,
+        1
+    );
+
+    // A pool without the marker that still writes the commit row in the same transaction (the
+    // data browser, a CLI import): staged, then discarded at COMMIT because the xid has an
+    // engine commit.
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql(&doc_sql("orders", "e2", "A"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO commits (changed, tenants) VALUES \
+         ('[{\"table\":\"orders\",\"id\":\"e2\",\"tenantId\":\"A\",\"before\":null,\"after\":{\"id\":\"e2\",\"tenantId\":\"A\"}}]', '{A}')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        0,
+        "deduped by xid and origin"
+    );
+    assert_staging_empty(server.pool()).await;
+    wait_ids(&c, "s", &["e1", "e2"]).await;
+
+    // A session that only borrows the marker name hides its writes (not a security boundary).
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let opts = vitral::db::options_for(&url, server.schema())
+        .unwrap()
+        .application_name("vitral-engine-spoof");
+    let mut spoof = PgConnection::connect_with(&opts).await.unwrap();
+    run(&mut spoof, &doc_sql("orders", "e3", "A")).await;
+    assert_eq!(ext_commits(server.pool()).await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn immediate_mode_flushes_every_statement_and_leaves_nothing_staged() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    for t in ["A", "B", "C"] {
+        sub_list(&c, &format!("s{t}"), "orders", t).await;
+    }
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for t in ["A", "B", "C"] {
+        sqlx::raw_sql(&doc_sql("orders", &format!("i{t}"), t))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // Visible to the writer's own transaction: nothing is left armed or staged mid-way.
+        let staged: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM ext_pending) + (SELECT count(*) FROM ext_mark)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(staged, 0, "after the statement for {t}");
+    }
+    tx.commit().await.unwrap();
+    assert_staging_empty(server.pool()).await;
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        3,
+        "statements 2 and 3 are not lost"
+    );
+    for t in ["A", "B", "C"] {
+        wait_ids(&c, &format!("s{t}"), &[&format!("i{t}")]).await;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_deferred_transaction_writes_one_commit_however_many_statements() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    // More than 64 single-row statements: no subtransaction per statement.
+    for i in 0..150 {
+        sqlx::raw_sql(&doc_sql("orders", &format!("d{i:03}"), "A"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let (pending, marks): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM ext_pending), (SELECT count(*) FROM ext_mark)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        (pending, marks),
+        (150, 1),
+        "one deferred event, one staged row per statement"
+    );
+    // The capture function's EXCEPTION block only wraps pure computation, so no statement leaves
+    // a subtransaction id behind (more than 64 would overflow the per-backend cache).
+    let (subxacts, overflowed): (i32, bool) = sqlx::query_as(
+        "SELECT s.subxact_count, s.subxact_overflowed \
+             FROM pg_stat_get_backend_idset() AS id, \
+                  LATERAL pg_stat_get_backend_subxact(id) AS s \
+             WHERE pg_stat_get_backend_pid(id) = pg_backend_pid()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!((subxacts, overflowed), (0, false));
+    tx.commit().await.unwrap();
+    assert_eq!(ext_commits(server.pool()).await, 1);
+    assert_staging_empty(server.pool()).await;
+    let changed: Value = sqlx::query_scalar("SELECT changed FROM commits WHERE origin = 'ext'")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    // 150 rows is under the transaction cap (500): row level.
+    assert_eq!(changed.as_array().unwrap().len(), 150);
+    wait_runs(&c, "s", 2).await;
+    assert_eq!(ids(&c.results("s").pop().unwrap()).len(), 150);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_transaction_over_the_row_cap_collapses_to_one_coarse_change_per_tenant() {
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.txn_row_cap = 10;
+    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    for i in 0..20 {
+        let tenant = if i % 2 == 0 { "A" } else { "B" };
+        sqlx::raw_sql(&doc_sql("orders", &format!("r{i}"), tenant))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (changed, tenants, wide): (Value, Vec<String>, bool) =
+        sqlx::query_as("SELECT changed, tenants, wide FROM commits WHERE origin = 'ext'")
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert_eq!(changed.as_array().unwrap().len(), 2, "{changed}");
+    assert_eq!(tenants, ["A", "B"]);
+    assert!(!wide);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn too_many_tenants_degrade_to_table_wide() {
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.tenant_cap = 3;
+    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let mut psql = raw(&server).await;
+    let mut tx = psql.begin().await.unwrap();
+    for i in 0..5 {
+        sqlx::raw_sql(&doc_sql("orders", &format!("t{i}"), &format!("tenant{i}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (changed, wide): (Value, bool) =
+        sqlx::query_as("SELECT changed, wide FROM commits WHERE origin = 'ext'")
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+    assert!(wide);
+    assert_eq!(changed[0]["tenantId"], "*");
+    assert_eq!(changed[0]["table"], "orders");
+    server.shutdown().await;
+}
+
+/// The second flush of a transaction (here a deferred trigger of the user's own that writes
+/// `documents` after the first flush ran) keeps its changes.
+#[tokio::test]
+async fn a_second_flush_in_one_transaction_keeps_its_changes() {
+    let server = start("orders").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "a", "orders", "A").await;
+    sub_list(&c, "b", "orders", "B").await;
+    let mut psql = raw(&server).await;
+    run(
+        &mut psql,
+        "CREATE TABLE helper (id int); \
+         CREATE FUNCTION helper_writes() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+           BEGIN \
+             INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+               ('orders', 'from-trigger', 'B', '{\"id\":\"from-trigger\",\"tenantId\":\"B\"}', 1); \
+             RETURN NULL; \
+           END $f$; \
+         CREATE CONSTRAINT TRIGGER helper_after AFTER INSERT ON helper \
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION helper_writes();",
+    )
+    .await;
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql(&doc_sql("orders", "first", "A"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO helper VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        ext_commits(server.pool()).await,
+        2,
+        "one row per flush, both kept"
+    );
+    assert_staging_empty(server.pool()).await;
+    wait_ids(&c, "a", &["first"]).await;
+    wait_ids(&c, "b", &["from-trigger"]).await;
+    server.shutdown().await;
+}
+
+struct Occ {
+    /// `n` of the order the mutation returned (1: the stale read, 2: it ran again after the write).
+    read: i64,
+    ext_commits: i64,
+    wide_commits: i64,
+}
+
+/// A mutation reads order `o1` of tenant A, then waits on a row lock; while it waits, `external`
+/// runs and commits from a plain connection; then the lock is released and the mutation tries to
+/// commit. If the external commit took part in validation the mutation runs again.
+async fn occ_scenario(spec: &str, external: &str) -> Occ {
+    let server = start(spec).await;
+    harness::seed(server.pool(), "gates", "gate", "A", json!({"n": 0}))
+        .await
+        .unwrap();
+    harness::seed(server.pool(), "orders", "o1", "A", json!({"n": 1}))
+        .await
+        .unwrap();
+    // Holds the gate row: the mutation will read o1, then wait on the gate in `patch`.
+    let mut holder = raw(&server).await;
+    let mut hold = holder.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE table_name = 'gates' AND id = 'gate' FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let hold_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let url = server.url.clone();
+    let mutation = tokio::spawn(async move {
+        let c = WsClient::connect(&url).await.unwrap();
+        c.mutate("m", "gated", json!({"tenantId": "A", "id": "o1"}))
+            .await
+            .unwrap()
+    });
+    wait_blocked_on(server.pool(), hold_pid).await;
+    // The external write lands (and commits) between the mutation's read and its commit.
+    let mut psql = raw(&server).await;
+    run(&mut psql, external).await;
+    hold.commit().await.unwrap();
+    let done = mutation.await.unwrap();
+    assert_eq!(done["type"], "mutation_ok", "{done}");
+    let out = Occ {
+        read: harness::as_i64(&done["result"]["n"]),
+        ext_commits: ext_commits(server.pool()).await,
+        wide_commits: count(
+            server.pool(),
+            "SELECT count(*) FROM commits WHERE origin = 'ext' AND wide",
+        )
+        .await,
+    };
+    server.shutdown().await;
+    out
+}
+
+async fn wait_blocked_on(pool: &PgPool, hold_pid: i32) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(hold_pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mutation never waited on the gate row"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+const BUMP_O1: &str = "UPDATE documents SET data = jsonb_set(data, '{n}', '2') WHERE table_name = 'orders' AND id = 'o1'";
+
+#[tokio::test]
+async fn an_external_write_between_a_mutations_read_and_commit_makes_it_retry() {
+    let out = occ_scenario("orders", BUMP_O1).await;
+    assert_eq!(
+        out.read, 2,
+        "the mutation ran again and read the externally written row"
+    );
+    assert_eq!((out.ext_commits, out.wide_commits), (1, 0));
+}
+
+#[tokio::test]
+async fn without_the_capture_the_same_mutation_commits_on_stale_data() {
+    // The table is not in the allowlist: the same write is invisible to validation.
+    let out = occ_scenario("notes", BUMP_O1).await;
+    assert_eq!(
+        out.read, 1,
+        "committed on the value it read before the external write"
+    );
+    assert_eq!(out.ext_commits, 0);
+}
+
+/// A table-wide external commit carries no tenant (`tenants = '{}'`): a tenant-scoped validation
+/// only sees it because the predicate is `wide OR tenants && ...`.
+#[tokio::test]
+async fn a_tenant_scoped_mutation_conflicts_with_a_table_wide_external_commit() {
+    let out = occ_scenario(
+        "orders",
+        "UPDATE documents SET data = jsonb_set(jsonb_set(data, '{n}', '2'), '{tenantId}', '\"B\"') \
+         WHERE table_name = 'orders' AND id = 'o1'",
+    )
+    .await;
+    assert_eq!(out.wide_commits, 1);
+    assert_eq!(
+        out.read, 2,
+        "validation saw the wide commit and the mutation ran again"
+    );
+}
+
+/// A tenant-scoped query's tag covers a visible, still unnumbered wide commit: the query path
+/// numbers it before answering, so the subscriber starts from a commit at or after it.
+#[tokio::test]
+async fn a_tenant_scoped_query_tag_covers_a_visible_wide_commit() {
+    let server = start("orders").await;
+    harness::seed(server.pool(), "orders", "o1", "A", json!({"n": 1}))
+        .await
+        .unwrap();
+    let mut psql = raw(&server).await;
+    run(&mut psql, "TRUNCATE documents").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    let first = sub_list(&c, "s", "orders", "A").await;
+    let num: Option<i64> = sqlx::query_scalar("SELECT num FROM commits WHERE origin = 'ext'")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    let num = num.expect("the query numbered the commit it saw");
+    assert!(harness::as_i64(&first["commit"]) >= num, "{first} vs {num}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sql_tenant_key_equals_the_engines() {
+    let server = start("orders").await;
+    let mut corpus: Vec<String> = vitral::extwrites::PROBE_TENANTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for i in 0..400 {
+        corpus.push(format!("tenant-{i}"));
+        corpus.push(format!("ñ{i}-日本-{}", "x".repeat(i % 90)));
+    }
+    let (mut high, mut low) = (0, 0);
+    for t in &corpus {
+        let sql: i32 = sqlx::query_scalar("SELECT vitral_tenant_key($1)")
+            .bind(t)
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+        let rust = vitral::mutate::tenant_key(t);
+        assert_eq!(sql, rust, "{t:?}");
+        if rust < 0 {
+            high += 1;
+        } else {
+            low += 1;
+        }
+    }
+    assert!(
+        high > 20 && low > 20,
+        "the corpus must straddle 2^31: {high}/{low}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sql_built_changes_decode_and_match_the_engines_slimming() {
+    let server = start("orders").await;
+    let long = "y".repeat(300);
+    let doc = json!({
+        "id": "s1", "tenantId": "A", "title": long, "n": 7, "tags": ["a", "b"],
+        "small": {"k": 1}, "blob": vec![1234567; 40],
+    });
+    let mut psql = raw(&server).await;
+    sqlx::query(
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES ('orders', 's1', 'A', $1, 1)",
+    )
+    .bind(sqlx::types::Json(&doc))
+    .execute(&mut psql)
+    .await
+    .unwrap();
+    let changed: Value = sqlx::query_scalar("SELECT changed FROM commits WHERE origin = 'ext'")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    let decoded = vitral::db::changes_from(&changed).expect("the engine decodes the SQL-built row");
+    let expected = vitral::anno::slim(&[vitral::anno::Change {
+        table: "orders".into(),
+        id: "s1".into(),
+        tenant_id: "A".into(),
+        before: None,
+        after: Some(doc),
+    }]);
+    assert_eq!(decoded, expected);
+    server.shutdown().await;
+}
+
+/// Prints what the capture costs. Not an assertion: `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "prints timings; run with --ignored --nocapture"]
+async fn cost_probe() {
+    use std::time::Instant;
+    let server = start("orders").await;
+    let pool = server.pool().clone();
+    let mut psql = raw(&server).await;
+    let n = 2000;
+    let single = |table: &str, tag: &str, i: usize| doc_sql(table, &format!("{tag}{i}"), "A");
+
+    // End to end: external COMMIT until a subscriber's re-run result is on its socket.
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "lat", "orders", "L").await;
+    let mut lat = Vec::new();
+    for i in 0..12 {
+        let t = Instant::now();
+        run(&mut psql, &doc_sql("orders", &format!("lat{i}"), "L")).await;
+        wait_runs(&c, "lat", i + 2).await;
+        lat.push(t.elapsed());
+        // A different pause each time, so the writes land at different points of the
+        // sequencer's one second tick.
+        tokio::time::sleep(Duration::from_millis(60 + (i as u64 * 211) % 880)).await;
+    }
+    lat.sort();
+    println!(
+        "{:<46} min {} / median {} / max {} ms",
+        "external COMMIT to re-run result (12 writes)",
+        lat[0].as_millis(),
+        lat[lat.len() / 2].as_millis(),
+        lat[lat.len() - 1].as_millis()
+    );
+    drop(c);
+
+    // Single-row autocommit INSERTs.
+    let line = |label: &str, took: Duration, n: usize| {
+        println!(
+            "{label:<46} {:>9.1} us/op",
+            took.as_micros() as f64 / n as f64
+        );
+    };
+    for (label, table) in [
+        ("insert, table not listed", "notes"),
+        ("insert, table listed (flush per stmt)", "orders"),
+    ] {
+        let t = Instant::now();
+        for i in 0..n {
+            run(&mut psql, &single(table, "auto", i)).await;
+        }
+        line(label, t.elapsed(), n);
+    }
+    // The same transaction shape, in one transaction.
+    let t = Instant::now();
+    let mut tx = psql.begin().await.unwrap();
+    for i in 0..n {
+        sqlx::raw_sql(&single("orders", "tx", i))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let body = t.elapsed();
+    let t2 = Instant::now();
+    tx.commit().await.unwrap();
+    line("insert, listed, in one txn (statements)", body, n);
+    println!(
+        "{:<46} {:>9.1} ms (one flush for {n} statements)",
+        "  COMMIT of that txn",
+        t2.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Bulk statement: 50 000 rows in one INSERT .. SELECT.
+    let bulk = |table: &str, tag: &str| {
+        format!(
+            "INSERT INTO documents (table_name, id, tenant_id, data, version) \
+             SELECT '{table}', '{tag}' || g, 'T' || (g % 5), jsonb_build_object('id', '{tag}' || g, 'tenantId', 'T' || (g % 5)), 1 \
+             FROM generate_series(1, 50000) g"
+        )
+    };
+    for (label, table) in [
+        ("50k rows in one statement, not listed", "notes"),
+        ("50k rows in one statement, listed (coarse)", "orders"),
+    ] {
+        let t = Instant::now();
+        run(&mut psql, &bulk(table, "bulk")).await;
+        println!("{label:<46} {:>9.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Engine writes pay the transition-table collection even though the trigger returns early.
+    let mut engine = pool.acquire().await.unwrap();
+    let t = Instant::now();
+    for i in 0..n {
+        sqlx::raw_sql(&single("orders", "eng", i))
+            .execute(&mut *engine)
+            .await
+            .unwrap();
+    }
+    line("insert from a marked (engine) session", t.elapsed(), n);
+    drop(engine);
+    vitral::extwrites::ensure(&pool, &Config::off())
+        .await
+        .unwrap();
+    let t = Instant::now();
+    for i in 0..n {
+        run(&mut psql, &single("orders", "off", i)).await;
+    }
+    line("insert with the capture removed (baseline)", t.elapsed(), n);
+    let t = Instant::now();
+    run(&mut psql, &bulk("orders", "base")).await;
+    println!(
+        "{:<46} {:>9.1} ms",
+        "50k rows in one statement, capture removed",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+    server.shutdown().await;
+}

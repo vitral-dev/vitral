@@ -49,6 +49,30 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
+        Self::start_inner(dir, worker, access, source, None).await
+    }
+
+    /// Starts with the external-writes capture configured (never read from the environment). The
+    /// engine's sessions carry the marker `application_name` the triggers skip, followed by the
+    /// schema name so the engine can still be told apart in `pg_stat_activity`.
+    pub async fn start_ext(dir: &Path, ext: crate::extwrites::Config) -> Result<Self, String> {
+        Self::start_inner(
+            dir,
+            false,
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Dir,
+            Some(ext),
+        )
+        .await
+    }
+
+    async fn start_inner(
+        dir: &Path,
+        worker: bool,
+        access: crate::access::Mode,
+        source: crate::deploy::ScenesSource,
+        ext: Option<crate::extwrites::Config>,
+    ) -> Result<Self, String> {
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
         let database_url =
@@ -63,7 +87,11 @@ impl TestServer {
         }
         // `application_name` = schema: an advisory lock covers the whole database and tests
         // run concurrently. This shows which engine is waiting.
-        let (pool, _opts) = match db::pool_for_app(&database_url, &schema, &schema).await {
+        let app = match &ext {
+            Some(_) => format!("{}-{schema}", crate::extwrites::ENGINE_APP),
+            None => schema.clone(),
+        };
+        let (pool, _opts) = match db::pool_for_app(&database_url, &schema, &app).await {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = db::drop_schema(&admin, &schema).await;
@@ -71,7 +99,13 @@ impl TestServer {
                 return Err(err);
             }
         };
-        let engine = match Engine::boot_with_source(pool, dir, worker, file_root.clone(), access, source).await {
+        let booted = match ext {
+            Some(ext) => {
+                Engine::boot_with_ext(pool, dir, worker, file_root.clone(), access, source, ext).await
+            }
+            None => Engine::boot_with_source(pool, dir, worker, file_root.clone(), access, source).await,
+        };
+        let engine = match booted {
             Ok(engine) => engine,
             Err(err) => {
                 let _ = db::drop_schema(&admin, &schema).await;
