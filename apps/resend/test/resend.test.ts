@@ -346,6 +346,13 @@ describe("arguments checked before any request", () => {
     }
   });
 
+  test("empty cc, bcc and replyTo lists are left out of the body, not sent as []", async () => {
+    const { run } = await setup();
+    const { result, fetches } = await run({ ...ARGS, cc: [], bcc: [], replyTo: [] }, { responses: [OK] });
+    expect((result as { ok: boolean }).ok).toBe(true);
+    expect(JSON.parse(fetches[0]!.body!)).toEqual({ from: ARGS.from, to: [ARGS.to], subject: ARGS.subject, html: ARGS.html });
+  });
+
   test("every optional argument null at once sends the required ones only", async () => {
     const { run } = await setup();
     // Every optional one except html, which this body needs (html or text is required).

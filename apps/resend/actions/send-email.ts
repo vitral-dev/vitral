@@ -99,9 +99,10 @@ function bodyOf(args: SendEmailArgs): Record<string, unknown> {
   const body: Record<string, unknown> = { from: args.from, to: list(args.to), subject: args.subject };
   if (args.html !== undefined) body.html = args.html;
   if (args.text !== undefined) body.text = args.text;
-  if (args.cc !== undefined) body.cc = list(args.cc);
-  if (args.bcc !== undefined) body.bcc = list(args.bcc);
-  if (args.replyTo !== undefined) body.reply_to = list(args.replyTo);
+  // An empty list means "none": it is left out rather than sent as `[]`.
+  if (args.cc !== undefined && list(args.cc).length > 0) body.cc = list(args.cc);
+  if (args.bcc !== undefined && list(args.bcc).length > 0) body.bcc = list(args.bcc);
+  if (args.replyTo !== undefined && list(args.replyTo).length > 0) body.reply_to = list(args.replyTo);
   if (args.headers !== undefined) body.headers = args.headers;
   if (args.tags !== undefined) body.tags = args.tags;
   return body;

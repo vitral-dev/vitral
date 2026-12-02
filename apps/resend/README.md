@@ -190,7 +190,10 @@ Every `ctx.fetch` of a job is a journaled step: the engine stores the response i
 retry replays it instead of calling again. For a request, the engine also adds
 `Idempotency-Key: <job key>:<step>` when the action sets none, and Resend de-duplicates a repeated
 key for 24 hours. A retry after a lost answer therefore cannot send the email twice. The job key is
-the `idempotencyKey` you pass to `ctx.scheduler.runAt`. Scheduling the same key twice replays the
+the `idempotencyKey` you pass to `ctx.scheduler.runAt`. Keep that job key printable ASCII and at most
+about 250 characters (the engine does not check it, and the header is built from it plus `:<step>`):
+a non-ASCII key cannot be sent as a header, so every attempt fails and the action ends as
+`retries_exhausted`, and a longer one is refused by Resend. Scheduling the same key twice replays the
 stored steps of the first job instead of calling Resend again, for as long as those steps exist
 (see `VITRAL_EFFECTS_RETENTION_DAYS` below).
 
@@ -292,4 +295,5 @@ bun test                                              # also the engine test (Po
 
 ## License
 
-MIT, like the rest of the repository (see `LICENSE`).
+MIT (see `LICENSE` in this directory). The engine and most of this repository are AGPL-3.0-only; see
+the root [NOTICE](../../NOTICE).

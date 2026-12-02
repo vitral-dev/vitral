@@ -11,7 +11,7 @@ const API = "https://api.resend.com";
 
 const USER_AGENT = "vitral-resend";
 
-const HEADER_VALUE =/^[\x21-\x7e]+$/;
+const HEADER_VALUE = /^[\x21-\x7e]+$/;
 
 /**
  * POSTs `body` to `path` and reads the answer of an action that creates something with an `id`:
@@ -26,6 +26,9 @@ export async function resendPost(
   body: Record<string, unknown>,
   idempotencyKey: string | undefined,
 ): Promise<ResendOutcome<{ id: string }> | ResendTransient> {
+  // The two key errors below are the app's own codes and always come with `status: 0`: Resend's own
+  // error names for a bad key (`missing_api_key`, `invalid_api_key`, HTTP 401/403) arrive with its
+  // HTTP status.
   const key = process.env.RESEND_API_KEY;
   if (key === undefined || key === "") {
     return resendFail(0, "api_key_not_set", "RESEND_API_KEY is not set (vitral env set RESEND_API_KEY)");
@@ -33,8 +36,6 @@ export async function resendPost(
   if (!HEADER_VALUE.test(key)) {
     return resendFail(0, "api_key_not_header_safe", "RESEND_API_KEY holds characters that cannot be sent in a header");
   }
-  // These two codes are the app's own and always come with `status: 0`: Resend's own error names
-  // for a bad key (`missing_api_key`, `invalid_api_key`, HTTP 401/403) arrive with its HTTP status.
   const headers: Record<string, string> = {
     Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
