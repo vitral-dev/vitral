@@ -3,7 +3,9 @@
 //   network failure, HTTP 429, HTTP 5xx  -> throw: the job retries (the engine's Idempotency-Key
 //                                           makes the retry safe) ...
 //                                           except on the last attempt, when a bound hook gets
-//                                           `ok: false` with code `retries_exhausted` instead
+//                                           `ok: false` with code `retries_exhausted` instead;
+//                                           with `Stripe-Should-Retry: false`: `ok: false` with code
+//                                           `not_retryable` at once
 //   a 2xx that is not a Stripe object    -> no throw: `ok: false`, code `unexpected_response` (the
 //                                           engine saved the step: a retry would replay it)
 //   any other answer that is not 2xx     -> no throw: an `ok: false` outcome for the hook
@@ -64,6 +66,21 @@ export async function call(ctx: ActionCtx, action: string, built: Built, key: st
     return transient(ctx, action, 0, `request failed: ${scrub(text, secrets)}`);
   }
   if (res.status === 429 || res.status >= 500) {
+    // Stripe says by itself when a retry is pointless: it caches the answer to a request that has an
+    // idempotency key, and the engine sends the same key on every attempt, so the retry would get the
+    // same answer. Only an explicit `Stripe-Should-Retry: false` is honored; anything else retries.
+    if ((res.headers["stripe-should-retry"] ?? "").trim().toLowerCase() === "false") {
+      const unknown = res.status >= 500 ? "; the object may have been created, so look it up before creating it again" : "";
+      return {
+        ok: false,
+        error: {
+          status: res.status,
+          type: "vitral_app",
+          code: "not_retryable",
+          message: `Stripe answered HTTP ${res.status} and asked not to retry (Stripe-Should-Retry: false)${unknown}`,
+        },
+      };
+    }
     // A retry may succeed, and the engine's Idempotency-Key makes it safe: let the job retry.
     return transient(ctx, action, res.status, `Stripe answered HTTP ${res.status}`);
   }

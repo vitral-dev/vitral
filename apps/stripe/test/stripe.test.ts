@@ -1041,3 +1041,69 @@ describe("a 2xx over the engine's size limit", () => {
     await expect(handler(other.ctx, { requestId: "r" })).rejects.toThrow("request failed");
   });
 });
+
+describe("the Stripe-Should-Retry header", () => {
+  async function setup(options: Record<string, unknown> = { hooks: { onResult: HOOK } }) {
+    const loaded = await load(options);
+    loaded.env.STRIPE_SECRET_KEY = KEY;
+    return loaded.actions.get("stripe:createCustomer")!.handler;
+  }
+
+  test("false on a 500 is reported at once as not_retryable, with a warning that the object may exist", async () => {
+    const handler = await setup();
+    const { ctx, hookCalls } = actionCtx({ status: 500, headers: { "stripe-should-retry": "false" }, body: { error: { message: `echo ${KEY}` } } });
+    expect(await handler(ctx, { requestId: "r" })).toEqual({ ok: false });
+    expect(hookCalls).toEqual([
+      {
+        name: HOOK,
+        args: {
+          requestId: "r",
+          operation: "createCustomer",
+          ok: false,
+          error: {
+            status: 500,
+            type: "vitral_app",
+            code: "not_retryable",
+            message:
+              "Stripe answered HTTP 500 and asked not to retry (Stripe-Should-Retry: false); the object may have been created, so look it up before creating it again",
+          },
+        },
+      },
+    ]);
+    expectNoSecret(hookCalls);
+  });
+
+  test("false on a 429 is reported at once, without the may-have-been-created warning", async () => {
+    const handler = await setup();
+    const { ctx, hookCalls } = actionCtx({ status: 429, headers: { "stripe-should-retry": " False " } });
+    await handler(ctx, { requestId: "r" });
+    expect(hookCalls[0]!.args.error).toEqual({
+      status: 429,
+      type: "vitral_app",
+      code: "not_retryable",
+      message: "Stripe answered HTTP 429 and asked not to retry (Stripe-Should-Retry: false)",
+    });
+  });
+
+  test("true, absent or anything else still retries (throws), and on the last attempt is retries_exhausted", async () => {
+    const handler = await setup();
+    for (const headers of [{ "stripe-should-retry": "true" }, {}, { "stripe-should-retry": "maybe" }, { "stripe-should-retry": "" }] as Record<string, string>[]) {
+      const first = actionCtx({ status: 503, headers });
+      await expect(handler(first.ctx, { requestId: "r" })).rejects.toThrow("Stripe answered HTTP 503");
+      expect(first.hookCalls).toEqual([]);
+      const last = actionCtx({ status: 503, headers });
+      last.ctx.attempt = LAST_ATTEMPT;
+      await handler(last.ctx, { requestId: "r" });
+      expect((last.hookCalls[0]!.args.error as { code: string }).code).toBe("retries_exhausted");
+    }
+  });
+
+  test("with no hook bound the not_retryable failure is logged and the action returns", async () => {
+    const loaded = await load({});
+    loaded.env.STRIPE_SECRET_KEY = KEY;
+    const { ctx } = actionCtx({ status: 500, headers: { "stripe-should-retry": "false" } });
+    expect(await loaded.actions.get("stripe:createCustomer")!.handler(ctx, { requestId: "r" })).toEqual({ ok: false });
+    expect(loaded.logs).toHaveLength(1);
+    expect(loaded.logs[0]).toContain("stripe:createCustomer: not_retryable: Stripe answered HTTP 500");
+  });
+});

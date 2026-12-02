@@ -108,6 +108,9 @@ internalMutation("billing:onStripeResult", {
     `{ status, message: "Stripe answered HTTP <status>" }`.
   - `code: "unexpected_response"` (type `"vitral_app"`): Stripe answered 2xx with something that is
     not an object with an `id`; `status` is that HTTP status. It is reported at once, not retried.
+  - `code: "not_retryable"` (type `"vitral_app"`): Stripe answered 429 or 5xx with
+    `Stripe-Should-Retry: false`; `status` is that status. See
+    [After `retries_exhausted` or `not_retryable`](#after-retries_exhausted-or-not_retryable).
   - `code: "retries_exhausted"` (type `"vitral_app"`): every attempt failed with a transient error
     (network, 429, 5xx); `status` is the last HTTP status, `0` for a network error. See
     [Retries and idempotency](#retries-and-idempotency).
@@ -203,7 +206,9 @@ body over 1 MiB with 413). Pass that string as it is: do not `JSON.parse` and st
 The header name is lower case: `req.headers["stripe-signature"]`.
 
 Verifying is a mutation that writes nothing; it counts against the usual mutation rate limit of
-the route's tenant ([docs/operations/limits.md](../../docs/operations/limits.md)). It does not
+the tenant the call resolves to: the verify mutation has no `tenantId` argument, so that is the
+caller's key scope or the no-tenant bucket, not a `?tenantId=` on the webhook URL
+([docs/operations/limits.md](../../docs/operations/limits.md)). It does not
 deduplicate: Stripe may deliver an event more than once, so record `event.id` in your own table.
 
 ## A complete example
@@ -334,7 +339,8 @@ again.
 |---|---|
 | 2xx | reports `ok: true` |
 | network failure, HTTP 429, HTTP 5xx | **throws**: the job retries with backoff (4 attempts in all); on the **last** attempt it reports `ok: false` with `code: "retries_exhausted"` instead (see below) |
-| any other status, 4xx included (a retry cannot fix it) | reports `ok: false`; does not throw. A **409** (Stripe's "a request with this idempotency key is still in progress") is reported like any other 4xx, not retried |
+| HTTP 429 or 5xx with `Stripe-Should-Retry: false` | reports `ok: false` with `code: "not_retryable"` at once: Stripe says another attempt (which would send the same idempotency key) would get the same answer. Only an explicit `false` is honored |
+| any other status, 4xx included (a retry cannot fix it) | reports `ok: false`; does not throw. A **409** (Stripe's "a request with this idempotency key is still in progress") is reported like any other 4xx, not retried: it can mean the same request is still running or already created the object, so [reconcile](#after-retries_exhausted-or-not_retryable) before you try again |
 | a 2xx whose body is not a Stripe object, or is over 1 MiB | reports `ok: false` with `code: "unexpected_response"` at once: the engine saved that step as finished, so a retry would only replay the same body |
 | no key, or a bad argument | reports `ok: false` (`status: 0`); does not throw |
 
@@ -366,6 +372,18 @@ again.
   `failed`: keep the hook short and idempotent (it may run again, replaying the saved Stripe step).
 - The hook is a step too: once it ran, a retry does not run it again.
 
+### After `retries_exhausted` or `not_retryable`
+
+A 5xx (and a 409) does not tell you whether Stripe created the object: it may have, and answered
+badly. Stripe also remembers the answer to a request that carried an idempotency key, and every
+attempt of one job sends the same key, so retrying inside the job cannot change a cached 500. So
+**do not schedule the action again with a new key as if nothing happened**: you could create a
+second customer or session. Reconcile first: look the object up in Stripe (for a customer, search
+by the email or by a `metadata` value you set, such as your own id), or wait for the webhook of the
+object you expected (`customer.created`, `checkout.session.completed`) and match it by `metadata`
+or `client_reference_id`. Only when you know it does not exist, schedule it again with a new
+`idempotencyKey`.
+
 ## What is stored
 
 `effects` keeps the full response of each `fetch` so a retry can replay it: here, Stripe's JSON for
@@ -381,19 +399,26 @@ body again to build `result`.
 - `VITRAL_EFFECTS_REDACT_SECRETS=1` stores a copy where fields named `secret`, `token`,
   `client_secret` and the like are `"[redacted]"`. The Stripe app reads only `id`, `email`, `url`,
   `mode` and `error` from a response, none of which that list touches.
-- The hook's arguments (your `result` and `error`) are stored as the step's result too. They hold
-  the same fields as above and never a key.
+- The hook's step stores what the hook **returns**, not the arguments it received: return `null`
+  (as the example does) or something small.
+- The arguments you scheduled the action with (the customer's email and name, `customerEmail`,
+  metadata, URLs) stay in the engine's `jobs` table until job retention removes them
+  (`VITRAL_JOB_RETENTION_DAYS`). Keep secrets out of them.
 - `vitral logs` replaces any `process.env` value of four bytes or more with `[redacted]`.
 
 ## Limits
 
 - A call to Stripe has the engine's limits: 30 s per `fetch`, a response over 1 MiB is not read, an
-  action over 120 s fails, the per-tenant `fetch` rate applies
-  ([docs/operations/limits.md](../../docs/operations/limits.md)). The engine's outbound guard
+  action over 120 s fails, and the `fetch` rate limit applies
+  ([docs/operations/limits.md](../../docs/operations/limits.md)). The actions take no `tenantId`,
+  so every Stripe call counts against the engine's no-tenant bucket, shared by all your tenants. The engine's outbound guard
   refuses private and internal addresses and follows no redirect.
 - The webhook body: an `httpAction` body is limited to 1 MiB.
-- The Stripe API version is your account's default; the Stripe app pins none. It reads only the
-  fields named above, which are long-standing parts of the API.
+- The Stripe API version is your account's default; the Stripe app sends no `Stripe-Version` header.
+  It reads only the fields named above, which are long-standing parts of the API. An account whose
+  default version is old may reject a `setup` session that names no payment method types, which
+  this action cannot send: if that happens, upgrade the account's default version in the Stripe
+  dashboard.
 - Metadata is sent as given. Stripe's own limits on it (number and length of keys and values)
   are enforced by Stripe, and a violation comes back as `ok: false`.
 
@@ -406,7 +431,7 @@ Stripe app in a project today, put both where Node resolves them, in the project
 1. Build the CLI: `cd cli && bun install --frozen-lockfile && bun run build`. Link or copy the
    `cli/` directory to `node_modules/@vitral-dev/cli` (its `./config` export is
    `dist/config.js`).
-2. Link or copy `apps/stripe/` (or just the files its `package.json` lists under `files`) to
+2. Link or copy `apps/stripe/` (or just `package.json` and the files it lists under `files`) to
    `node_modules/@vitral-dev/stripe`.
 3. Add the lines from [Configuration](#configuration) to the project's `vitral.config.ts`, set the
    environment variables, and run the CLI's `deploy`
