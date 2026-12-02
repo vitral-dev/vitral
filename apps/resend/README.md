@@ -39,7 +39,11 @@ in clear, so the API key is never an option.
 Set the key in the deployment's environment, not in the project:
 
 ```bash
-printf %s "$RESEND_API_KEY" | vitral env set RESEND_API_KEY   # reads stdin: the key stays out of shell history
+# the engine's `vitral` (needs DATABASE_URL and VITRAL_MASTER_KEY); reads stdin, so the key stays
+# out of shell history
+printf %s "$RESEND_API_KEY" | vitral env set RESEND_API_KEY
+# the developer CLI built from cli/ reads stdin only when the value is `-`:
+#   printf %s "$RESEND_API_KEY" | vitral env set RESEND_API_KEY -
 ```
 
 or `VITRAL_ENV_RESEND_API_KEY` in the container's settings (see
