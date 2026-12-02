@@ -253,7 +253,9 @@ jobs:
       # members component (components/members): generated server.ts, npm pack, an exact file list,
       # and the CLI consumer type-checks it and bundles it through vitral.config.ts. The same for
       # the orgs component inside @vitral-dev/orgs (client/orgs, server.ts = scenes/orgs/orgs.ts).
-      # Publishes nothing: the packages are private and 0.0.0 (scripts/sdk/README.md).
+      # Publishes nothing: there is no publish job or npm token. The SDK packages and the members component
+      # are private and 0.0.0; only @vitral-dev/cli (0.1.0, public) can be published, by hand
+      # (scripts/sdk/README.md).
       - uses: actions/setup-node@v4
         with:
           node-version: 22

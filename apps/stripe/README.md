@@ -2,7 +2,7 @@
 
 The Stripe **app** for Vitral. It needs one secret, `STRIPE_SECRET_KEY` (and optionally
 `STRIPE_WEBHOOK_SECRET`), and exposes three **actions**: two call Stripe's REST API (create a
-customer, create a Checkout Session) and one checks the signature of a webhook. MIT licensed. Not
+customer, create a Checkout Session) and one checks the signature of a webhook. MIT licensed. The app is not
 published to npm (`private`, `0.0.0`): see
 [Using it from this repository](#using-it-from-this-repository).
 
@@ -424,18 +424,19 @@ body again to build `result`.
 
 ## Using it from this repository
 
-Nothing here is on npm: this package and `@vitral-dev/cli` are private and `0.0.0`. To use the
-Stripe app in a project today, put both where Node resolves them, in the project's
+This package is not on npm (`private`, `0.0.0`); `@vitral-dev/cli` is. To use the Stripe app in a
+project today, install the CLI from npm and put the app where Node resolves it, in the project's
 `node_modules/@vitral-dev/`:
 
-1. Build the CLI: `cd cli && bun install --frozen-lockfile && bun run build`. Link or copy the
-   `cli/` directory to `node_modules/@vitral-dev/cli` (its `./config` export is
-   `dist/config.js`).
+1. Install the CLI: `npm i -D @vitral-dev/cli` (the scoped name: the unscoped `vitral` on npm is a
+   different, third-party package). To use a build of this repository instead:
+   `cd cli && bun install --frozen-lockfile && bun run build`, then link or copy the `cli/`
+   directory to `node_modules/@vitral-dev/cli` (its `./config` export is `dist/config.js`).
 2. Link or copy `apps/stripe/` (or just `package.json` and the files it lists under `files`) to
    `node_modules/@vitral-dev/stripe`.
 3. Add the lines from [Configuration](#configuration) to the project's `vitral.config.ts`, set the
    environment variables, and run the CLI's `deploy`
-   (`node node_modules/@vitral-dev/cli/dist/vitral.js deploy`)
+   (`./node_modules/.bin/vitral deploy`)
    against an engine in push mode.
 
 `test/stripe.integration.test.ts` does the same with a temporary project (copying the package's

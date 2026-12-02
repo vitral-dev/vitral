@@ -51,8 +51,11 @@ cd client && bun test
 ### `vitral dev`
 
 For development, start the engine with `VITRAL_SCENES_SOURCE=push` and use the developer CLI in `cli/`
-(`@vitral-dev/cli`, not published to npm yet) to bundle your scenes and push them on every save.
-Build it from this repository; do not `npm install @vitral-dev/cli` or `npx vitral`.
+(`@vitral-dev/cli`, on npm) to bundle your scenes and push them on every save. Install it in your
+project with `npm i -D @vitral-dev/cli`, or run it once with `npx -y @vitral-dev/cli dev`. Use the
+scoped name: the unscoped `vitral` on npm is a different, third-party package, so never `npx vitral`.
+A global install can shadow the engine binary of the same name; `./node_modules/.bin/vitral` is the
+safe project-local command. To work on the CLI from this repository, build it as below.
 
 ```bash
 export VITRAL_SCENES_SOURCE=push

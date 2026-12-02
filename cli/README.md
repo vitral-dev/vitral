@@ -4,8 +4,17 @@ The Vitral **developer** CLI: it watches your scene files, bundles them, pushes 
 development engine, and writes the generated types. It also inspects a running engine (schema,
 data, functions, logs, metrics, environment variables) through one set of tools that is offered
 three ways: as CLI subcommands, as an [MCP server](#the-mcp-server), and as
-[agent skills](../skills/README.md). MIT licensed. Not published to npm yet (`private`, `0.0.0`):
-build it from this repository (see [Development](#development)).
+[agent skills](../skills/README.md). MIT licensed. Published to npm as `@vitral-dev/cli`:
+
+```sh
+npm i -D @vitral-dev/cli
+./node_modules/.bin/vitral --help
+npx -y @vitral-dev/cli --help      # or: npx -y @vitral-dev/cli dev
+```
+
+Use the **scoped** name. The unscoped `vitral` on npm is a different, third-party package:
+do not `npm install vitral` or run `npx vitral`.
+To work on the CLI itself, build it from this repository (see [Development](#development)).
 
 ```sh
 vitral dev       # deploy once, then again on every save
@@ -32,8 +41,10 @@ your project's dependencies, not a global install:
 ./node_modules/.bin/vitral dev
 ```
 
-This package is not published to npm, so `npx` and `bunx` have nothing to fetch: build it from this
-repository and call the binary by path.
+`npx -y @vitral-dev/cli <command>` and `bunx @vitral-dev/cli <command>` fetch this package without
+installing it. Never run `npx vitral`: it resolves to the unscoped `vitral` package on npm, a
+different, third-party program, so always write the scoped name. To run a build from this
+repository instead, call the binary by path (`node cli/dist/vitral.js`).
 
 The two programs overlap in vocabulary on purpose, so a command you know from the operations CLI
 means the same thing here. They differ in how they work:
@@ -153,7 +164,7 @@ same arguments, apply the same safety rules and return the same data. Nothing el
 | `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
 | `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
 | `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
-| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --version` prints 0.0.0, the developer CLI, before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
+| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin (the engine image's own `vitral env set NAME -` stores a literal `-`, since it only reads stdin when the value is left out, so check that `vitral --help` prints "Developer CLI for Vitral" before piping a secret). **Changes the engine** | `PUT /admin/env/{name}` |
 | `vitral env remove <name>` | Remove a variable from the engine's table (a container variable stays). Also spelled `vitral env unset`. **Changes the engine** | `DELETE /admin/env/{name}` |
 | `vitral keys list` | Server keys: id, name, tenant scope, created, last used, revoked. Never the key, a prefix of it or its hash | `GET /admin/keys` |
 | `vitral mcp start` | The same tools as an MCP server (below) | |
@@ -250,7 +261,8 @@ VITRAL_ADMIN_TOKEN=… vitral mcp start --url http://127.0.0.1:8080 --disable-to
 ```
 
 Register it in an MCP client as a stdio server whose command runs the built CLI with `mcp start`
-(the package is not published: build it with `bun run build`, which writes `cli/dist/vitral.js`).
+(from a project that installed `@vitral-dev/cli` that is `./node_modules/.bin/vitral`; from a checkout of
+this repository, build it with `bun run build`, which writes `cli/dist/vitral.js`).
 The shape is the usual `mcpServers` entry; use your client's own configuration file:
 
 ```json

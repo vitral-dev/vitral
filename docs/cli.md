@@ -32,7 +32,9 @@ command except `env keygen` needs `DATABASE_URL`.
 The table above is the engine's **operations** CLI: the binary that serves, and it talks to the
 database. `cli/` (`@vitral-dev/cli`, see [cli/README.md](../cli/README.md)) is a different program
 that is also called `vitral`. It talks to a running engine over HTTP with the admin token, never
-reads `DATABASE_URL`, and is built from this repository (it is not published to npm). Besides
+reads `DATABASE_URL`, and is published to npm as `@vitral-dev/cli` (`npm i -D @vitral-dev/cli`, then
+`./node_modules/.bin/vitral`; or `npx -y @vitral-dev/cli`). Use the scoped name: the unscoped `vitral`
+on npm is a different, third-party package. Besides
 `vitral dev`, `vitral deploy` and `vitral codegen` (which push and type your scenes; the
 `vitral codegen <dir>` above boots a whole engine instead) it has one set of tools to inspect an
 engine, offered three ways: as subcommands, as an MCP server (`vitral mcp start`, stdio), and as

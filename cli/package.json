@@ -1,7 +1,6 @@
 {
   "name": "@vitral-dev/cli",
-  "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "license": "MIT",
   "description": "Vitral developer CLI: watch, bundle and push scene code to a development engine, write its types, and inspect a running engine (CLI commands and an MCP server).",
   "repository": {
@@ -22,6 +21,9 @@
       "types": "./dist/component-globals.d.ts"
     },
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "dist",
