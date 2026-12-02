@@ -23,6 +23,7 @@ cargo test
 (cd cli && bun install --frozen-lockfile && bun test)
 (cd client && bun test)   # needs cli/ installed first
 (cd components/members && bun test)   # after the cli install; starts target/debug/vitral
+(cd apps/stripe && bun test)          # same; no call to Stripe
 ```
 
 The tests in `tests/` are the contract. A change in behaviour comes with a test that fails

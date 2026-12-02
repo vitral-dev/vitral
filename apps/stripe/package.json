@@ -1,0 +1,36 @@
+{
+  "name": "@vitral-dev/stripe",
+  "private": true,
+  "version": "0.0.0",
+  "license": "MIT",
+  "description": "Vitral app: Stripe actions (create a customer, create a Checkout Session) and a webhook signature check.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitral-dev/vitral.git",
+    "directory": "apps/stripe"
+  },
+  "type": "module",
+  "exports": {
+    "./component": {
+      "types": "./component.d.ts",
+      "default": "./component.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "component.js",
+    "component.d.ts",
+    "vitral.component.json",
+    "server.ts",
+    "actions",
+    "lib",
+    "LICENSE",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@vitral-dev/cli": "*"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

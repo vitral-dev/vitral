@@ -135,6 +135,11 @@ jobs:
         env:
           VITRAL_TOOLS_IT: "1"
         run: bun install --frozen-lockfile && bun test test/tools.integration.test.ts
+      # The Stripe app (apps/stripe): the same CLI sources bundle it and deploy it to
+      # target/debug/vitral in push mode (no call to Stripe: the key is a fake).
+      - name: Stripe app (bun test)
+        working-directory: apps/stripe
+        run: bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test
@@ -195,6 +200,14 @@ jobs:
       - name: Orgs component (tsc)
         working-directory: client/orgs
         run: bunx -p typescript@5.9.3 tsc -p tsconfig.component.json
+      # The Stripe app without an engine: its actions (server.ts and actions/) driven with a fake
+      # ctx and fake keys (no network), then its types and its server code under tsc.
+      - name: Stripe app (unit tests, tsc)
+        working-directory: apps/stripe
+        run: |
+          bun test test/stripe.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
       # api-types.check.ts (makeApi keeps the codegen types) and scene-types.check.ts
       # (scenes/vitral.d.ts types handler args).
       - name: Types (tsc)
