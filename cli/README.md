@@ -138,7 +138,8 @@ loads; do not point it at a database another deployment uses.
 
 A component is an npm package that ships its own unit of the deploy: server code (tables,
 functions, routes, crons in its namespace) and a manifest, `vitral.component.json`. Install it
-with your package manager and one line in `vitral.config.ts` at the project root:
+with your package manager and one line in `vitral.config.ts` at the project root. To write a
+component, see [docs/components.md](../docs/components.md).
 
 ```ts
 // vitral.config.ts (or vitral.config.js / vitral.config.mjs; at most one)
