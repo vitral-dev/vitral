@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::cmd::Cmd;
 use crate::db;
 use crate::isolate::{self, CallFail, Fail, Pool};
-use crate::limits::{ACTION_LIMIT, FETCH_LIMIT, MAX_FETCH_BODY_BYTES};
+use crate::limits::{ACTION_LIMIT, MAX_FETCH_BODY_BYTES};
 use crate::mutate;
 use crate::registry::Registry;
 use crate::script;
@@ -472,6 +472,89 @@ pub async fn expire_effects(pool: &PgPool, days: u32) -> Result<u64, String> {
     Ok(total)
 }
 
+async fn http_fetch(
+    url: &str,
+    method: Option<String>,
+    headers: Option<Map<String, Value>>,
+    step_key: &str,
+    body: Option<String>,
+) -> Result<Value, String> {
+    let method = method.unwrap_or_else(|| "GET".into());
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| "invalid method".to_string())?;
+    let mut header_map = reqwest::header::HeaderMap::new();
+    if let Some(headers) = headers {
+        for (name, value) in headers {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("header {name} is not a string"))?;
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| "invalid header".to_string())?;
+            let value = reqwest::header::HeaderValue::from_str(text)
+                .map_err(|_| "invalid header".to_string())?;
+            header_map.append(name, value);
+        }
+    }
+    let already = header_map
+        .keys()
+        .any(|name| name.as_str().eq_ignore_ascii_case("idempotency-key"));
+    if !already {
+        let value = reqwest::header::HeaderValue::from_str(step_key)
+            .map_err(|_| "invalid idempotency key".to_string())?;
+        header_map.insert(
+            reqwest::header::HeaderName::from_static("idempotency-key"),
+            value,
+        );
+    }
+    // Manual redirects: a 3xx comes back to the action as it is, and no hop is followed for it.
+    let options = crate::outbound::Options {
+        redirect: crate::outbound::Redirect::Manual,
+        ..Default::default()
+    };
+    let request = crate::outbound::Request {
+        method,
+        url: url.to_string(),
+        headers: header_map,
+        body: body.map(String::into_bytes),
+    };
+    let (status, headers, body) = match crate::outbound::send(request, &options).await {
+        Ok(response) => {
+            // Same as `text()` did before: a byte that is not UTF-8 is replaced, it does not fail.
+            let body = String::from_utf8_lossy(&response.body).into_owned();
+            (response.status, response.headers, Some(body))
+        }
+        Err(crate::outbound::Error::BodyTooLarge { status, headers }) => (status, headers, None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut headers_out = Map::new();
+    for (name, value) in &headers {
+        if let Ok(text) = value.to_str() {
+            headers_out.insert(name.as_str().to_string(), Value::String(text.to_string()));
+        }
+    }
+    Ok(match body {
+        Some(body) => serde_json::json!({
+            "status": status,
+            "headers": headers_out,
+            "body": body,
+        }),
+        // Status and headers are kept even if the body does not fit:
+        // a definitive 400/404 is not requested again.
+        None => serde_json::json!({
+            "status": status,
+            "headers": headers_out,
+            "body": "",
+            "bodyTooLarge": true,
+        }),
+    })
+}
+
+fn fetch_body_too_large(status: u64) -> String {
+    format!(
+        "fetch response (status {status}) exceeds the limit of {MAX_FETCH_BODY_BYTES} bytes"
+    )
+}
+
 #[cfg(test)]
 mod effect_copy_tests {
     use serde_json::{Value, json};
@@ -528,184 +611,5 @@ mod effect_copy_tests {
         assert_eq!(copy(plain, false, true), None);
         let text = json!({"status": 200, "headers": {}, "body": "hello = world"});
         assert_eq!(copy(text, false, true), None);
-    }
-}
-
-/// Clients already built, keyed by (host, IP that passed the guard). Building one costs ~11 ms of CPU
-/// (TLS roots and connector); with one per request it was 28% of the engine's CPU at 50 tenants. The IP
-/// is part of the key: if the name resolves to another one, it is another client, and the guard runs on every request.
-static CLIENTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, std::net::SocketAddr), reqwest::Client>>,
-> = std::sync::LazyLock::new(Default::default);
-/// Cap on cached clients: when full, one is evicted, not all of them.
-const CLIENTS_MAX: usize = 256;
-static CLIENT_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-fn client_builds() -> u64 {
-    CLIENT_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(test)]
-fn client_cached(host: &str, addr: std::net::SocketAddr) -> bool {
-    CLIENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&(host.to_string(), addr))
-}
-
-/// The client for (host, pinned IP): reqwest does not resolve the name again, there are no proxies from
-/// the environment forwarding elsewhere, and no cookies (nothing carries over from one request to another
-/// except the connection). The client is cached, not the connection: with no idle pool and HTTP/1 only, each
-/// fetch opens its own connection, as before, and two tenants never share one.
-fn pinned_client(host: &str, addr: std::net::SocketAddr) -> Result<reqwest::Client, String> {
-    let key = (host.to_string(), addr);
-    if let Some(client) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_LIMIT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .resolve(host, addr)
-        .pool_max_idle_per_host(0)
-        .http1_only()
-        .build()
-        .map_err(|_| "could not build the network client".to_string())?;
-    CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    if clients.len() >= CLIENTS_MAX
-        && !clients.contains_key(&key)
-        && let Some(old) = clients.keys().next().cloned()
-    {
-        clients.remove(&old);
-    }
-    Ok(clients.entry(key).or_insert(client).clone())
-}
-
-async fn http_fetch(
-    url: &str,
-    method: Option<String>,
-    headers: Option<Map<String, Value>>,
-    step_key: &str,
-    body: Option<String>,
-) -> Result<Value, String> {
-    let method = method.unwrap_or_else(|| "GET".into());
-    let method = reqwest::Method::from_bytes(method.as_bytes())
-        .map_err(|_| "invalid method".to_string())?;
-    let mut header_map = reqwest::header::HeaderMap::new();
-    if let Some(headers) = headers {
-        for (name, value) in headers {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("header {name} is not a string"))?;
-            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| "invalid header".to_string())?;
-            let value = reqwest::header::HeaderValue::from_str(text)
-                .map_err(|_| "invalid header".to_string())?;
-            header_map.append(name, value);
-        }
-    }
-    let already = header_map
-        .keys()
-        .any(|name| name.as_str().eq_ignore_ascii_case("idempotency-key"));
-    if !already {
-        let value = reqwest::header::HeaderValue::from_str(step_key)
-            .map_err(|_| "invalid idempotency key".to_string())?;
-        header_map.insert(
-            reqwest::header::HeaderName::from_static("idempotency-key"),
-            value,
-        );
-    }
-    let (host, addr) = crate::netguard::check(url).await?;
-    let mut request = pinned_client(&host, addr)?
-        .request(method, url)
-        .headers(header_map);
-    if let Some(body) = body {
-        request = request.body(body);
-    }
-    let response = request.send().await.map_err(|err| err.to_string())?;
-    let status = response.status().as_u16();
-    let mut headers_out = Map::new();
-    for (name, value) in response.headers() {
-        if let Ok(text) = value.to_str() {
-            headers_out.insert(name.as_str().to_string(), Value::String(text.to_string()));
-        }
-    }
-    let declared_over = response
-        .content_length()
-        .is_some_and(|len| len > MAX_FETCH_BODY_BYTES);
-    let body = if declared_over {
-        None
-    } else {
-        read_fetch_body(response).await?
-    };
-    Ok(match body {
-        Some(body) => serde_json::json!({
-            "status": status,
-            "headers": headers_out,
-            "body": body,
-        }),
-        // Status and headers are kept even if the body does not fit:
-        // a definitive 400/404 is not requested again.
-        None => serde_json::json!({
-            "status": status,
-            "headers": headers_out,
-            "body": "",
-            "bodyTooLarge": true,
-        }),
-    })
-}
-
-fn fetch_body_too_large(status: u64) -> String {
-    format!(
-        "fetch response (status {status}) exceeds the limit of {MAX_FETCH_BODY_BYTES} bytes"
-    )
-}
-
-/// `None` if the body goes over the limit: reading stops there.
-async fn read_fetch_body(mut response: reqwest::Response) -> Result<Option<String>, String> {
-    let mut received: u64 = 0;
-    let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
-        let next = received.saturating_add(chunk.len() as u64);
-        if next > MAX_FETCH_BODY_BYTES {
-            return Ok(None);
-        }
-        received = next;
-        buf.extend_from_slice(&chunk);
-    }
-    // Same as `text()` did before: a byte that is not UTF-8 is replaced, it does not fail.
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
-#[cfg(test)]
-mod client_cache_tests {
-    use std::net::SocketAddr;
-
-    /// Building a client costs ~11 ms of CPU (TLS roots, connector): one per fetch was 28% of
-    /// the engine's CPU at 50 tenants. The same (host, pinned IP) reuses its client; another IP gets another.
-    #[test]
-    fn client_reused_by_host_and_ip() {
-        // Hosts unique to this test: another test that fetches does not touch these keys.
-        let a: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-        let b: SocketAddr = "127.0.0.2:9000".parse().unwrap();
-        assert!(!super::client_cached("cache-test.invalid", a));
-        super::pinned_client("cache-test.invalid", a).unwrap();
-        assert!(
-            super::client_cached("cache-test.invalid", a),
-            "same host and IP: cached"
-        );
-        assert!(
-            !super::client_cached("cache-test.invalid", b),
-            "different pinned IP: different key"
-        );
-        super::pinned_client("cache-test.invalid", b).unwrap();
-        assert!(super::client_cached("cache-test.invalid", b));
-        assert!(
-            !super::client_cached("cache-test-2.invalid", a),
-            "different host: different key"
-        );
-        assert!(super::client_builds() >= 2);
     }
 }
