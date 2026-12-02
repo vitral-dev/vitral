@@ -68,8 +68,7 @@ ghcr.io/vitral-dev/vitral:0.1.0` prints it.
 
 **Verify it before you run it.** The image is signed without a key: the signature comes from the
 publish workflow's GitHub identity, so there is nothing to download or trust but that identity. You
-need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x or later (the
-signature uses the new bundle format, which cosign 2.x cannot verify):
+need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.x or later:
 
 ```bash
 cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
@@ -82,7 +81,8 @@ The build provenance, which says which commit and workflow built the image, is a
 `gh auth login` first):
 
 ```bash
-gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:<digest> --repo vitral-dev/vitral
+gh attestation verify oci://ghcr.io/vitral-dev/vitral@sha256:<digest> --repo vitral-dev/vitral \
+  --signer-workflow vitral-dev/vitral/.github/workflows/publish-image.yml
 ```
 
 The image is **linux/amd64 only** for now. On Apple Silicon and other arm64 hosts Docker runs it

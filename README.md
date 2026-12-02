@@ -68,7 +68,8 @@ Without Rust on the host, `docker-compose.dev.yml` builds and runs the engine wi
 
 ### Run the published image
 
-Each release publishes a signed engine image (linux/amd64 only for now) to GitHub Container Registry:
+Each release publishes a signed engine image (linux/amd64 only for now) to GitHub Container Registry
+(verifying needs cosign 3.x or later):
 
 ```bash
 docker pull ghcr.io/vitral-dev/vitral:0.1.0

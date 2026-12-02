@@ -27,6 +27,10 @@ name: Publish image
 # `packages: write` and `id-token: write`: a moved tag would run someone else's code with the power to
 # publish and sign images as this workflow. Update the pins by hand, reviewing the diff.
 #
+# Release checklist: after the first publish, set the package visibility to Public in the package
+# settings and test it with an anonymous `docker pull`. Protect `v*` tags with a tag ruleset so only
+# maintainers can create them.
+#
 # All jobs run on GitHub-hosted ubuntu-latest. Do not add self-hosted runners: on a public
 # repository, pull requests from forks would execute untrusted code on our servers. Do not add
 # pull_request_target: it would run with the base repo's token and secrets.
@@ -113,6 +117,7 @@ jobs:
 
       # Pushed by digest only: no tag exists until the last step. Provenance and SBOM attestations
       # from BuildKit are off: the provenance is attested separately below, against the image digest.
+      # No build cache is used: release builds start clean.
       - name: Build and push by digest (linux/amd64)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -125,8 +130,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=vitral-engine
-          cache-to: type=gha,scope=vitral-engine,mode=max,ignore-error=true
 
       # Everything below uses the digest, so it acts on exactly the image that was pushed.
       - name: Check the digest
@@ -204,7 +207,8 @@ jobs:
           cosign verify "$IMAGE_NAME@$DIGEST" \
             --certificate-identity-regexp "^https://github\.com/${REPO}/\.github/workflows/publish-image\.yml@refs/tags/v" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$REPO"
+          gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/publish-image.yml"
 
       # Last: the tags. One -t per line of the metadata `tags` output (version and sha-short).
       - name: Apply the tags
@@ -214,19 +218,34 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           args=()
+          tags=()
           while IFS= read -r tag; do
-            [ -n "$tag" ] && args+=(-t "$tag")
+            if [ -n "$tag" ]; then
+              tags+=("$tag")
+              args+=(-t "$tag")
+            fi
           done <<< "$TAGS"
-          if [ "${#args[@]}" -eq 0 ]; then
+          if [ "${#tags[@]}" -eq 0 ]; then
             echo "::error::The metadata step returned no tags."
             exit 1
           fi
-          docker buildx imagetools create "${args[@]}" "$IMAGE_NAME@$DIGEST"
-          tagged=$(docker buildx imagetools inspect "$IMAGE_NAME:$VERSION" --format '{{.Manifest.Digest}}')
-          if [ "$tagged" != "$DIGEST" ]; then
-            echo "::error::$IMAGE_NAME:$VERSION points at '$tagged', not at the signed digest $DIGEST."
-            exit 1
+          # Release tags are never moved: a re-run must not repoint a published version.
+          if existing=$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$VERSION" 2>/dev/null); then
+            existing_digest="sha256:$(printf '%s' "$existing" | sha256sum | cut -d' ' -f1)"
+            if [ "$existing_digest" != "$DIGEST" ]; then
+              echo "::error::$IMAGE_NAME:$VERSION already exists and points at $existing_digest, not at $DIGEST. Release tags are never moved."
+              exit 1
+            fi
           fi
+          # An exact copy (no new index around the single manifest), so the tags point at the signed digest.
+          docker buildx imagetools create --prefer-index=false "${args[@]}" "$IMAGE_NAME@$DIGEST"
+          for tag in "${tags[@]}"; do
+            tagged="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
+            if [ "$tagged" != "$DIGEST" ]; then
+              echo "::error::$tag points at '$tagged', not at the signed digest $DIGEST."
+              exit 1
+            fi
+          done
 
       - name: Summary
         env:
@@ -264,6 +283,7 @@ jobs:
             echo "Verify the build provenance:"
             echo
             echo "$FENCE"
-            echo "gh attestation verify oci://$IMAGE_NAME@$DIGEST --repo $REPO"
+            echo "gh attestation verify oci://$IMAGE_NAME@$DIGEST --repo $REPO \\"
+            echo "  --signer-workflow $REPO/.github/workflows/publish-image.yml"
             echo "$FENCE"
           } >> "$GITHUB_STEP_SUMMARY"
