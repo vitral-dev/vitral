@@ -26,7 +26,11 @@ developer CLI built from the Vitral repository, not the engine binary; see
    token. `vitral keys list --json` shows which keys exist (names, tenant scope, revoked or not; never the
    key). If there is no key, ask the user to create one with the engine's own CLI
    (`vitral keys create <name>`) and export it as `VITRAL_KEY`. Do not search for one, and do not create
-   one yourself.
+   one yourself. The developer CLI has `vitral keys create` and `vitral keys revoke` too, but they exist
+   only when the user turned on key management (the `VITRAL_ALLOW_KEY_MANAGEMENT` environment variable
+   set to 1 or true, or `--allow-key-management`); without that they fail and the MCP server does not list them. Never turn that on yourself. A created
+   key is shown once and revoking cannot be undone, so use them only when the user asks for exactly that,
+   and never repeat a key in your answer or save it anywhere.
 
 3. **Call it.**
 

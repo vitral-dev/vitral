@@ -10,6 +10,8 @@ export const METRICS_TOKEN = "metrics-token-for-tool-tests-0123456789";
 export const KEY = `vtk_${"ab".repeat(32)}`;
 /** The value of ACME_API_KEY in the fake engine: it must never show up in any output. */
 export const ENV_SECRET = "s3cr3t-value-of-the-api-key-9f8e7d";
+/** The plaintext the fake engine "issues" on `POST /admin/keys`: obviously fake, and it must show up only in a create result. */
+export const NEW_KEY = `vtk_${"0123456789abcdef".repeat(4)}`;
 export const LOCAL = "http://127.0.0.1:8080";
 export const REMOTE = "https://engine.example.com";
 
@@ -82,6 +84,8 @@ export interface FakeEngine {
   env: Map<string, { value: string; source: string }>;
   /** Make the engine unreachable (the transport throws). */
   down: { value: boolean };
+  /** The server keys (`/admin/keys`), as the engine's list sends them. `POST` adds one, `DELETE` revokes one. */
+  keys: Record<string, unknown>[];
   /** Routes (METHOD path) to answer with a fixed status and body instead. */
   override: Map<string, { status: number; body: unknown }>;
 }
@@ -100,6 +104,10 @@ export function fakeEngine(options: { adminToken?: string; metricsToken?: string
     ["LOG_LEVEL", { value: "info", source: "container" }],
   ]);
   const down = { value: false };
+  const keys: Record<string, unknown>[] = [
+    { id: "k1", project: "p", name: "ci", prefix: "vtk_deadbeef", tenant: "*", createdAt: "2026-11-01T00:00:00Z", revokedAt: null, lastUsedAt: null },
+    { id: "k2", project: "p", name: "old", prefix: "vtk_cafebabe", tenant: "t1", createdAt: "2026-10-01T00:00:00Z", revokedAt: "2026-11-02T00:00:00Z", lastUsedAt: "2026-10-30T00:00:00Z" },
+  ];
   const override = new Map<string, { status: number; body: unknown }>();
 
   const transport: Transport = async (request: HttpRequest) => {
@@ -215,13 +223,34 @@ export function fakeEngine(options: { adminToken?: string; metricsToken?: string
         ],
       });
     }
+    if (route === "/admin/keys" && method === "POST") {
+      // admin.rs `keys_create`: {"name": string, "tenant"?: string}, names 1-64 of [A-Za-z0-9_.-].
+      const req = body as { name?: unknown; tenant?: unknown } | null;
+      const valid = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(v);
+      if (req === null || typeof req !== "object" || typeof req.name !== "string" || (req.tenant !== undefined && req.tenant !== null && typeof req.tenant !== "string")) {
+        return reply(400, { error: 'expected {"name": string, "tenant"?: string}' });
+      }
+      if (!valid(req.name)) return reply(400, { error: "invalid name" });
+      if (typeof req.tenant === "string" && !valid(req.tenant)) return reply(400, { error: "invalid tenant" });
+      if (keys.some((k) => k.name === req.name && k.revokedAt === null)) return reply(409, { error: "an active key with that name already exists" });
+      const row = { id: `k${keys.length + 1}`, project: "p", name: req.name, prefix: "vtk_fakeprefix", tenant: typeof req.tenant === "string" ? req.tenant : "*", createdAt: "2026-12-02T00:00:00Z", revokedAt: null, lastUsedAt: null };
+      keys.push(row);
+      return reply(201, { id: row.id, name: row.name, prefix: row.prefix, key: NEW_KEY });
+    }
+    const keyPath = /^\/admin\/keys\/([^/]+)$/.exec(route);
+    if (keyPath !== null && method === "DELETE") {
+      // admin.rs `keys_revoke`: by id, or by the name of the active key; one key's id and another's name is ambiguous.
+      const text = decodeURIComponent(keyPath[1]!);
+      const byId = keys.find((k) => k.id === text);
+      const byName = keys.find((k) => k.name === text && k.revokedAt === null);
+      if (byId !== undefined && byName !== undefined && byId !== byName) return reply(409, { error: "matches one key's id and another key's name" });
+      const hit = byId ?? byName;
+      if (hit === undefined) return reply(404, { error: "does not exist" });
+      if (hit.revokedAt === null) hit.revokedAt = "2026-12-02T01:00:00Z";
+      return reply(200, hit);
+    }
     if (route === "/admin/keys") {
-      return reply(200, {
-        keys: [
-          { id: "k1", project: "p", name: "ci", prefix: "vtk_deadbeef", tenant: "*", createdAt: "2026-11-01T00:00:00Z", revokedAt: null, lastUsedAt: null },
-          { id: "k2", project: "p", name: "old", prefix: "vtk_cafebabe", tenant: "t1", createdAt: "2026-10-01T00:00:00Z", revokedAt: "2026-11-02T00:00:00Z", lastUsedAt: "2026-10-30T00:00:00Z" },
-        ],
-      });
+      return reply(200, { keys });
     }
     if (route === "/admin/env" && method === "GET") {
       return reply(200, {
@@ -291,7 +320,7 @@ export function fakeEngine(options: { adminToken?: string; metricsToken?: string
     follow.aborted++;
     return { status: 200, text: "", aborted: true };
   };
-  return { transport, stream, follow, seen, env, down, override };
+  return { transport, stream, follow, seen, env, down, keys, override };
 }
 
 /** Settings for a test, with the usual credentials. */

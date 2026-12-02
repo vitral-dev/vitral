@@ -52,13 +52,18 @@ agent skills ([skills/](../skills/README.md)).
 | `vitral metrics` | `GET /metrics` | metrics token (`VITRAL_METRICS_TOKEN`) |
 | `vitral env list`, `vitral env get <name>`, `vitral env set <name> <value\|->`, `vitral env remove <name>` | `GET /admin/env`, `GET\|PUT\|DELETE /admin/env/{name}` | admin token |
 | `vitral keys list` | `GET /admin/keys` | admin token |
+| `vitral keys create <name> [--tenant T]` (opt-in) | `POST /admin/keys` | admin token |
+| `vitral keys revoke <name-or-id>` (opt-in) | `DELETE /admin/keys/{name-or-id}` | admin token |
 | `vitral mcp start` | all of the above, as MCP tools | the same |
 
 The vocabulary matches the operations CLI where the admin routes allow it: `vitral logs` takes
 `--function`, `--tenant`, `--level`, `--since`, `--limit` and `--follow` (which has no short flag:
 `-f` is `--function`), and `vitral env unset` is an alias of `vitral env remove`. Differences: the
-developer CLI masks environment values, lists keys without their prefix, and has no `keys create` or
-`keys revoke`.
+developer CLI masks environment values, lists keys without their prefix, and offers `keys create`
+and `keys revoke` (server keys, `vtk_`) only when `VITRAL_ALLOW_KEY_MANAGEMENT=1` (or `true`) is set,
+or `--allow-key-management` is passed. Without it they are not listed by the MCP server and the CLI
+refuses them. `keys create` returns the key once and never shows it again; `keys revoke` cannot be
+undone. Data-browser keys (`vitral admin-keys`) stay with the operations CLI.
 
 `vitral logs --follow` prints the last `--limit` lines (or, with `--after`, the first `--limit` lines
 after that id), then each new one as it arrives. Lines appear about 2 s after they are written: while
@@ -72,5 +77,6 @@ Safety defaults, the same on every entry point: an engine that is not on this ma
 `localhost` or a loopback address) is blocked unless `--dangerously-allow-remote-engine`; on such an
 engine the tools that return application data (`data`, `query`, `run`, `logs`) also need
 `--allow-remote-data`; environment values are masked unless `--reveal-env-values` on a local engine;
-`--disable-tools a,b` turns tools off. Tokens, keys and environment values never appear in output (except with `--reveal-env-values` on a local engine; a value shorter than 8 characters is not scrubbed from results and errors).
+`--disable-tools a,b` turns tools off; key creation and revocation are off unless
+`VITRAL_ALLOW_KEY_MANAGEMENT` is exactly `1` or `true` (any case) or `--allow-key-management` is passed. Tokens, keys and environment values never appear in output (except with `--reveal-env-values` on a local engine; a value shorter than 8 characters is not scrubbed from results and errors).
 See [cli/README.md](../cli/README.md#safety).
