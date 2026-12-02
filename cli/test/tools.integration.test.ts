@@ -223,6 +223,32 @@ describe.skipIf(SKIP)("the engine tools against a real engine", () => {
     expect(errors.logs).toEqual([]);
   }, 60_000);
 
+  test("logs --follow prints a line logged while it runs, then stops when told to", async () => {
+    const out = capture();
+    const err = capture();
+    let stop!: () => void;
+    const followStop = new Promise<void>((resolveStop) => {
+      stop = resolveStop;
+    });
+    const env = { VITRAL_URL: server.httpUrl, VITRAL_ADMIN_TOKEN: ADMIN_TOKEN, VITRAL_KEY: key };
+    const done = main(["logs", "--follow", "--function", "addNote", "--limit", "1"], { stdout: out, stderr: err, env, cwd: root }, { followStop });
+    try {
+      const marker = `followed-${Date.now()}`;
+      const added = await vitral(["run", "addNote", "--args", JSON.stringify({ tenantId: "t1", text: marker }), "--json"]);
+      expect(added.code).toBe(0);
+      // The engine stores log lines in the background, shows a follower only rows older than two
+      // seconds, and polls every half second: a line takes a few seconds to arrive.
+      for (let i = 0; i < 300 && !out.text().includes(marker); i++) await Bun.sleep(100);
+      expect(out.text()).toContain(`adding a note ${marker}`);
+    } finally {
+      stop();
+    }
+    expect(await done).toBe(0);
+    expect(out.text()).not.toContain("last id");
+    expect(err.text()).toBe("");
+    printed.push(out.text(), err.text());
+  }, 60_000);
+
   test("metrics with the metrics token, and a clear message without it", async () => {
     const metrics = await json(["metrics"]);
     expect(metrics.metrics).not.toBeNull();

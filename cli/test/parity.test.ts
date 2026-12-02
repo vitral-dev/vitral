@@ -226,6 +226,20 @@ describe("docs", () => {
     }
   });
 
+  test("they describe `logs --follow`: a terminal mode with no short flag, refused over MCP, never 'no --follow'", () => {
+    const skill = read("skills/vitral-logs-metrics/SKILL.md");
+    for (const { file, text } of [...docs, { file: "skills/vitral-logs-metrics/SKILL.md", text: skill }]) {
+      const flat = text.replace(/\s+/g, " ");
+      expect({ file, says: flat.includes("--follow") }).toEqual({ file, says: true });
+      expect({ file, stale: /no `?--follow`?|has no `--follow`|There is no `--follow`/i.test(flat) }).toEqual({ file, stale: false });
+      expect({ file, short: flat.includes("`-f` is `--function`") }).toEqual({ file, short: true });
+    }
+    for (const { file, text } of [docs[0]!, docs[1]!]) {
+      expect({ file, mcp: /refuse/.test(text) && /MCP/.test(text) }).toEqual({ file, mcp: true });
+    }
+    expect(skill).toContain("refuses `follow: true`");
+  });
+
   test("they say the two `vitral` programs are different, and name the unset alias", () => {
     for (const { text } of docs) {
       expect(text).toMatch(/operations CLI/);

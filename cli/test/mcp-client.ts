@@ -42,6 +42,8 @@ export class Client {
       runtime: {
         settings: settings({ ...(options.url === undefined ? {} : { url: options.url }), ...(options.policy === undefined ? {} : { policy: options.policy }) }),
         transport: engine.transport,
+        // Given, so a test can show that a refused `follow` never reaches it either.
+        streamTransport: engine.stream,
       },
       stdin: this.stdin,
       stdout: this.stdout,

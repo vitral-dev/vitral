@@ -1,7 +1,7 @@
 // A fake engine for the tool tests: a `Transport` that answers the routes the tools use with the
 // shapes the real engine sends (admin.rs, deploy.rs, databrowse.rs, http_api.rs, server.rs), and
 // records every request. No sockets: tests call the tools through `main` or `runTool`.
-import type { HttpRequest, HttpResponse, Transport } from "../src/http.ts";
+import type { HttpRequest, HttpResponse, StreamRequest, StreamResult, StreamTransport, Transport } from "../src/http.ts";
 import { DEFAULT_POLICY, type Policy } from "../src/tools/safety.ts";
 import type { Settings } from "../src/tools/index.ts";
 
@@ -45,8 +45,38 @@ export const FUNCTIONS = [
   { name: "http:/hook", unit: "app", kind: "action", visibility: "http", access: null },
 ];
 
+/** A log row as the engine sends it (`logs::Entry`). */
+export function logRow(id: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id, ts: `2026-12-01T10:00:${String(id).padStart(2, "0")}Z`, execId: `e${id}`, function: "addNote", kind: "mutation", tenant: "t1", level: "info", message: `line ${id}`, ok: true, ...overrides };
+}
+
+/**
+ * One step of what `GET /admin/logs?follow=1` sends, in order:
+ *  - `{ line }`  an NDJSON line (the object, then a line break);
+ *  - `{ text }`  a line as it is (a blank line, text that is not JSON);
+ *  - `{ delayMs }` wait;
+ *  - `{ error }` the engine's `{"error":"internal error"}` line, then the stream closes;
+ *  - `{ end }`   close the stream.
+ * When the script runs out without `error` or `end`, the stream stays open until the client aborts.
+ */
+export type FollowStep = { line: unknown } | { text: string } | { delayMs: number } | { error: string | true } | { end: true };
+
+export interface FakeFollow {
+  /** What the next follow stream sends. Defaults to the two rows `GET /admin/logs` answers. */
+  script: FollowStep[];
+  /** Streams opened so far. */
+  opened: number;
+  /** Streams the client closed (an abort), as opposed to ones the engine ended. */
+  aborted: number;
+  /** Status to answer with instead of a stream (a 401, a 400, ...); null for a stream. */
+  status: { code: number; body: unknown } | null;
+}
+
 export interface FakeEngine {
   transport: Transport;
+  /** The streaming transport: serves `GET /admin/logs?follow=1` from `follow.script`. */
+  stream: StreamTransport;
+  follow: FakeFollow;
   seen: Seen[];
   /** Environment variables by name: value and source. */
   env: Map<string, { value: string; source: string }>;
@@ -218,7 +248,50 @@ export function fakeEngine(options: { adminToken?: string; metricsToken?: string
     }
     return reply(404, "");
   };
-  return { transport, seen, env, down, override };
+  const follow: FakeFollow = {
+    script: [{ line: logRow(11) }, { line: logRow(12, { level: "error", function: "listNotes", kind: "query", tenant: null, message: "Uncaught Error: boom", ok: false }) }],
+    opened: 0,
+    aborted: 0,
+    status: null,
+  };
+
+  const stream: StreamTransport = async (request: StreamRequest): Promise<StreamResult> => {
+    if (down.value) throw new Error("connect ECONNREFUSED");
+    const url = new URL(request.url);
+    const headers = Object.fromEntries(Object.entries(request.headers).map(([k, v]) => [k.toLowerCase(), v]));
+    seen.push({ method: request.method ?? "GET", route: url.pathname, query: url.searchParams, headers, body: undefined });
+    if (request.signal?.aborted === true) return { status: 0, text: "", aborted: true };
+    if (url.pathname !== "/admin/logs" || (request.method ?? "GET") !== "GET") return { status: 404, text: "", aborted: false };
+    if (headers.authorization !== `Bearer ${adminToken}`) return { status: 401, text: "", aborted: false };
+    // The real engine streams only for follow=1|true|yes; anything else answers once.
+    if (!["1", "true", "yes"].includes(url.searchParams.get("follow") ?? "")) return { status: 400, text: JSON.stringify({ error: "not a follow request" }), aborted: false };
+    if (follow.status !== null) {
+      const text = typeof follow.status.body === "string" ? follow.status.body : JSON.stringify(follow.status.body);
+      return { status: follow.status.code, text, aborted: false };
+    }
+    follow.opened++;
+    // Plays the script and returns when it ends or the client aborts. A fresh copy: the test may reuse it.
+    const steps = [...follow.script];
+    const aborted = new Promise<void>((resolvePromise) => {
+      request.signal?.addEventListener("abort", () => resolvePromise(), { once: true });
+    });
+    const gone = () => request.signal?.aborted === true;
+    const sleep = (ms: number) => Promise.race([new Promise((r) => setTimeout(r, ms)), aborted]);
+    for (const step of steps) {
+      if (gone()) break;
+      if ("delayMs" in step) await sleep(step.delayMs);
+      else if ("line" in step) request.onLine(JSON.stringify(step.line));
+      else if ("text" in step) request.onLine(step.text);
+      else if ("error" in step) {
+        request.onLine(JSON.stringify({ error: step.error === true ? "internal error" : step.error }));
+        return { status: 200, text: "", aborted: false };
+      } else return { status: 200, text: "", aborted: false };
+    }
+    if (!gone()) await aborted;
+    follow.aborted++;
+    return { status: 200, text: "", aborted: true };
+  };
+  return { transport, stream, follow, seen, env, down, override };
 }
 
 /** Settings for a test, with the usual credentials. */
