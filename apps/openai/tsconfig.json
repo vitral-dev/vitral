@@ -1,0 +1,23 @@
+{
+  // Type-checks the package's public types (component.d.ts) as a project's vitral.config.ts uses
+  // them. `@vitral-dev/cli/config` maps to the CLI's sources (an install resolves it to the CLI's
+  // dist/config.d.ts). The server code is checked by tsconfig.server.json, which cannot share this
+  // one: scenes/vitral.d.ts declares `console` and would clash with the DOM lib below.
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    // DOM only for `URL` in the CLI's define.ts sources (its built config.d.ts needs neither).
+    "lib": ["ES2022", "DOM"],
+    "types": [],
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": false,
+    "paths": {
+      "@vitral-dev/cli/config": ["../../cli/src/define.ts"],
+      "@vitral-dev/openai/component": ["./component.d.ts"]
+    }
+  },
+  "files": ["component.d.ts", "types.check.ts"]
+}

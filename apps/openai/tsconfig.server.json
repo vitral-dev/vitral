@@ -1,0 +1,17 @@
+{
+  // Type-checks the app's server code the way the engine sees it: against the scene globals
+  // (scenes/vitral.d.ts: internalAction, v, process, console, ...) and the CLI's globals for
+  // installable apps (__VITRAL_OPTIONS__). ES2022 only, no DOM, like client/tsconfig.scenes.json.
+  // test/example.app.ts is the app of the README's worked example.
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022"],
+    "types": []
+  },
+  "files": ["../../scenes/vitral.d.ts", "../../cli/src/component-globals.d.ts", "test/example.app.ts"],
+  "include": ["server.ts", "actions/*.ts", "lib/*.ts"]
+}
