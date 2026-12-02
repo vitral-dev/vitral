@@ -112,9 +112,13 @@ jobs:
       # step already left it compiled; do not use `cargo run --quiet` here (it may relink after
       # `cargo test` with no output and miss the 60s start timeout).
       - uses: oven-sh/setup-bun@v2
+      # Includes the orgs component (client/orgs/test/component*.test.ts): the CLI's sources (cli/,
+      # hence its install) bundle @vitral-dev/orgs/component and deploy it to target/debug/vitral
+      # in push mode with its sendInvitation hook bound to an app function.
       - name: Client (bun test)
-        working-directory: client
-        run: bun test
+        run: |
+          (cd cli && bun install --frozen-lockfile)
+          cd client && bun test
       # The members component (components/members): the CLI's sources (cli/, hence its install)
       # bundle the package and deploy it to target/debug/vitral in push mode.
       - name: Members component (bun test)
@@ -155,9 +159,12 @@ jobs:
       - name: Per-job TMPDIR
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
+      # client/orgs/test/component.test.ts bundles the orgs component with the CLI's sources
+      # (esbuild from cli/node_modules), hence the CLI install first.
       - name: Unit tests (no engine)
         working-directory: client
         run: |
+          (cd ../cli && bun install --frozen-lockfile)
           files=$(find . -name '*.test.ts' -not -path './node_modules/*' \
             -not -name 'vitral.test.ts' -not -name '*integration.test.ts' | sort)
           [ -n "$files" ] || { echo "no client unit tests found"; exit 1; }
@@ -180,6 +187,10 @@ jobs:
         run: |
           bun test test/members.test.ts
           bunx -p typescript@5.9.3 tsc -p tsconfig.json
+      # The orgs component's types (client/orgs/component.d.ts); its unit tests ran with the client's.
+      - name: Orgs component (tsc)
+        working-directory: client/orgs
+        run: bunx -p typescript@5.9.3 tsc -p tsconfig.component.json
       # The Resend app without an engine or a network: its manifest, its descriptor, server.ts (and
       # the action and lib files it imports) bundled by the CLI and run against a fake ctx, then its
       # public types and its server code against the scene globals.
@@ -201,7 +212,8 @@ jobs:
       # import of each. Then the developer CLI (cli/): its own build, npm pack, and a separate
       # consumer that runs `vitral --help`, `--version` and a bundle from the tarball. Then the
       # members component (components/members): generated server.ts, npm pack, an exact file list,
-      # and the CLI consumer type-checks it and bundles it through vitral.config.ts.
+      # and the CLI consumer type-checks it and bundles it through vitral.config.ts. The same for
+      # the orgs component inside @vitral-dev/orgs (client/orgs, server.ts = scenes/orgs/orgs.ts).
       # Publishes nothing: the packages are private and 0.0.0 (scripts/sdk/README.md).
       - uses: actions/setup-node@v4
         with:

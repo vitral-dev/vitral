@@ -2,7 +2,8 @@ name: Image
 
 # Builds the engine image from the Dockerfile to prove it still builds. It is NOT pushed anywhere:
 # no registry login, no push, no GHCR or Docker Hub. The image only exists inside this job and is
-# removed at the end.
+# removed at the end. Pull requests never push. Publishing the versioned image to GHCR (signed) lives
+# in publish-image.yml, which runs only on `v*` tags.
 #
 # linux/amd64 only. arm64 on these amd64 runners needs QEMU and compiling the engine and V8 under
 # emulation takes hours; arm64 is left until a native arm64 runner is available.

@@ -1,14 +1,14 @@
 # SDK build and tarball check
 
-Builds the four MIT client packages, the MIT developer CLI and the MIT members component, and checks
-their tarballs.
+Builds the four MIT client packages, the MIT developer CLI and the MIT members component (plus
+the orgs component inside `@vitral-dev/orgs`), and checks their tarballs.
 **Nothing is published**: every package stays `private: true` and `version: 0.0.0` (npm refuses to
 publish a private package), and there is no publish job.
 
 | Package | Folder | Entries |
 |---|---|---|
 | `@vitral-dev/client` | `client/` | `.`, `./react`, `./http` |
-| `@vitral-dev/orgs` | `client/orgs/` | `.` |
+| `@vitral-dev/orgs` | `client/orgs/` | `.`, `./component` (the orgs component, installed through `vitral.config.ts`) |
 | `@vitral-dev/auth` | `client/auth/` | `.`, `./react`, `./server` |
 | `@vitral-dev/auth-ui` | `ui/auth-ui/` | `./core`, `./react`, `./vitral`, `./better-auth`, `./orgs`, `./messages/*` |
 | `@vitral-dev/cli` | `cli/` | the `vitral` bin (`dev`, `deploy`, `codegen`; see [cli/README.md](../../cli/README.md)) |
@@ -46,6 +46,14 @@ cd scripts/sdk && bun install --frozen-lockfile && bun build.ts   # only build e
   tarball next to the CLI in the second project, runs `tsc` over a `vitral.config.ts` that lists
   `members()`, and runs `vitral codegen` with that config: the factory must load under Node, the
   server entry must bundle, and the run must stop at "cannot reach the engine".
+- The orgs component lives in `@vitral-dev/orgs` (its `./component` entry). `pack.sh` runs
+  `client/orgs/build-component.ts`, which generates `client/orgs/server.ts` as a byte-for-byte
+  copy of `scenes/orgs/orgs.ts`, before packing; `server.ts` is the one `.ts` source that tarball
+  may ship, and it must be identical to `scenes/orgs/orgs.ts`. The tarball must also hold
+  `component.js`, `component.d.ts` and `vitral.component.json`. The second project installs it
+  (with `@vitral-dev/client`, its peer), runs `tsc` over a `vitral.config.ts` that lists
+  `orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })`, and runs `vitral codegen` with it,
+  up to "cannot reach the engine". `@vitral-dev/cli` is an optional peer of `@vitral-dev/orgs`.
 
 Inside the repo nothing changes for the sources: tests still import them directly. `ui/auth-ui` and `client/` resolve the sibling package names to their sources through
 `paths` in their `tsconfig.json`.
