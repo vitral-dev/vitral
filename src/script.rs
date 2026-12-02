@@ -987,6 +987,40 @@ impl SceneCode for Scenes {
     }
 }
 
+/// Does the first statement of `source` read `"use node"`? Whitespace and comments may come
+/// before it. A text check, like the CLI's (`hasNodeDirective`): it does not parse the file.
+pub fn has_node_directive(source: &str) -> bool {
+    let mut rest = source.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if let Some(line) = rest.strip_prefix("//") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            match block.split_once("*/") {
+                Some((_, after)) => rest = after,
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    rest[1..]
+        .strip_prefix("use node")
+        .and_then(|after| after.strip_prefix(quote))
+        .is_some_and(|after| {
+            let after = after.trim_start_matches([' ', '\t']);
+            after.is_empty() || after.starts_with([';', '\n', '\r'])
+        })
+}
+
+/// Loads the scenes of a directory (`SCENES_DIR`): the `.ts` files, in name order, as one script.
+///
+/// A file that starts with `"use node"` is refused. Its actions run on a Node worker from a module
+/// the CLI bundles and a deploy carries (`POST /admin/deploy`, push mode); here the files are only
+/// concatenated, so such a file would load as strict code and its actions would never run in Node.
 pub fn load_dir(dir: &Path) -> Result<String, String> {
     let mut files = Vec::new();
     let entries =
@@ -1009,6 +1043,14 @@ pub fn load_dir(dir: &Path) -> Result<String, String> {
     let mut js = String::new();
     for (index, path) in files.iter().enumerate() {
         let source = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+        if has_node_directive(&source) {
+            return Err(format!(
+                "{} starts with \"use node\": a scenes directory cannot carry a Node action. \
+                 Deploy it with `vitral deploy` and VITRAL_SCENES_SOURCE=push, or move the file out of {}",
+                path.display(),
+                dir.display()
+            ));
+        }
         let transpiled = transpile(index, &source)?;
         js.push_str(&transpiled);
         if !js.ends_with('\n') {
@@ -1179,6 +1221,8 @@ fn transpile(index: usize, source: &str) -> Result<String, String> {
 mod tests {
     use serde_json::{Value, json};
 
+    use super::{has_node_directive, load_dir};
+
     fn warm_of(args: Value, identity: Option<Value>) -> Value {
         let text = super::build("", true, "f", &args, "query", 0, identity.as_ref());
         let input = &text[text.rfind(super::INPUT_SEPARATOR).unwrap() + 1..];
@@ -1230,5 +1274,63 @@ mod tests {
         let user = warm_of(json!({"tenantId": "a"}), Some(json!({"tokenIdentifier": "u"})));
         assert!(job.is_string() && user.is_string() && job != user);
         assert!(warm_of(json!({}), Some(json!({"tokenIdentifier": "u"}))).is_string());
+    }
+
+    #[test]
+    fn the_node_directive_is_the_first_statement_only() {
+        // The same cases as the CLI's `hasNodeDirective`.
+        for yes in [
+            "\"use node\";",
+            "'use node'",
+            "\"use node\"\nexport const a = 1;",
+            "// c\n/* d */\n  \"use node\";\n",
+            "\u{feff}\"use node\"",
+            "\"use node\"  ;",
+            "\"use node\"\r\nconst a = 1;",
+        ] {
+            assert!(has_node_directive(yes), "{yes:?}");
+        }
+        for no in [
+            "",
+            "const a = \"use node\";",
+            "export {};\n\"use node\";",
+            "\"use web\";",
+            "\"use nodes\";",
+            "\"use node'",
+            "\"use node\" + 1;",
+            "/* open",
+            "// \"use node\"\nconst a = 1;",
+        ] {
+            assert!(!has_node_directive(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_scenes_directory_refuses_a_node_file_instead_of_loading_it_as_strict_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitral-load-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "const a: number = 1;\n").unwrap();
+        let ok = load_dir(&dir);
+        std::fs::write(
+            dir.join("mail.ts"),
+            "\"use node\";\nexport const send = { args: {}, access: \"user\", handler: async () => 1 };\n",
+        )
+        .unwrap();
+        let refused = load_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ok.is_ok(), "{ok:?}");
+        let err = refused.unwrap_err();
+        assert!(
+            err.contains("mail.ts") && err.contains("\"use node\""),
+            "{err}"
+        );
+        assert!(err.contains("VITRAL_SCENES_SOURCE=push"), "{err}");
     }
 }

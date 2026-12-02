@@ -4,6 +4,7 @@ import vm from "node:vm";
 
 import {
   BundleError,
+  bundleEntry,
   bundleScenes,
   formatBundleMessage,
   hasNodeDirective,
@@ -252,6 +253,27 @@ export const sendMail = { args: {}, access: "user", handler: async (_ctx: unknow
     // Different names in several files are fine.
     const fine = tree({ "scenes/a.ts": action("send"), "scenes/b.ts": action("receive") });
     expect((await bundleScenes("scenes", fine)).node!.entries).toHaveLength(2);
+  });
+
+  test("a component's server entry cannot be a Node file or import one", async () => {
+    const root = tree({
+      "comp/server.ts": MAIL,
+      "comp/main.ts": `import { sendMail } from "./mail.ts";\nquery("q", { access: "user", args: {}, handler: async () => sendMail });\n`,
+      "comp/mail.ts": `"use node";\nexport const sendMail = { args: {}, access: "user", handler: async () => 1 };\n`,
+      "comp/plain.ts": NOTES,
+      ...DEP,
+    });
+    const label = 'component "mail": ';
+    const entry = await expectBundleError(bundleEntry("comp/server.ts", root, label));
+    expect(entry.message).toContain(label);
+    expect(entry.messages[0]!.text).toContain("use node");
+    expect(entry.messages[0]!.file).toBe(join("comp", "server.ts"));
+    const imports = await expectBundleError(bundleEntry("comp/main.ts", root, label));
+    expect(imports.messages[0]!.file!.endsWith("main.ts")).toBe(true);
+    expect(imports.messages[0]!.line).toBe(1);
+    expect(imports.messages[0]!.text).toContain("use node");
+    // A plain entry is bundled as before.
+    expect((await bundleEntry("comp/plain.ts", root, label)).node).toBeUndefined();
   });
 
   test("npm packages are still refused in the strict script, with or without a Node file", async () => {

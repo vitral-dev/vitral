@@ -72,7 +72,9 @@ A public `action` is called with `POST /api/action` and takes `access` like a mu
 on its own before the handler, with the caller's identity. An action that is only meant for jobs and
 crons should be an `internalAction`, which no client can call. One without `access` is a warning
 under `warn` and an error under `enforce`, and `POST /api/action` refuses it (`access not declared`)
-in both modes. A `"use node"` action cannot use `{ custom }`: it has no `ctx.auth` to check with.
+in both modes. A `"use node"` action takes the same modes, `{ custom }` included: its `ctx.auth` has
+`getUserIdentity()`, `kind` and `serverKey()`, and it can call a query that checks membership as
+the caller (see [Node actions](../node-actions.md#ctx)).
 An invalid declaration (unknown
 mode, `public` without a reason, `access` on an internal function, a tenant mode
 without a mandatory `tenantId: v.string()`, `server`/`member`/`admin`/`role`/`self`/`custom` on an httpAction, or an `http:…` name that does not belong to an httpAction) is

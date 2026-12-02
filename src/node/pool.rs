@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::{Instant, timeout_at};
 
 use super::config::{Egress, Mode, NodeConfig};
@@ -282,6 +282,45 @@ impl NodePool {
             Ok(Err(_)) => return Err(NodeError::Unavailable("the node pool is closed".into())),
             Err(_) => return Err(NodeError::Busy),
         };
+        self.run_leased(permit, unit, env_version, name, args, env, deadline, host)
+            .await
+    }
+
+    /// `run` for an action called by another action, which already holds a worker. It never waits
+    /// for a slot: with the pool full the answer is `NodeError::Busy` at once. Waiting could
+    /// deadlock, every worker held by an action that waits for one more.
+    pub async fn run_nested(
+        &self,
+        unit: &Artifact,
+        env_version: i64,
+        name: &str,
+        args: &Value,
+        env: &BTreeMap<String, String>,
+        deadline: Instant,
+        host: &dyn NodeHost,
+    ) -> Result<Value, NodeError> {
+        let permit = match self.slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => return Err(NodeError::Busy),
+            Err(TryAcquireError::Closed) => {
+                return Err(NodeError::Unavailable("the node pool is closed".into()));
+            }
+        };
+        self.run_leased(permit, unit, env_version, name, args, env, deadline, host)
+            .await
+    }
+
+    async fn run_leased(
+        &self,
+        permit: OwnedSemaphorePermit,
+        unit: &Artifact,
+        env_version: i64,
+        name: &str,
+        args: &Value,
+        env: &BTreeMap<String, String>,
+        deadline: Instant,
+        host: &dyn NodeHost,
+    ) -> Result<Value, NodeError> {
         let mut lease = Lease::new(&self.state, permit, unit, env_version);
         self.checkout(&mut lease, unit, deadline).await?;
         let worker = lease.worker.as_mut().expect("checkout sets the worker");
@@ -430,14 +469,24 @@ mod tests {
         export const hang = { handler: async () => { console.log(process.pid); await new Promise(() => setTimeout(() => {}, 60000)); } };
     "#;
 
+    /// What the engine answers to `auth` for a job.
+    fn nobody() -> Value {
+        json!({"kind": "system", "identity": null, "server": null})
+    }
+
     #[derive(Default)]
     struct Quiet {
         lines: Mutex<Vec<String>>,
     }
 
     impl NodeHost for Quiet {
-        fn call(&self, _: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
-            Box::pin(async { Ok(Value::Null) })
+        fn call(&self, op: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            let out = if op == Op::Auth {
+                nobody()
+            } else {
+                Value::Null
+            };
+            Box::pin(async move { Ok(out) })
         }
         fn log(&self, _: &str, message: &str) {
             self.lines.lock().unwrap().push(message.to_string());
@@ -461,6 +510,140 @@ mod tests {
             &Quiet::default(),
         )
         .await
+    }
+
+    /// A host whose `runAction` runs the named action of the same unit on the pool, the way
+    /// `actions::run_node` runs a nested Node action.
+    struct Nesting<'p> {
+        pool: &'p NodePool,
+        unit: &'p Artifact,
+    }
+
+    impl NodeHost for Nesting<'_> {
+        fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async move {
+                if op == Op::Auth {
+                    return Ok(nobody());
+                }
+                if op != Op::Action {
+                    return Ok(Value::Null);
+                }
+                self.pool
+                    .run_nested(
+                        self.unit,
+                        1,
+                        &name,
+                        &args,
+                        &BTreeMap::new(),
+                        soon(10_000),
+                        &Quiet::default(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        }
+        fn log(&self, _: &str, _: &str) {}
+    }
+
+    const NESTED: &str = r#"
+        export const pid = { handler: () => process.pid };
+        export const caller = { handler: async (ctx) => {
+            try { return [process.pid, await ctx.runAction("pid", {})]; } catch (e) { return e.message; }
+        } };
+    "#;
+
+    #[tokio::test]
+    async fn a_nested_call_never_waits_for_a_slot_the_pool_does_not_have() {
+        if !have_node() {
+            return;
+        }
+        let u = unit("nested", NESTED);
+        // One worker, held by the outer action: the nested call cannot wait for it. It answers
+        // `server busy` at once (not after the 10 s deadline), and the outer action finishes.
+        let one = pool(1);
+        let started = std::time::Instant::now();
+        let host = Nesting {
+            pool: &one,
+            unit: &u,
+        };
+        let out = one
+            .run(
+                &u,
+                1,
+                "caller",
+                &json!({}),
+                &BTreeMap::new(),
+                soon(10_000),
+                &host,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, json!(crate::isolate::BUSY));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        // With a second slot the nested action runs, on another worker.
+        let two = pool(2);
+        let host = Nesting {
+            pool: &two,
+            unit: &u,
+        };
+        let out = two
+            .run(
+                &u,
+                1,
+                "caller",
+                &json!({}),
+                &BTreeMap::new(),
+                soon(10_000),
+                &host,
+            )
+            .await
+            .unwrap();
+        let pids = out.as_array().expect("both pids");
+        assert_ne!(pids[0], pids[1]);
+        assert_eq!(two.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_of_callers_does_not_deadlock_on_nested_calls() {
+        if !have_node() {
+            return;
+        }
+        let u = unit("nested", NESTED);
+        let pool = pool(2);
+        // Two outer actions hold both slots and each calls another action: with waiting, each would
+        // sit on its worker until the deadline. Both finish now, with `server busy`.
+        let (a, b) = {
+            let (ha, hb) = (
+                Nesting {
+                    pool: &pool,
+                    unit: &u,
+                },
+                Nesting {
+                    pool: &pool,
+                    unit: &u,
+                },
+            );
+            let (env_a, env_b) = (BTreeMap::new(), BTreeMap::new());
+            let args = json!({});
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(
+                    pool.run(&u, 1, "caller", &args, &env_a, soon(20_000), &ha),
+                    pool.run(&u, 1, "caller", &args, &env_b, soon(20_000), &hb),
+                )
+            })
+            .await
+            .expect("neither call waited for the other's worker")
+        };
+        // Whichever of them found the other's slot taken got `server busy`; none hung.
+        for out in [a.unwrap(), b.unwrap()] {
+            let busy = out == json!(crate::isolate::BUSY);
+            let ran = out.as_array().is_some();
+            assert!(busy || ran, "{out}");
+        }
     }
 
     async fn pid(pool: &NodePool, unit: &Artifact, env_version: i64) -> u64 {

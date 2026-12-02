@@ -105,6 +105,8 @@ pub enum Op {
     Query,
     Mutation,
     Action,
+    /// Who is calling: the identity of the invocation, as `ctx.auth` shows it.
+    Auth,
 }
 
 impl Op {
@@ -113,13 +115,19 @@ impl Op {
             "query" => Some(Op::Query),
             "mutation" => Some(Op::Mutation),
             "action" => Some(Op::Action),
+            "auth" => Some(Op::Auth),
             _ => None,
         }
     }
 }
 
-/// The engine side of an invocation: where `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`
-/// and the logs of the live invocation go. Node has no `ctx.fetch`: its SDKs use the real fetch.
+/// The engine side of an invocation: where `ctx.runQuery`, `ctx.runMutation`, `ctx.runAction` and
+/// `ctx.auth` and the logs of the live invocation go. Node has no `ctx.fetch`: its SDKs use the
+/// real fetch.
+///
+/// The host is the invocation's context: it holds the caller's identity and what the call may do,
+/// and it exists for this invocation only. A frame reaches it only with the live invocation id
+/// (`Invocations::accept`), so a stale callback never gets the caller of a later call.
 ///
 /// Calls may be concurrent (`Promise.all`, up to `MAX_IN_FLIGHT` at a time); each is its own future
 /// and is dropped, unanswered, when the invocation ends first. `call` itself runs when the call
@@ -561,6 +569,11 @@ impl NodeWorker {
                             let seq = frame["seq"].as_u64();
                             let payload = &frame["payload"];
                             match (Op::parse(frame["op"].as_str().unwrap_or("")), payload["name"].as_str()) {
+                                // `auth` names nothing: it asks about the invocation itself.
+                                (Some(Op::Auth), _) if seq.is_some() => {
+                                    let answer = host.call(Op::Auth, String::new(), Value::Null);
+                                    in_flight.push(Box::pin(async move { (seq, answer.await) }));
+                                }
                                 (Some(op), Some(name)) if seq.is_some() => {
                                     let (name, args) = (name.to_string(), payload["args"].clone());
                                     // The host is called now, while the frame is being handled: what
@@ -675,15 +688,25 @@ mod tests {
         Instant::now() + Duration::from_millis(ms)
     }
 
+    /// What a host answers `auth` with when the test does not care who is calling.
+    fn nobody() -> Value {
+        json!({"kind": "system", "identity": null, "server": null})
+    }
+
     #[derive(Default)]
     struct TestHost {
         calls: Mutex<Vec<(Op, String, Value)>>,
         logs: Mutex<Vec<(String, String)>>,
+        /// The answer to `auth`; `nobody()` when unset. Not recorded in `calls`.
+        who: Mutex<Option<Value>>,
     }
 
     impl NodeHost for TestHost {
         fn call(&self, op: Op, name: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
             Box::pin(async move {
+                if op == Op::Auth {
+                    return Ok(self.who.lock().unwrap().clone().unwrap_or_else(nobody));
+                }
                 self.calls
                     .lock()
                     .unwrap()
@@ -935,7 +958,10 @@ mod tests {
     }
 
     impl NodeHost for Numbering {
-        fn call(&self, _: Op, _: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        fn call(&self, op: Op, _: String, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+            if op == Op::Auth {
+                return Box::pin(async { Ok(nobody()) });
+            }
             let step = self.next.fetch_add(1, AtomicOrdering::SeqCst);
             self.seen
                 .lock()
@@ -991,7 +1017,10 @@ mod tests {
     }
 
     impl NodeHost for Counting {
-        fn call(&self, _: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+        fn call(&self, op: Op, _: String, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            if op == Op::Auth {
+                return Box::pin(async { Ok(nobody()) });
+            }
             let now = self.now.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             self.most.fetch_max(now, AtomicOrdering::SeqCst);
             Box::pin(async move {
@@ -1129,6 +1158,241 @@ mod tests {
         drop(calls);
         assert_eq!(w.refused(), 1);
         assert!(w.should_recycle());
+    }
+
+    #[tokio::test]
+    async fn ctx_auth_is_what_the_host_holds_for_each_invocation() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"
+            export const who = { handler: async (ctx) => {
+              const identity = await ctx.auth.getUserIdentity();
+              // A copy: changing it changes nothing for the next read.
+              if (identity !== null) identity.tokenIdentifier = "changed";
+              const again = await ctx.auth.getUserIdentity();
+              globalThis.kept = ctx;
+              return {
+                kind: ctx.auth.kind,
+                identity: again,
+                server: ctx.auth.serverKey(),
+                frozen: Object.isFrozen(ctx.auth) && Object.isFrozen(ctx),
+                keys: Object.keys(ctx.auth).sort(),
+                env: Object.keys(process.env).filter((k) => /identity|token|user/i.test(k)),
+              };
+            } };
+            // A ctx kept from an earlier invocation still reads what it was built with, and nothing
+            // of the current caller.
+            export const old = { handler: async () => ({
+              kind: globalThis.kept.auth.kind,
+              identity: await globalThis.kept.auth.getUserIdentity(),
+            }) };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        let user = json!({"tokenIdentifier": "t|u1", "subject": "u1", "email": "a@example.com"});
+        *host.who.lock().unwrap() = Some(json!({"kind": "user", "identity": user, "server": null}));
+        let out = w
+            .invoke("who", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                &out["kind"],
+                &out["identity"],
+                &out["server"],
+                &out["frozen"]
+            ),
+            (&json!("user"), &user, &Value::Null, &json!(true))
+        );
+        assert_eq!(out["keys"], json!(["getUserIdentity", "kind", "serverKey"]));
+        assert_eq!(
+            out["env"],
+            json!([]),
+            "nothing about the caller is in the environment"
+        );
+
+        // The next caller on the same worker is someone else.
+        *host.who.lock().unwrap() =
+            Some(json!({"kind": "server", "identity": null, "server": {"tenantId": "acme"}}));
+        let out = w
+            .invoke("who", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&out["kind"], &out["identity"], &out["server"]),
+            (&json!("server"), &Value::Null, &json!({"tenantId": "acme"}))
+        );
+        // The first call's ctx kept its own caller; it did not become the second's.
+        *host.who.lock().unwrap() =
+            Some(json!({"kind": "anonymous", "identity": null, "server": null}));
+        let out = w
+            .invoke("old", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"kind": "server", "identity": null}));
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "auth is not a query, mutation or action"
+        );
+        assert!(!w.should_recycle());
+    }
+
+    #[tokio::test]
+    async fn the_caller_of_a_job_has_no_identity() {
+        if !have_node() {
+            return;
+        }
+        let mut w = worker_with(
+            r#"export const me = { handler: async (ctx) => [ctx.auth.kind, await ctx.auth.getUserIdentity(), ctx.auth.serverKey()] };"#,
+        )
+        .await;
+        let host = TestHost::default();
+        let out = w
+            .invoke("me", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        assert_eq!(out, json!(["system", null, null]));
+    }
+
+    #[tokio::test]
+    async fn a_stale_query_action_or_auth_frame_never_reaches_the_host() {
+        if !have_node() {
+            return;
+        }
+        // The first two use the ctx of the invocation that has ended (its real, revoked id). The
+        // third is a hand-made `auth` frame with an id that is not live: from the engine's side it is
+        // the same, and a ctx has no way to send it by itself.
+        let mut w = worker_with(
+            r#"
+            import fs from "node:fs";
+            const frame = (value) => {
+              const body = Buffer.from(JSON.stringify(value));
+              const head = Buffer.alloc(4);
+              head.writeUInt32BE(body.length);
+              return Buffer.concat([head, body]);
+            };
+            export const late = { handler: async (ctx) => {
+              setTimeout(() => ctx.runQuery("q:late", {}).catch(() => {}), 40);
+              setTimeout(() => ctx.runAction("a:late", {}).catch(() => {}), 80);
+              setTimeout(() => fs.writeSync(1, frame({ type: "call", id: "0".repeat(32), seq: 9999, op: "auth", payload: {} })), 120);
+              return "returned";
+            } };
+            export const next = { handler: async () => "next caller" };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        *host.who.lock().unwrap() =
+            Some(json!({"kind": "user", "identity": {"tokenIdentifier": "t|u1"}, "server": null}));
+        w.invoke("late", &json!({}), &NO_ENV, soon(10_000), &host)
+            .await
+            .unwrap();
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while w.refused() < 3 && std::time::Instant::now() < give_up {
+            w.refuse_stale().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(w.refused(), 3);
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(w.should_recycle());
+        // Nor can they be taken for a later caller's.
+        assert_eq!(
+            w.invoke("next", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("next caller")
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_auth_frame_with_a_live_id_that_has_ended_is_refused() {
+        if !have_node() {
+            return;
+        }
+        // The handler learns its own invocation's id from the first frame its ctx sends (a probe
+        // query), and sends an `auth` frame with it after the invocation has returned. That is the
+        // id the engine did accept a moment before: only its being over makes it stale.
+        let mut w = worker_with(
+            r#"
+            import fs from "node:fs";
+            const frame = (value) => {
+              const body = Buffer.from(JSON.stringify(value));
+              const head = Buffer.alloc(4);
+              head.writeUInt32BE(body.length);
+              return Buffer.concat([head, body]);
+            };
+            export const late = { handler: async (ctx) => {
+              let id = null;
+              const write = process.stdout._write;
+              process.stdout._write = function (chunk, encoding, done) {
+                const found = /"id":"([^"]+)"/.exec(Buffer.from(chunk).toString("latin1"));
+                if (found) id = found[1];
+                return write.call(this, chunk, encoding, done);
+              };
+              await ctx.runQuery("q:probe", {});
+              process.stdout._write = write;
+              if (id === null) throw new Error("the probe's id was not seen");
+              setTimeout(() => fs.writeSync(1, frame({ type: "call", id, seq: 9999, op: "auth", payload: {} })), 40);
+              return "returned";
+            } };
+            export const next = { handler: async () => "next caller" };
+            "#,
+        )
+        .await;
+        let host = TestHost::default();
+        *host.who.lock().unwrap() =
+            Some(json!({"kind": "user", "identity": {"tokenIdentifier": "t|u1"}, "server": null}));
+        assert_eq!(
+            w.invoke("late", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("returned")
+        );
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while w.refused() < 1 && std::time::Instant::now() < give_up {
+            w.refuse_stale().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(w.refused(), 1);
+        // The probe is the only call the host saw: nothing answered the late `auth`.
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+        assert!(w.should_recycle());
+        assert_eq!(
+            w.invoke("next", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap(),
+            json!("next caller")
+        );
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_auth_answer_that_is_not_an_object_fails_the_invocation_at_once() {
+        if !have_node() {
+            return;
+        }
+        let mut w =
+            worker_with(r#"export const run = { handler: (ctx) => ctx.runQuery("q:never", {}) };"#)
+                .await;
+        let host = TestHost::default();
+        for bad in [Value::Null, json!([]), json!("user")] {
+            *host.who.lock().unwrap() = Some(bad);
+            let err = w
+                .invoke("run", &json!({}), &NO_ENV, soon(10_000), &host)
+                .await
+                .unwrap_err();
+            let NodeError::Handler(message) = err else {
+                panic!("expected the handler's error, got {err}")
+            };
+            assert!(message.contains("not an object"), "{message}");
+        }
+        // The handler never ran: nothing reached the host, and the worker is still good.
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(!w.should_recycle());
     }
 
     #[tokio::test]

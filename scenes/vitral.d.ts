@@ -295,11 +295,31 @@ interface MutationCtx {
 
 interface ActionCtx {
   attempt: number;
-  /** An action runs as a job: always `null`. */
+  /** Who called the action: the caller of a client's call (`/api/action`), `system` in a job. */
   auth: Auth;
   crypto: Crypto;
   fetch(url: string, init?: FetchInit): Promise<FetchResult>;
   runMutation(name: string, args: Record<string, unknown>): Promise<unknown>;
+}
+
+/**
+ * What the handler of a `"use node"` action receives (`docs/node-actions.md`). Everything runs as
+ * whoever called the action, under that caller's tenant limits:
+ * - `runQuery`: a query. A public one passes its own `access` gate for the caller; an
+ *   `internalQuery` is callable. A strict action has no `runQuery`.
+ * - `runMutation`: a mutation, the same way. It commits at once; a Node action runs once and keeps no journal.
+ * - `runAction`: another action, strict or Node, after the target's gate. It nests up to 4 levels
+ *   and answers `server busy` when no Node worker is free for it (in a client's call, when its
+ *   share of them is taken). At most 4 calls can be open at once.
+ * - `auth`: who is calling, as in a strict action. There is no `requireMember` and no `ctx.fetch`:
+ *   check membership by calling a query that does, and use Node's own `fetch`.
+ * Results and errors cross as JSON: a query's error is its `Error` message.
+ */
+interface NodeActionCtx {
+  auth: Auth;
+  runQuery(name: string, args?: Record<string, unknown>): Promise<unknown>;
+  runMutation(name: string, args?: Record<string, unknown>): Promise<unknown>;
+  runAction(name: string, args?: Record<string, unknown>): Promise<unknown>;
 }
 
 /**

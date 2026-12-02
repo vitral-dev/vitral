@@ -9,7 +9,8 @@
 - A **wait** is `ctx.scheduler.runAt` inside a mutation: a row in the `jobs` table, written in the
   same transaction.
 - An **action** calls the network with `ctx.fetch` and writes with `ctx.runMutation`; each step is
-  recorded so a retry does not repeat it.
+  recorded so a retry does not repeat it. (A `"use node"` action also has `ctx.runQuery`,
+  `ctx.runAction` and `ctx.auth`, and runs once instead.)
 - There are files, text search and vector search (the caller brings the vector; the engine never
   calls a model), indexes and pagination, crons, migrations, import/export, user auth (built-in or
   via OIDC JWTs), per-tenant limits, function logs, scheduled backups and built-in alerts.

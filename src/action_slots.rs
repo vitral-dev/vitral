@@ -4,7 +4,8 @@
 //! it runs, up to 30 s, and the same group serves jobs and crons. Without a cap, a few slow
 //! handlers called in a loop would leave scheduled work with `server busy`. Calls beyond the cap
 //! are refused (`CallFail::Busy`, a 503) before anything runs. The caps sit below the group's size
-//! so jobs and crons always have room: half of the isolates, half of the Node workers.
+//! so jobs and crons always have room: half of the isolates, half of the Node workers. The actions
+//! a client's action calls (`ctx.runAction`) take slots from the same caps (`nested`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,11 @@ pub struct ClientPermit {
     _global: OwnedSemaphorePermit,
     _node: Option<OwnedSemaphorePermit>,
     _tenant: OwnedSemaphorePermit,
+}
+
+/// Held while an action that a client's action called (`ctx.runAction`) runs.
+pub struct NestedPermit {
+    _permit: OwnedSemaphorePermit,
 }
 
 impl ClientSlots {
@@ -86,6 +92,21 @@ impl ClientSlots {
             _tenant,
         })
     }
+
+    /// A slot for an action called from inside a client's call: the Node cap for a Node action, the
+    /// global one for any other. The tree a client starts stays inside the caps that leave room for
+    /// jobs, however many actions it fans out into. Like `enter`, it never waits: `Busy` at once.
+    pub fn nested(&self, tier: Tier) -> Result<NestedPermit, CallFail> {
+        let cap = match tier {
+            Tier::Node => &self.node,
+            _ => &self.global,
+        };
+        let _permit = cap
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CallFail::Busy)?;
+        Ok(NestedPermit { _permit })
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +150,23 @@ mod tests {
             .collect();
         assert!(is_busy(slots.enter("t1", Tier::Strict)));
         drop(held);
+    }
+
+    #[test]
+    fn a_nested_call_counts_against_the_same_caps() {
+        let slots = ClientSlots::new(3, 2, 3);
+        // The client's own call holds one global and one Node slot.
+        let top = slots.enter("t1", Tier::Node).ok().unwrap();
+        let node = slots.nested(Tier::Node).ok().unwrap();
+        assert!(matches!(slots.nested(Tier::Node), Err(CallFail::Busy)));
+        // Strict actions use the global cap, which still has two free.
+        let _a = slots.nested(Tier::Strict).ok().unwrap();
+        let _b = slots.nested(Tier::Strict).ok().unwrap();
+        assert!(matches!(slots.nested(Tier::Strict), Err(CallFail::Busy)));
+        assert!(is_busy(slots.enter("t2", Tier::Strict)));
+        drop(node);
+        assert!(slots.nested(Tier::Node).is_ok());
+        drop(top);
     }
 
     #[test]

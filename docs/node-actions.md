@@ -7,9 +7,9 @@ unset, which is the default, the engine never starts Node, nothing changes for a
 deployment, and a deploy that carries a Node module is refused (see [Deploying](#deploying)).
 
 Not there yet: the `sidecar` mode (and with it an outbound guard that is enforced rather than
-advisory), `ctx.runQuery`, `ctx.runAction` and `ctx.auth` in Node actions, the web tier (`"use web"`),
-a per-deployment rate limit on outbound requests, and a retry-free (at-most-once) policy for
-scheduled Node actions.
+advisory), the web tier (`"use web"`), a per-deployment rate limit on outbound requests,
+`ctx.auth.requireMember` (call a query that does it instead, see [`ctx`](#ctx)) and a journal for
+what a Node action calls (it runs once instead, see [Calling](#calling)).
 
 ## What `"use node"` is for
 
@@ -20,8 +20,8 @@ on the developer's machine; the engine never runs `npm install`.
 
 Such an action is an **export** of the file: `export const sendMail = { args, access, returns?, handler }`.
 The export name is the action's name, as a client and `ctx.scheduler.runAt` call it. `handler(ctx,
-args)` has `ctx.runQuery`, `ctx.runMutation` and `ctx.runAction`. There is no `ctx.fetch` and no
-`ctx.auth`. Node's own `fetch` and `http` are the network.
+args)` has `ctx.runQuery`, `ctx.runMutation`, `ctx.runAction` and `ctx.auth` (see [`ctx`](#ctx)).
+There is no `ctx.fetch`: Node's own `fetch` and `http` are the network.
 
 ```ts
 "use node";
@@ -40,10 +40,89 @@ export const sendMail = {
 
 `args` and `returns` are validators in the JSON form the strict `v.*` builders produce
 (`{ t: "string" }`, `{ t: "optional", inner: … }`), and `access` is any of the modes of
-[access](operations/access.md) except `{ custom }`: the handler has no `ctx.auth` to check the caller
-with. An export that is not an object with a `handler` function is not an action. Each action is
-exported by name from exactly one `"use node"` file: `export default`, and a name two files both
-export, fail the bundle (`vitral deploy`) instead of leaving the action out.
+[access](operations/access.md), `{ custom }` included (the handler then checks the caller with
+`ctx.auth`). An export that is not an object with a `handler` function is not an action. Each action
+is exported by name from exactly one `"use node"` file: `export default`, and a name two files both
+export, fail the bundle (`vitral deploy`) instead of leaving the action out. `NodeActionCtx` in
+[`scenes/vitral.d.ts`](../scenes/vitral.d.ts) types the `ctx` of the handler.
+
+## `ctx`
+
+Everything a Node action does in the engine runs **as its caller** (the identity of the call that
+started it), with that caller's tenant limits. A job, a cron or a migration is `system`. What the
+action cannot reach from here, it cannot reach by changing its arguments: the engine holds the
+caller, and the worker only asks.
+
+| | |
+|---|---|
+| `ctx.auth` | The same surface as a strict action's: `await ctx.auth.getUserIdentity()` (the claims of a JWT, else `null`; a copy each time), `ctx.auth.kind` (`"user"`, `"server"`, `"anonymous"` or `"system"`) and `ctx.auth.serverKey()` (`{ tenantId }`, `null` for a project-wide key; `null` when no key called). The object is frozen. There is no `requireMember`, as in a strict action. |
+| `ctx.runMutation(name, args)` | Commits the mutation as the caller. A public mutation passes its own `access` gate, an `internalMutation` is callable. Unchanged by this section: it has the tenant's mutation permit and no journal (below). |
+| `ctx.runQuery(name, args)` | Runs a query as the caller: a public query passes its own `access` gate (a job runs as `system` and passes any), an `internalQuery` is callable, and the arguments are checked first. A strict action has no `ctx.runQuery`: this is new with Node. It spends the tenant's query permit. In a client's call it reads from the client query pool (`VITRAL_QUERY_POOL_SIZE`), like `/api/query`, so what it reads cannot hold up mutations; a job reads from the main pool. |
+| `ctx.runAction(name, args)` | Runs another action, strict or Node, as the caller, through the same router a client's call uses. Its `access` gate runs first for a public one (a job passes), an `internalAction` is callable, and a public action that declares no `access` or an `httpAction` is refused. It spends the tenant's action permit. |
+
+**Who the caller is.** The engine holds it for the invocation (the `identity` the call came with: a
+user's claims, a `vtk_` key, nobody for a job). Nothing about it goes into the worker's
+environment. At the start of an invocation the worker sends one `auth` callback and builds `ctx.auth`
+from the answer, so `kind` and `serverKey()` are synchronous as in a strict action. A `ctx` kept
+past its invocation, and a callback sent after it ended, find nothing: see
+[Invocation ids](#invocation-ids-and-stale-callbacks).
+
+**Errors.** A failed call rejects with the error's message, as it does in a strict action's
+`runMutation`: a gate refusal (`no access`, `not authenticated`), a validation error, a `returns`
+mismatch, a limit (`429` text). An engine failure (a database or isolate error) is the text
+`internal error` here, not its detail, and the detail goes to the engine's log. `server busy`
+passes as it is: if the action lets it through unchanged, the call answers 503 and may be retried.
+
+**`runAction`.**
+
+- *Depth.* An action called by a client or a job is level 0. It can call a level 1, which can call
+  level 2, up to level 4, which cannot call one more: the call fails with `ctx.runAction: actions can
+  call other actions 4 levels deep at most`. A recursive chain stops there.
+- *Workers.* A nested Node action runs on **another** worker: the one that called it stays busy
+  until it returns. A nested call never waits for a worker: if every one is taken it fails with
+  `server busy` at once, so a full pool of actions all waiting for one more cannot deadlock. With
+  `VITRAL_NODE_WORKERS=1` an action cannot call another Node action. A nested *strict* action
+  takes an action isolate and waits for one as any call does (`server busy` if none frees up).
+- *Open calls.* One invocation can have 4 `ctx.runAction` calls open at once (a `Promise.all` over
+  more fails the extra ones, `ctx.runAction: at most 4 actions can run at once in one call`).
+- *Time.* A nested call has the limit of a client's call, 30 s, and never runs past the end of the
+  outer one: it gets the shorter of the two. Inside a job (120 s) each nested call is still capped
+  at 30 s.
+- *Session.* A nested call does not check the caller's session or token expiry again. A session
+  revoked, or a token expired, while the action runs does not stop the calls it makes before it
+  ends, which is bounded by the action's limit (the same as in a strict action).
+- *Journal.* Nothing nested is journaled. A Node action runs once and has no stable key to derive a
+  step from, so a nested strict action is a plain call too: its own `ctx.runMutation` calls commit
+  directly, as the Node action's do, and it is not replayed or retried.
+- *Client caps.* A call tree that a client started stays inside the client caps
+  (`VITRAL_ACTION_CLIENT_CONCURRENCY`, `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`), which leave room
+  for jobs and crons. The client's own call holds one slot; each nested Node action also takes one
+  of the Node slots, and each nested strict action one of the global ones, and holds it until it
+  ends. With none free the nested call fails with `server busy` at once. The default Node cap is
+  half of the workers, so a client's Node action can call another Node action only with 4 workers
+  or more (or a higher `VITRAL_ACTION_CLIENT_NODE_CONCURRENCY`). A job's or a cron's tree has no
+  such cap and can use the whole pool.
+
+**Access for a handler with `{ custom }`.** Without `requireMember`, check the caller with
+`ctx.auth`, or call a query that does, as the caller:
+
+```ts
+"use node";
+export const refund = {
+  args: { tenantId: { t: "string" }, orderId: { t: "string" } },
+  access: { custom: "membership is checked by the orders:mine query" },
+  handler: async (ctx, args) => {
+    // `orders:mine` has access "member": it throws unless the caller belongs to args.tenantId.
+    const order = await ctx.runQuery("orders:mine", { tenantId: args.tenantId, orderId: args.orderId });
+    // …
+  },
+};
+```
+
+The check must be a **public** query with a gate (as `orders:mine` is) or `ctx.auth`: an
+`internalQuery` skips the gate, so a `custom` action that only calls one checks nothing, and a key
+scoped to one tenant can read another's rows through any internal function. This is the same as in
+strict code.
 
 ## Deploying
 
@@ -61,11 +140,16 @@ The deploy body carries the module on the app unit, `{"name": "app", "js": "…"
 what it exports, registers each export as a public `action` (it is listed with `runtime: "node"`
 in `GET /admin/functions`, and `api.d.ts` has it like any action) and stores the module once, by its
 SHA-256, in `node_artifacts`. The stored bundle keeps the exports, so an engine restarted without Node
-still boots, and only a call to a Node action fails. A name that a scene already uses, an invalid
-declaration, or `{ custom }` access makes the deploy `invalid_bundle`.
+still boots, and only a call to a Node action fails. A name that a scene already uses, or an invalid
+declaration, makes the deploy `invalid_bundle`.
 
 This works in push mode only (`VITRAL_SCENES_SOURCE=push`, development): an engine that loads
-`SCENES_DIR` concatenates the `.ts` files as they are and cannot carry a Node module.
+`SCENES_DIR` concatenates the `.ts` files as they are and cannot carry a Node module, so it
+**refuses to start** on a file that begins with `"use node"` and says which one (it would otherwise
+load it as strict code, and its actions would never run in Node). The same goes for
+`vitral access check` on such a directory. A component's server entry cannot be a `"use node"` file
+or import one (the CLI refuses it, naming the file): Node actions belong to the app unit, in its
+scenes directory.
 
 With Node off (`VITRAL_NODE` unset, or `sidecar`, which is not implemented), a deploy or a
 `/admin/codegen` dry run that carries a module is refused: **409** `node_runtime_unavailable`, and
@@ -144,7 +228,7 @@ otherwise.
 | | `reply {seq, ok, value or error}` | The answer to a `call`. |
 | worker → engine | `ready` | Once, at start. The worker refuses to start on Node older than 22. |
 | | `log {id, level, message}` | A console line. |
-| | `call {id, seq, op, payload}` | `op` is `query`, `mutation` or `action`; `payload` is `{name, args}`. |
+| | `call {id, seq, op, payload}` | `op` is `query`, `mutation` or `action`; `payload` is `{name, args}`. `op: "auth"` (`payload` `{}`) asks who is calling, once, before the handler runs; the answer is `{kind, identity, server}`. |
 | | `result {id, ok, value or error, pending}` | The end of the invocation. |
 
 `pending` is true when the invocation left work behind: timers or handles beyond the worker's own, a
@@ -195,30 +279,33 @@ idle only if it finished cleanly, and is replaced when:
 If the caller drops the call (a closed connection, a cancelled job), the worker is killed with its
 process group, not returned to the pool. An error thrown by the action does not retire the worker.
 
-**Callbacks.** `ctx.runMutation` runs as in a strict action: step `n` of the invocation has the
-key `<idempotencyKey>:<n>`, a step that already ran returns its stored result, and a new one waits
-for the tenant's mutation permit. The step number is taken when the engine reads the call
-frame, before anything is awaited, and frames are read in the order the worker sent them. So the
-numbers follow the order in which the action made its calls (including under
-`Promise.all`), not the order they finish in, and a retry that makes the same calls in the same
-order finds the same effects. An action that makes its calls in a data-dependent order breaks
-that, as it does in a strict action.
+**Callbacks.** The engine side of an invocation is one `ActionHost` (`src/node/host.rs`), built by
+`actions::run_node` from the caller's identity, the tenant's limits and the call's deadline. It is
+the invocation context: it lives for the invocation, the worker channel hands it a frame only if
+the frame carries the live invocation id, and the pool takes the id away when the call ends.
+
+`ctx.runMutation` is numbered like a strict action's: step `n` of the invocation would have the
+key `<idempotencyKey>:<n>` and the step number is taken when the engine reads the call frame,
+before anything is awaited, and frames are read in the order the worker sent them. So the numbers
+follow the order in which the action made its calls (including under `Promise.all`), not the
+order they finish in. Today a Node action has no owner (see [Calling](#calling)), so no step is
+stored or replayed and the mutation commits directly, and a new one does not wait for the tenant's
+mutation permit: it fails with the limit's text. `ctx.runQuery`, `ctx.runAction` and
+`ctx.auth` take no step number.
 
 At most 16 callbacks of an invocation are answered at a time. While 16 are pending the engine reads
 nothing else from the worker (a result or a log line waits behind them), so an action cannot pile
 up callbacks and their arguments in the engine.
 
-**What works today.** `ctx.runMutation` and `console.*` (levels `debug`, `log`, `info`, `warn` and
-`error`; any other level is logged as `log`; lines are cut and capped like those of a strict
-action). `ctx.runQuery` and `ctx.runAction` fail with "not supported in node actions yet": an action
-does not use the database, in any tier, and a Node action does not get more than that.
+`console.*` goes to the call's log (levels `debug`, `log`, `info`, `warn` and `error`; any other
+level is logged as `log`; lines are cut and capped like those of a strict action).
 
 **Errors.** An error thrown by the action is the caller's, like a strict action's. A timeout reads
 `timed out`. Failing to start or load Node is an internal error, so the client sees "internal
 error" and the details go to the log. Arguments too large to send to the worker are the caller's
 error. `server busy` keeps its class, as a retryable 503 on a route, when the pool had no slot in
-time, when the deadline passed before the worker was started and loaded, or when a mutation
-answered `server busy` and the action let it through unchanged.
+time, when the deadline passed before the worker was started and loaded, or when a query, a
+mutation or an action answered `server busy` and the action let it through unchanged.
 
 ## Secrets
 

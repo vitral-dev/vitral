@@ -1023,6 +1023,7 @@ impl Engine {
             &key,
             None,
             identity,
+            None,
         );
         crate::logs::capture(self.scenes.log_writer(), meta, |err: &CallFail| crate::logs::FailLine::public(err.message().to_string()), run).await.0
     }
@@ -1200,6 +1201,7 @@ impl Engine {
             crate::actions::dispatch_func(
                 Some(&func),
                 &self.pool,
+                &self.query_pool,
                 &self.isolates,
                 &self.scenes,
                 &self.registry,
@@ -1210,6 +1212,7 @@ impl Engine {
                 &key,
                 None,
                 identity,
+                Some(&self.client_actions),
             )
             .await
         };
@@ -2074,14 +2077,8 @@ fn register_node(units: &crate::deploy::Units, registry: &Arc<Mutex<Registry>>) 
         if registry.lock().map_err(|_| poisoned())?.get(name).is_some() {
             return Err(format!("the node action {name} has the name of another function"));
         }
-        // `custom` says the handler checks the caller, and a Node action has no `ctx.auth` to do it with.
-        if let Some(raw) = &action.access
-            && matches!(crate::access::parse(raw), Ok(crate::access::Access::Custom(_)))
-        {
-            return Err(format!(
-                "the node action {name}: access custom is not supported in node actions yet (they have no ctx.auth)"
-            ));
-        }
+        // `custom` is allowed, as for a strict action: the handler checks the caller with `ctx.auth`
+        // (and `ctx.runQuery` for anything that needs a read, such as a membership).
         db::register_in(registry, "action", name.clone(), &action.args, action.returns.as_ref(), action.access.as_ref(), false)
             .map_err(|err| format!("the node action {name}: {err}"))?;
         registry.lock().map_err(|_| poisoned())?.set_tier(name, Tier::Node);

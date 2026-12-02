@@ -326,8 +326,8 @@ token. A test checks that every tool has a skill that names its command.
   `node:*` left external, up to 4 MiB), and sent as `"node"` on the `app` unit. Each export is an
   action that runs on a Node worker, so the engine needs `VITRAL_NODE=spawn-unsafe` (a deploy to an
   engine without Node fails with `node_runtime_unavailable`). A file without the directive cannot
-  import one: the CLI names the importing file and line. See
-  [docs/node-actions.md](../docs/node-actions.md).
+  import one: the CLI names the importing file and line. A component's server entry cannot be one or
+  import one either. See [docs/node-actions.md](../docs/node-actions.md).
 - No source maps. Bundling errors (syntax, a missing file) show the source file and line. Errors
   the engine finds while evaluating the bundle (a `ReferenceError` at top level, a missing
   `access` in `enforce`) are printed as the engine returns them.
