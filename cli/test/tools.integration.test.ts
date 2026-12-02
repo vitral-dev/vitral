@@ -2,7 +2,8 @@
 // like the client's integration tests (client/test/spawn-engine.ts, client/auth/test/server.ts).
 // Needs the built engine binary and Postgres (VITRAL_TEST_PG); without either every test here is
 // skipped, so `bun test` in cli/ stays an engine-free run (the `client` CI job). The `rust` job
-// builds the binary, starts Postgres and runs this file.
+// builds the binary, starts Postgres and runs this file with VITRAL_TOOLS_IT=1, which turns the
+// skip into a failure.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -20,6 +21,15 @@ const METRICS_TOKEN = "metrics-token-for-cli-tools-tests-0123456789";
 const ENV_VALUE = "integration-secret-value-1234";
 
 const SKIP = vitralDebugBin() === null || process.env.VITRAL_TEST_PG === undefined;
+// The `rust` job sets VITRAL_TOOLS_IT=1: there a missing binary or database fails the run instead of
+// skipping every test, so the step cannot go green without running anything.
+const REQUIRED = process.env.VITRAL_TOOLS_IT === "1";
+
+test.skipIf(!(REQUIRED && SKIP))("VITRAL_TOOLS_IT=1 needs the engine binary and VITRAL_TEST_PG", () => {
+  throw new Error(
+    `VITRAL_TOOLS_IT=1 but ${vitralDebugBin() === null ? "target/debug/vitral was not built" : "VITRAL_TEST_PG is not set"}: refusing to skip the engine tools tests`,
+  );
+});
 
 const SCENE = `defineTable("notes", { text: v.string() });
 
@@ -224,7 +234,7 @@ describe.skipIf(SKIP)("the engine tools against a real engine", () => {
   }, 60_000);
 
   test("env: set, list, masked get, revealed get, remove", async () => {
-    const set = await vitral(["env", "set", "CLI_TOOLS_TEST", "--json"], { stdin: `${ENV_VALUE}\n` });
+    const set = await vitral(["env", "set", "CLI_TOOLS_TEST", "-", "--json"], { stdin: `${ENV_VALUE}\n` });
     expect(set.code).toBe(0);
     expect(JSON.parse(set.out)).toEqual({ name: "CLI_TOOLS_TEST", set: true });
 

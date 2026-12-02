@@ -153,7 +153,12 @@ export async function runTool(tool: AnyTool, rawInput: unknown, runtime: Runtime
     const value = await tool.handler(ctx, parsed.data);
     return scrubValue(value, [...known, ...ctx.secrets]);
   } catch (err) {
-    if (err instanceof Error) err.message = scrubMessage(err.message, [...known, ...ctx.secrets]);
+    if (err instanceof Error) {
+      // The stack repeats the original message, and Node prints it for an uncaught error.
+      const secrets = [...known, ...ctx.secrets];
+      err.message = scrubMessage(err.message, secrets);
+      if (err.stack !== undefined) err.stack = scrubMessage(err.stack, secrets);
+    }
     throw err;
   }
 }

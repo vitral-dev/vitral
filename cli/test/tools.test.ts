@@ -336,6 +336,20 @@ describe("env", () => {
     expect(engine.seen).toEqual([]);
   });
 
+  test("env_get and env_remove say the admin routes are off when the 404 has no message", async () => {
+    const engine = fakeEngine();
+    engine.override.set("GET /admin/env/ACME_API_KEY", { status: 404, body: "" });
+    engine.override.set("DELETE /admin/env/ACME_API_KEY", { status: 404, body: "" });
+    const got = await call("env_get", { name: "ACME_API_KEY" }, engine).catch((e) => e);
+    expect(got).toBeInstanceOf(ToolError);
+    expect(got.message).toContain("VITRAL_ADMIN_TOKEN (16+ characters)");
+    expect(got.message).not.toContain("is not set");
+    const removed = await call("env_remove", { name: "ACME_API_KEY" }, engine).catch((e) => e);
+    expect(removed).toBeInstanceOf(ToolError);
+    expect(removed.message).toContain("VITRAL_ADMIN_TOKEN (16+ characters)");
+    expect(removed.message).not.toContain("not in the engine's table");
+  });
+
   test("env_set puts the value and never echoes it", async () => {
     const { value, engine } = await call("env_set", { name: "NEW_ONE", value: "brand-new-secret-value" });
     expect(value).toEqual({ name: "NEW_ONE", set: true });

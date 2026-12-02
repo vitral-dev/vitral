@@ -177,7 +177,12 @@ export class EngineApi {
     }
     const hint = this.hint(auth, status, message, route);
     const full = [message, hint].filter((part) => part !== "" && part !== undefined).join("\n") || `HTTP ${status}`;
-    return new ToolError(scrubMessage(`HTTP ${status}${code === "" ? "" : ` ${code}`}: ${full}`, this.secrets()), status, code);
+    return new ToolError(
+      scrubMessage(`HTTP ${status}${code === "" ? "" : ` ${code}`}: ${full}`, this.secrets()),
+      status,
+      code,
+      scrubMessage(message, this.secrets()),
+    );
   }
 
   private hint(auth: Auth, status: number, message: string, route: string): string | undefined {

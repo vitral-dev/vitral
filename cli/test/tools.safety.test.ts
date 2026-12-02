@@ -206,7 +206,6 @@ describe("which engine is local", () => {
       "http://127.1.2.3",
       "http://localhost:3000",
       "http://LOCALHOST",
-      "http://dev.localhost:8080",
       "http://[::1]:8080",
       "http://[::ffff:127.0.0.1]:8080",
     ]) {
@@ -223,6 +222,8 @@ describe("which engine is local", () => {
       "http://127.0.0.1.example.com",
       "http://localhost.example.com",
       "http://notlocalhost",
+      "http://dev.localhost:8080",
+      "http://localhost.example.com",
       "http://128.0.0.1",
       "http://[::2]",
       "http://[::ffff:10.0.0.1]",
@@ -405,6 +406,19 @@ describe("secrets never appear in output, errors or requests to the wrong place"
     expect(JSON.stringify(out)).not.toContain(TOKEN);
     expect(JSON.stringify(input)).toContain(TOKEN);
     expect(scrubMessage(`a ${KEY} b ${KEY}`, [KEY])).toBe("a [redacted] b [redacted]");
+  });
+
+  test("the stack of an unexpected error is scrubbed too, not only its message", async () => {
+    const engine = fakeEngine();
+    const boom = new Error(`boom with ${TOKEN} and ${KEY}`);
+    const failing = { ...TOOLS.find((t) => t.name === "env_list")!, handler: async () => { throw boom; } };
+    const err = await runTool(failing, {}, { settings: settings(), transport: engine.transport }).catch((e) => e);
+    expect(err).toBe(boom);
+    expect(err.message).not.toContain(TOKEN);
+    expect(err.message).not.toContain(KEY);
+    expect(String(err.stack)).not.toContain(TOKEN);
+    expect(String(err.stack)).not.toContain(KEY);
+    expect(String(err.stack)).toContain("[redacted]");
   });
 
   test("a bad input does not echo a credential either", async () => {

@@ -152,7 +152,7 @@ same arguments, apply the same safety rules and return the same data. Nothing el
 | `vitral metrics` | Latency histograms and the job queue | `GET /metrics` |
 | `vitral env list` | Names, source and last update of the environment variables. Never values | `GET /admin/env` |
 | `vitral env get <name>` | One variable, **masked** unless revealed | `GET /admin/env/{name}` |
-| `vitral env set <name> [value]` | Set a variable. Without `value` it is read from standard input, which keeps it out of the process list. **Changes the engine** | `PUT /admin/env/{name}` |
+| `vitral env set <name> <value>` | Set a variable. Pass `-` as the value to read it from standard input (`printf %s "$V" \| vitral env set NAME -`), which keeps it out of the process list and shell history; without `-` the command never reads stdin. **Changes the engine** | `PUT /admin/env/{name}` |
 | `vitral env remove <name>` | Remove a variable from the engine's table (a container variable stays). Also spelled `vitral env unset`. **Changes the engine** | `DELETE /admin/env/{name}` |
 | `vitral keys list` | Server keys: id, name, tenant scope, created, last used, revoked. Never the key, a prefix of it or its hash | `GET /admin/keys` |
 | `vitral mcp start` | The same tools as an MCP server (below) | |
@@ -176,7 +176,7 @@ the safety policy said no), `2` a mistake in the command line, the input or a mi
 
 Each credential is sent only to the routes that take it (the admin token to `/admin`, the metrics
 token to `/metrics`, the key to `/api`) and never appears in output, errors or logs: results and
-error messages are scrubbed of any credential and of any environment value the tool handled. Prefer
+error messages are scrubbed of any credential and of any environment value the tool handled (a value shorter than 8 characters is not scrubbed: it would match ordinary text). The one exception is `--reveal-env-values` on a local engine, which prints the value on purpose. Prefer
 the environment over flags, which other users of the machine can see in the process list.
 
 **How the tools read data.**
@@ -207,7 +207,7 @@ The same rules apply to the CLI subcommands and the MCP server, because both cal
 | Flag | Effect |
 |---|---|
 | (none) | Only an engine **on this machine** is used: the URL host is `localhost` or a loopback address. Any other engine is blocked, every tool included, and nothing is sent to it. `vitral status` still runs and says why, without a request |
-| `--dangerously-allow-remote-engine` | Allow an engine that is not on this machine. Tools that change it (`env set`, `env remove`, `run`) and tools that return no application data now work |
+| `--dangerously-allow-remote-engine` | Allow an engine that is not on this machine. `env set` and `env remove`, and the tools that return no application data, now work; `run` also needs `--allow-remote-data` |
 | `--allow-remote-data` | Also allow, on such an engine, the tools that return application data: `data`, `query`, `run` and `logs`. It needs the flag above too: reading rows or logs, which can hold personal data, from a remote engine takes both |
 | `--reveal-env-values` | `env get` shows the value instead of `••••` and its length. Honored for a local engine only; ignored (with a warning) for any other |
 | `--disable-tools a,b` | Tools that must not run. A tool name (`run`, `env_set`) or a prefix that disables a group (`env` disables `env_list`, `env_get`, `env_set` and `env_remove`). A name that matches no tool is a usage error, so a typo cannot leave a tool on. The MCP server does not list them |

@@ -31,7 +31,7 @@ export interface CliSpec {
   positional?: string[];
   /** Flags other than the shared ones. Keys are flag names without `--`. */
   flags?: Record<string, FlagSpec>;
-  /** An input field the command reads from standard input when it is not given (`env set`). */
+  /** An input field the command reads from standard input when its argument is `-` (`env set NAME -`). */
   stdin?: string;
   /** Lines of examples for `vitral <command> --help`. */
   examples?: string[];

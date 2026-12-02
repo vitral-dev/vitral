@@ -225,7 +225,7 @@ describe("the real process", () => {
   });
 
   /** A real HTTP server that answers with the fake engine, so the whole stack runs: process, MCP, node:http. */
-  async function realEngine(): Promise<{ url: string; seen: string[] }> {
+  async function realEngine(): Promise<{ url: string; seen: string[]; engine: ReturnType<typeof fakeEngine> }> {
     const engine = fakeEngine();
     const seen: string[] = [];
     const server = http.createServer((req, res) => {
@@ -248,8 +248,44 @@ describe("the real process", () => {
     });
     servers.push(server);
     await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
-    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen, engine };
   }
+
+  /** Runs `bun src/main.ts <args>` with `input` piped on stdin (stdin is closed at once when it is empty). */
+  async function runMain(args: string[], env: Record<string, string>, input: string) {
+    const child = spawn(process.execPath, [new URL("../src/main.ts", import.meta.url).pathname, ...args], {
+      env: { PATH: process.env.PATH ?? "", ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c: Buffer) => (out += c.toString()));
+    child.stderr.on("data", (c: Buffer) => (err += c.toString()));
+    const exited = new Promise<number | null>((resolvePromise) => child.on("exit", resolvePromise));
+    if (input !== "") child.stdin.write(input);
+    child.stdin.end();
+    return { code: await exited, out, err };
+  }
+
+  test("`printf VALUE | bun src/main.ts env set NAME -` sends the piped value and prints nothing of it", async () => {
+    const { url, seen, engine } = await realEngine();
+    const connection = { VITRAL_URL: url, VITRAL_ADMIN_TOKEN: TOKEN };
+    const value = "piped-through-a-real-pipe-9876";
+    const r = await runMain(["env", "set", "FROM_PIPE", "-"], connection, value + "\n");
+    expect(r.code).toBe(0);
+    expect(r.out).toBe("set FROM_PIPE\n");
+    expect(engine.env.get("FROM_PIPE")).toEqual({ value, source: "table" });
+    expect(seen).toContain("PUT /admin/env/FROM_PIPE");
+    expect(r.out + r.err).not.toContain(value);
+    // Nothing piped: a usage error, and nothing is set.
+    const empty = await runMain(["env", "set", "NOTHING", "-"], connection, "");
+    expect(empty.code).toBe(2);
+    expect(engine.env.has("NOTHING")).toBe(false);
+    // Without `-` the value is never read from stdin: a usage error, not a set.
+    const noMark = await runMain(["env", "set", "NO_MARK"], connection, value + "\n");
+    expect(noMark.code).toBe(2);
+    expect(engine.env.has("NO_MARK")).toBe(false);
+  });
 
   test("`bun src/main.ts mcp start` speaks MCP on stdio and writes nothing else to stdout", async () => {
     const { url, seen } = await realEngine();

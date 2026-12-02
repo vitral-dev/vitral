@@ -1,5 +1,5 @@
 // Is the engine on this machine? Decided from the URL alone: a literal loopback address or
-// `localhost`. A name that merely resolves to 127.0.0.1 does not count, nor does 0.0.0.0, and
+// `localhost` itself (no `*.localhost` subdomains). A name that merely resolves to 127.0.0.1 does not count, nor does 0.0.0.0, and
 // nothing is resolved (no DNS lookup, so the answer cannot change between the check and the call).
 //
 // This is a guard against pointing a tool at the wrong engine, not a proof that the engine is a
@@ -11,7 +11,9 @@ export function hostOf(url: string): string {
 }
 
 export function isLoopbackHost(host: string): boolean {
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  // Only the bare name: `foo.localhost` goes to DNS where the resolver does not special-case it (glibc
+  // without systemd-resolved), and a resolver can point it anywhere.
+  if (host === "localhost") return true;
   if (host === "::1") return true;
   // ::ffff:127.0.0.1, in either spelling WHATWG URL produces (dotted or hex groups).
   const mapped = /^::ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);

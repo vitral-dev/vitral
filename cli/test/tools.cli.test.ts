@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 
 import { fullUsage, type Io, main } from "../src/cli.ts";
 import { commandSpellings, parseToolArgs } from "../src/tools/args.ts";
@@ -18,12 +18,13 @@ interface Run {
   engine: ReturnType<typeof fakeEngine>;
 }
 
-async function vitral(argv: string[], options: { env?: Record<string, string>; stdin?: string; engine?: ReturnType<typeof fakeEngine> } = {}): Promise<Run> {
+async function vitral(argv: string[], options: { env?: Record<string, string>; stdin?: string; stdinStream?: Io["stdin"]; engine?: ReturnType<typeof fakeEngine> } = {}): Promise<Run> {
   const engine = options.engine ?? fakeEngine();
   const stdout = capture();
   const stderr = capture();
   const io: Io = { stdout, stderr, env: options.env ?? ENV, cwd: "/tmp" };
   if (options.stdin !== undefined) io.stdin = Readable.from([options.stdin]);
+  if (options.stdinStream !== undefined) io.stdin = options.stdinStream;
   const code = await main(argv, io, { transport: engine.transport });
   return { code, out: stdout.text(), err: stderr.text(), engine };
 }
@@ -161,16 +162,49 @@ describe("engine tools on the command line", () => {
     expect(engine.env.has("OTHER")).toBe(false);
   });
 
-  test("env set reads the value from stdin when it is not an argument (so it stays out of the process list)", async () => {
+  test("env set NAME - reads the value from stdin (so it stays out of the process list)", async () => {
     const engine = fakeEngine();
-    const r = await vitral(["env", "set", "FROM_STDIN"], { stdin: "piped-secret-value\n", engine });
+    const r = await vitral(["env", "set", "FROM_STDIN", "-"], { stdin: "piped-secret-value\n", engine });
     expect(r.code).toBe(0);
     expect(engine.env.get("FROM_STDIN")?.value).toBe("piped-secret-value");
     expect(r.out + r.err).not.toContain("piped-secret-value");
-    const none = await vitral(["env", "set", "NOPE"], { engine });
+    // One trailing CRLF goes; the rest of the value stays as it is.
+    expect((await vitral(["env", "set", "CRLF", "-"], { stdin: " a b \r\n", engine })).code).toBe(0);
+    expect(engine.env.get("CRLF")?.value).toBe(" a b ");
+  });
+
+  test("env set without - never touches stdin, so an open pipe cannot hang it", async () => {
+    const engine = fakeEngine();
+    const stdin = new PassThrough(); // never written to, never ended
+    const none = await vitral(["env", "set", "NOPE"], { engine, stdinStream: stdin });
     expect(none.code).toBe(2);
-    expect(none.err).toContain("no value given");
+    expect(none.err).toContain("missing <value>");
     expect(engine.env.has("NOPE")).toBe(false);
+    expect(stdin.listenerCount("data") + stdin.listenerCount("readable")).toBe(0);
+    // A value argument is used as given, whatever stdin holds.
+    const given = await vitral(["env", "set", "GIVEN", "from-argument"], { engine, stdin: "from-stdin\n" });
+    expect(given.code).toBe(0);
+    expect(engine.env.get("GIVEN")?.value).toBe("from-argument");
+  });
+
+  test("env set NAME - with an empty stdin or a terminal fails with a usage error and sets nothing", async () => {
+    const engine = fakeEngine();
+    const empty = await vitral(["env", "set", "EMPTY", "-"], { engine, stdin: "\n" });
+    expect(empty.code).toBe(2);
+    expect(empty.err).toContain("no value given");
+    const tty = Object.assign(new PassThrough(), { isTTY: true });
+    const terminal = await vitral(["env", "set", "EMPTY", "-"], { engine, stdinStream: tty });
+    expect(terminal.code).toBe(2);
+    expect(terminal.err).toContain("no value given");
+    expect(engine.env.has("EMPTY")).toBe(false);
+  });
+
+  test("a tool flag before the command is rejected with a clear message", () => {
+    expect(() => parseToolArgs(["--limit", "5", "data", "notes"], ENV)).toThrow(/--limit goes after the command/);
+    expect(() => parseToolArgs(["--limit=5", "data", "notes"], ENV)).toThrow(/--limit goes after the command/);
+    expect(() => parseToolArgs(["-n", "5", "logs"], ENV)).toThrow(/-n goes after the command/);
+    // Shared flags may still come first, and tool flags after the command are fine.
+    expect(parseToolArgs(["--url", REMOTE, "data", "notes", "--limit", "5"], ENV)).toMatchObject({ kind: "tool", input: { table: "notes", limit: 5 } });
   });
 
   test("env get with --reveal-env-values shows the value on a local engine only", async () => {

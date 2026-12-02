@@ -95,7 +95,9 @@ async function getHandler(ctx: ToolContext, args: z.output<typeof getInput>): Pr
   try {
     res = await ctx.api.request({ method: "GET", route: `/admin/env/${args.name}` });
   } catch (err) {
-    if (err instanceof ToolError && err.status === 404 && err.code === "") {
+    // Only an answer that carries the engine's own message says the variable is missing; an empty
+    // 404 is the engine without admin routes, and the generic error already says so.
+    if (err instanceof ToolError && err.status === 404 && err.code === "" && err.detail !== "") {
       throw new ToolError(`${args.name} is not set (run \`vitral env list\`)`, 404, "not_set");
     }
     throw err;
@@ -138,9 +140,12 @@ export const envSet: ToolDef<typeof setInput, EnvSetResult> = {
   safety: { mutates: true, readsData: false },
   cli: {
     command: "env set",
-    positional: ["name", "value?"],
+    positional: ["name", "value"],
     stdin: "value",
-    examples: ["vitral env set ACME_API_KEY            # reads the value from stdin", "printf %s \"$KEY\" | vitral env set ACME_API_KEY"],
+    examples: [
+      "printf %s \"$KEY\" | vitral env set ACME_API_KEY -   # - reads the value from stdin (not in ps or shell history)",
+      "vitral env set LOG_LEVEL debug",
+    ],
   },
   handler: setHandler,
   format: (r) => `set ${r.name}`,
@@ -150,7 +155,7 @@ async function removeHandler(ctx: ToolContext, args: z.output<typeof removeInput
   try {
     await ctx.api.request({ method: "DELETE", route: `/admin/env/${args.name}` });
   } catch (err) {
-    if (err instanceof ToolError && err.status === 404) {
+    if (err instanceof ToolError && err.status === 404 && err.detail !== "") {
       throw new ToolError(
         `${args.name} is not in the engine's table (a variable that comes from the container cannot be removed here)`,
         404,

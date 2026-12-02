@@ -57,8 +57,8 @@ is not on this machine is blocked; --dangerously-allow-remote-engine and
 local engine). Run vitral <command> --help for the options of one command.
 
 This is not the engine's operations CLI (vitral keys create, vitral export, ...), which
-ships in the engine image under the same name. Run this one from your project's
-node_modules/.bin (npx and bunx find it there), or as node dist/vitral.js.
+ships in the engine image under the same name. Run this one as node cli/dist/vitral.js,
+or as ./node_modules/.bin/vitral in a project that installed the packed tarball.
 `;
 
 /** Help for the project commands alone; `vitral --help` also lists the engine tools (`cli.ts`). */

@@ -135,6 +135,9 @@ export function fullUsage(): string {
   return `${USAGE_HEAD}\nEngine tools (also served by vitral mcp start):\n${commandSummary()}\n${USAGE_TAIL}`;
 }
 
+/** The value argument that means "read it from standard input" (`vitral env set NAME -`). */
+const STDIN_MARK = "-";
+
 /** The value of an input piped on stdin, without its one trailing newline; undefined if none. */
 async function readStdin(stdin: Io["stdin"]): Promise<string | undefined> {
   if (stdin === undefined || stdin.isTTY === true) return undefined;
@@ -161,11 +164,17 @@ async function toolCommand(parsed: Extract<ToolParsed, { kind: "tool" }>, io: Io
     return usage ? 2 : 1;
   };
   try {
+    // Stdin is read only when the command line asks for it with `-`: a command that waited on any
+    // stdin that is not a terminal would hang for good in a shell whose stdin is an open pipe.
     const stdinField = tool.cli.stdin;
-    if (stdinField !== undefined && input[stdinField] === undefined) {
-      const piped = await readStdin(io.stdin);
-      if (piped === undefined) throw missingStdin(tool, stdinField);
-      input[stdinField] = piped;
+    if (stdinField !== undefined) {
+      if (input[stdinField] === STDIN_MARK) {
+        const piped = await readStdin(io.stdin);
+        if (piped === undefined) throw missingStdin(tool, stdinField, true);
+        input[stdinField] = piped;
+      } else if (input[stdinField] === undefined) {
+        throw missingStdin(tool, stdinField, false);
+      }
     }
     for (const warning of startupWarnings(settings, "cli")) io.stderr.write(`vitral: warning: ${warning}\n`);
     const result = await runTool(tool, input, { settings, ...(options.transport === undefined ? {} : { transport: options.transport }) });

@@ -116,6 +116,10 @@ interface Split {
 /** Value flags of `dev`, `deploy` and `codegen`: they may precede the command, so skip their values too. */
 const LEGACY_VALUE_FLAGS = ["scenes", "generated"];
 
+/** Flags only some tool commands take (`--limit`, `-n`, ...): they go after the command word. */
+const TOOL_ONLY_FLAGS = new Set(TOOLS.flatMap((t) => Object.keys(t.cli.flags ?? {})).filter((n) => !(COMMON_VALUE_FLAGS as readonly string[]).includes(n) && !LEGACY_VALUE_FLAGS.includes(n)));
+const TOOL_ONLY_SHORTS = new Set(TOOLS.flatMap((t) => Object.values(t.cli.flags ?? {}).flatMap((s) => (s.short === undefined ? [] : [s.short]))));
+
 /**
  * Takes the command words off the front: one word, or two for a group (`env`, `keys`, `mcp`). Flags
  * may come first; the value of a flag that takes one is not mistaken for a word.
@@ -127,6 +131,12 @@ function splitCommand(argv: readonly string[]): Split {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg.startsWith("-") && arg !== "-") {
+      if (words.length === 0) {
+        const named = arg.startsWith("--") ? arg.slice(2).split("=")[0]! : arg.slice(1);
+        if (arg.startsWith("--") ? TOOL_ONLY_FLAGS.has(named) : TOOL_ONLY_SHORTS.has(named)) {
+          throw new UsageError(`${arg.split("=")[0]} goes after the command, not before it (vitral <command> ... ${arg.split("=")[0]} <value>)`);
+        }
+      }
       rest.push(arg);
       const name = arg.slice(2);
       const takesValue = [...COMMON_VALUE_FLAGS, ...LEGACY_VALUE_FLAGS].includes(name);
@@ -252,7 +262,12 @@ export function parseToolArgs(argv: readonly string[], env: Env): ToolParsed | n
   return { kind: "tool", tool, input, settings, json };
 }
 
-/** Rejects what the schema cannot take, naming the command. Used for stdin-filled fields. */
-export function missingStdin(tool: AnyTool, field: string): InputError {
-  return new InputError(`${tool.cli.command}: no ${field} given: pass it as an argument or pipe it on stdin`);
+/**
+ * The error for a stdin-filled field with nothing to use. Stdin is read only when the argument is `-`
+ * (`explicit`); without it the message says how to ask for it.
+ */
+export function missingStdin(tool: AnyTool, field: string, explicit: boolean): InputError {
+  const command = tool.cli.command;
+  if (explicit) return new InputError(`${command}: no ${field} given: stdin was empty or a terminal (pipe the ${field} into ${command} -)`);
+  return new InputError(`${command}: no ${field} given: pass it as an argument, or pass - and pipe it on stdin`);
 }

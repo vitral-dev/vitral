@@ -123,11 +123,14 @@ jobs:
           cd components/members && bun test
       # The developer CLI's engine tools (cli/src/tools: status, tables, data, query, functions, run,
       # logs, metrics, env, keys) against target/debug/vitral in push mode, on a database of its own.
-      # cli/node_modules was installed by the step above. The same file is skipped, not failed, by the
-      # `client` job's `bun test` in cli/ (no engine binary there, no VITRAL_TEST_PG).
+      # Installs cli/node_modules itself, so it does not depend on the step above. The same file is
+      # skipped, not failed, by the `client` job's `bun test` in cli/ (no engine binary there, no
+      # VITRAL_TEST_PG); VITRAL_TOOLS_IT=1 makes a missing binary or database fail here.
       - name: Developer CLI tools against the engine (bun test)
         working-directory: cli
-        run: bun test test/tools.integration.test.ts
+        env:
+          VITRAL_TOOLS_IT: "1"
+        run: bun install --frozen-lockfile && bun test test/tools.integration.test.ts
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test

@@ -14,7 +14,7 @@ name, which has its own `vitral env`; see [skills/README.md](../README.md#which-
 ```sh
 vitral env list --json                     # names, source (container / table) and last update; never values
 vitral env get ACME_API_KEY --json         # the value is MASKED: "••••" and its length
-vitral env set ACME_API_KEY --json         # the value is read from standard input
+printf %s "$ACME_API_KEY" | vitral env set ACME_API_KEY - --json   # `-` reads the value from standard input
 vitral env remove ACME_API_KEY --json      # `vitral env unset` is the same command
 ```
 
@@ -23,7 +23,7 @@ vitral env remove ACME_API_KEY --json      # `vitral env unset` is the same comm
   value set here overrides it).
 - **Set a value without putting it on the command line.** `vitral env set NAME VALUE` works, but a
   value in an argument is visible to other users of the machine and lands in shell history. Pipe it
-  instead, from where the user keeps it: `printf %s "$ACME_API_KEY" | vitral env set ACME_API_KEY`.
+  instead, from where the user keeps it, with `-` as the value: `printf %s "$ACME_API_KEY" | vitral env set ACME_API_KEY -`. Without `-` the command does not read stdin.
   Never invent, generate or look up a secret yourself: use only a value the user gave you for this.
   The command never echoes the value.
 - The engine applies a change at once, without a restart. A name starts with a letter and has only

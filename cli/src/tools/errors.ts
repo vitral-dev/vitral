@@ -11,6 +11,8 @@ export class ToolError extends Error {
     readonly status: number = 0,
     /** The engine's own error code (`unknown_table`, ...), when it sent one. */
     readonly code: string = "",
+    /** The message the engine's answer carried, scrubbed; empty when the answer had none (an unmounted route). */
+    readonly detail: string = "",
   ) {
     super(message);
   }

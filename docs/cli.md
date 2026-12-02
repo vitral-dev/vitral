@@ -48,7 +48,7 @@ agent skills ([skills/](../skills/README.md)).
 | `vitral run <function> [--args JSON]` | `POST /api/query`, `POST /api/mutation` | server key (`VITRAL_KEY`) and admin token |
 | `vitral logs [--function] [--tenant] [--level] [--since] [--limit]` | `GET /admin/logs` | admin token |
 | `vitral metrics` | `GET /metrics` | metrics token (`VITRAL_METRICS_TOKEN`) |
-| `vitral env list`, `vitral env get <name>`, `vitral env set <name> [value]`, `vitral env remove <name>` | `GET /admin/env`, `GET\|PUT\|DELETE /admin/env/{name}` | admin token |
+| `vitral env list`, `vitral env get <name>`, `vitral env set <name> <value\|->`, `vitral env remove <name>` | `GET /admin/env`, `GET\|PUT\|DELETE /admin/env/{name}` | admin token |
 | `vitral keys list` | `GET /admin/keys` | admin token |
 | `vitral mcp start` | all of the above, as MCP tools | the same |
 
@@ -61,5 +61,5 @@ Safety defaults, the same on every entry point: an engine that is not on this ma
 `localhost` or a loopback address) is blocked unless `--dangerously-allow-remote-engine`; on such an
 engine the tools that return application data (`data`, `query`, `run`, `logs`) also need
 `--allow-remote-data`; environment values are masked unless `--reveal-env-values` on a local engine;
-`--disable-tools a,b` turns tools off. Tokens, keys and environment values never appear in output.
+`--disable-tools a,b` turns tools off. Tokens, keys and environment values never appear in output (except with `--reveal-env-values` on a local engine; a value shorter than 8 characters is not scrubbed from results and errors).
 See [cli/README.md](../cli/README.md#safety).
