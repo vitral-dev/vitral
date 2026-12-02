@@ -973,14 +973,17 @@ describe("README", () => {
 
   test("states what the package is today and does not promise an install it does not have", () => {
     expect(readme).toMatch(/not published to npm/i);
-    // The one npm install it may mention is the scoped CLI as a project dev dependency.
-    const withoutCli = readme.replaceAll("npm i -D @vitral-dev/cli", "");
-    expect(withoutCli).not.toMatch(/npm (install|i|add)\b/i);
-    expect(withoutCli).not.toMatch(/@vitral-dev\/openai@|npm (install|i|add)\b[^\n`]*@vitral-dev\/openai/i);
-    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*(\s-g\b|--global)/i);
-    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*\bvitral\b(?!\/)/i);
-    expect(withoutCli).not.toMatch(/\bnpx\b/);
+    // The only npm install it may mention is the scoped CLI as a complete project-dev command.
+    const allowed = /`npm i -D @vitral-dev\/cli`/g;
+    const withoutCli = (text: string) => text.replaceAll(allowed, "");
+    expect(withoutCli(readme)).not.toMatch(/npm (install|i|add)\b/i);
+    expect(withoutCli(readme)).not.toMatch(/\bnpx\b/);
     expect(readme).not.toMatch(/\b(pnpm|yarn) (add|install)\b/);
+    // Prefix removal would let these through; the allowance is the whole backticked command.
+    expect(withoutCli("`npm i -D @vitral-dev/cli @vitral-dev/openai`")).toMatch(/npm (install|i|add)\b/i);
+    expect(withoutCli("`npm i -D @vitral-dev/cli vitral`")).toMatch(/npm (install|i|add)\b/i);
+    expect(withoutCli("`npm i -D @vitral-dev/cli -g`")).toMatch(/npm (install|i|add)\b/i);
+    expect(withoutCli("`npm i -D @vitral-dev/client`")).toMatch(/npm (install|i|add)\b/i);
   });
 
   test("documents the variable, the operations, the hook and the limits", () => {
