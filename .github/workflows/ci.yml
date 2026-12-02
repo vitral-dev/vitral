@@ -124,7 +124,8 @@ jobs:
       # The Stripe app (apps/stripe): the same CLI sources bundle it and deploy it to
       # target/debug/vitral in push mode (no call to Stripe: the key is a fake).
       - name: Stripe app (bun test)
-        run: cd apps/stripe && bun test
+        working-directory: apps/stripe
+        run: bun test
       - name: Data Browser (bun test)
         working-directory: ui/data-browser
         run: bun install --frozen-lockfile && bun test

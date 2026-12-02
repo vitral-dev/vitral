@@ -4,7 +4,10 @@
 //                                           makes the retry safe) ...
 //                                           except on the last attempt, when a bound hook gets
 //                                           `ok: false` with code `retries_exhausted` instead
+//   a 2xx that is not a Stripe object    -> no throw: `ok: false`, code `unexpected_response` (the
+//                                           engine saved the step: a retry would replay it)
 //   any other answer that is not 2xx     -> no throw: an `ok: false` outcome for the hook
+//                                           (409, "request in progress", included: reported, not retried)
 //
 // This code sets no Idempotency-Key of its own: the engine adds `<job key>:<n>` to each fetch.
 import { LAST_ATTEMPT } from "./attempts.ts";
@@ -60,7 +63,12 @@ export async function call(ctx: ActionCtx, action: string, built: Built, key: st
   const record = body !== null && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
   if (res.status >= 200 && res.status < 300) {
     if (record === null || !isNonEmptyString(record.id)) {
-      return transient(ctx, action, res.status, `Stripe answered HTTP ${res.status} with an unexpected body`);
+      // The engine saved this 2xx as a finished step: a retry would replay the same body without
+      // calling Stripe again, so retrying cannot help. Report it now.
+      return {
+        ok: false,
+        error: { status: res.status, type: "vitral_app", code: "unexpected_response", message: `Stripe answered HTTP ${res.status} with an unexpected body` },
+      };
     }
     return { ok: true, result: record };
   }

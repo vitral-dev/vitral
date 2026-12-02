@@ -23,6 +23,8 @@ export function metadataFields(metadata: Record<string, string> | undefined): [s
   if (metadata === undefined) return out;
   for (const key of Object.keys(metadata)) {
     if (key === "") return local("invalid_args", "metadata keys must not be empty");
+    // Stripe does not allow brackets in metadata keys, and they are its nesting syntax in a form.
+    if (key.includes("[") || key.includes("]")) return local("invalid_args", "metadata keys must not contain [ or ]");
     const value = metadata[key];
     if (typeof value !== "string") return local("invalid_args", "metadata values must be strings");
     out.push([fieldPath("metadata", key), value]);

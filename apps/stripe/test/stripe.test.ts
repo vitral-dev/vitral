@@ -115,6 +115,8 @@ interface Loaded {
   mutations: Map<string, Definition>;
   /** The `process.env` the handlers see; tests set and unset variables in it. */
   env: Record<string, string | undefined>;
+  /** What the code wrote with `console.error` (the function logs). */
+  logs: string[];
 }
 
 /** Bundles server.ts like the CLI does for a unit, and runs the bundle with stub globals. */
@@ -123,14 +125,17 @@ async function load(options: Record<string, unknown> = {}): Promise<Loaded> {
   const actions = new Map<string, Definition>();
   const mutations = new Map<string, Definition>();
   const env: Record<string, string | undefined> = {};
-  const evaluate = new Function("internalAction", "internalMutation", "v", "process", bundle.js);
+  const logs: string[] = [];
+  const console = { error: (...data: unknown[]) => logs.push(data.map(String).join(" ")) };
+  const evaluate = new Function("internalAction", "internalMutation", "v", "process", "console", bundle.js);
   evaluate(
     (name: string, def: Definition) => actions.set(name, def),
     (name: string, def: Definition) => mutations.set(name, def),
     V,
     { env },
+    console,
   );
-  return { actions, mutations, env };
+  return { actions, mutations, env, logs };
 }
 
 interface Sent {
@@ -254,6 +259,7 @@ describe("server.ts as the CLI bundles it", () => {
       "customer",
       "customerEmail",
       "clientReferenceId",
+      "currency",
       "metadata",
     ]);
     expect(Object.keys(mutations.get("stripe:verifyWebhook")!.args)).toEqual(["payload", "signature", "toleranceSecs"]);
@@ -313,11 +319,23 @@ describe("stripe:createCustomer", () => {
     expect(hookCalls[0]!.args.result).toEqual({ id: "cus_9", email: null });
   });
 
-  test("a metadata key cannot add nested fields to the request", async () => {
+  test("a metadata key with brackets is refused locally, so it cannot add nested fields", async () => {
     const { handler } = await setup();
+    for (const key of ["a]&email[b", "a[b", "a]", "[", "x[y]"]) {
+      const { ctx, sent, hookCalls } = actionCtx();
+      expect(await handler(ctx, { requestId: "r", metadata: { [key]: "x" } })).toEqual({ ok: false });
+      expect(sent).toEqual([]);
+      expect(hookCalls[0]!.args.error).toEqual({
+        status: 0,
+        type: "vitral_app",
+        code: "invalid_args",
+        message: "metadata keys must not contain [ or ]",
+      });
+    }
+    // Other special characters are escaped, not refused.
     const { ctx, sent } = actionCtx({ status: 200, body: { id: "cus_1" } });
-    await handler(ctx, { requestId: "r", metadata: { "a]&email[b": "x" } });
-    expect(sent[0]!.body).toBe("metadata[a%5D%26email%5Bb]=x");
+    await handler(ctx, { requestId: "r", metadata: { "a&b=c": "x" } });
+    expect(sent[0]!.body).toBe("metadata[a%26b%3Dc]=x");
   });
 
   test("with no hook bound the action still runs and reports nothing", async () => {
@@ -402,12 +420,23 @@ describe("stripe:createCustomer", () => {
     expect(hookCalls).toEqual([]);
   });
 
-  test("a 2xx that is not a Stripe object throws", async () => {
+  test("a 2xx that is not a Stripe object is reported at once, not retried", async () => {
     const { handler } = await setup();
     for (const answer of [{ status: 200, raw: "not json" }, { status: 200, body: { object: "customer" } }, { status: 200, body: [] }] as Canned[]) {
+      // The engine saves a 2xx as a finished step: a retry would replay the same body.
       const { ctx, hookCalls } = actionCtx(answer);
-      await expect(handler(ctx, { requestId: "r" })).rejects.toThrow("unexpected body");
-      expect(hookCalls).toEqual([]);
+      expect(await handler(ctx, { requestId: "r" })).toEqual({ ok: false });
+      expect(hookCalls).toEqual([
+        {
+          name: HOOK,
+          args: {
+            requestId: "r",
+            operation: "createCustomer",
+            ok: false,
+            error: { status: 200, type: "vitral_app", code: "unexpected_response", message: "Stripe answered HTTP 200 with an unexpected body" },
+          },
+        },
+      ]);
     }
   });
 
@@ -522,11 +551,11 @@ describe("stripe:createCheckoutSession", () => {
     );
   });
 
-  test("setup mode needs no line items; an unset url is null", async () => {
+  test("setup mode needs a currency and no line items; an unset url is null", async () => {
     const { handler } = await setup();
     const { ctx, sent, hookCalls } = actionCtx({ status: 200, body: { id: "cs_2", mode: "setup" } });
-    await handler(ctx, { requestId: "r", mode: "setup", successUrl: "https://example.com/ok", customer: "cus_1" });
-    expect(sent[0]!.body).toBe("mode=setup&success_url=https%3A%2F%2Fexample.com%2Fok&customer=cus_1");
+    await handler(ctx, { requestId: "r", mode: "setup", successUrl: "https://example.com/ok", customer: "cus_1", currency: "usd" });
+    expect(sent[0]!.body).toBe("mode=setup&success_url=https%3A%2F%2Fexample.com%2Fok&customer=cus_1&currency=usd");
     expect(hookCalls[0]!.args.result).toEqual({ id: "cs_2", url: null, mode: "setup" });
   });
 
@@ -538,6 +567,10 @@ describe("stripe:createCheckoutSession", () => {
       ["lineItems is required", { lineItems: [] }],
       ["lineItems is required", { mode: "subscription", lineItems: undefined }],
       ["customer and customerEmail", { customer: "cus_1", customerEmail: "a@b.co" }],
+      ['currency is required when mode is "setup"', { mode: "setup", lineItems: undefined }],
+      ['currency is required when mode is "setup"', { mode: "setup", currency: undefined }],
+      ["currency must not be empty", { currency: "" }],
+      ["metadata keys must not contain", { metadata: { "a[b]": "x" } }],
       ["successUrl must not be empty", { successUrl: "" }],
       ["cancel_url must not be empty", { cancelUrl: "" }],
       ["customer must not be empty", { customer: "" }],
@@ -594,6 +627,7 @@ describe("stripe:createCheckoutSession", () => {
       requestId: "r",
       mode: "setup",
       successUrl: "https://example.com/ok",
+      currency: "usd",
     });
     expect(sent).toEqual([]);
     expect((hookCalls[0]!.args.error as { code: string }).code).toBe("missing_api_key");
@@ -794,17 +828,19 @@ describe("the last attempt of a job", () => {
     expectNoSecret(hookCalls);
   });
 
-  test("on the last attempt a 2xx with an unexpected body is reported with its status", async () => {
+  test("a 2xx with an unexpected body is unexpected_response on every attempt, never retries_exhausted", async () => {
     const { customer } = await setup();
-    const { ctx, hookCalls } = actionCtx({ status: 200, raw: "not json" });
-    ctx.attempt = LAST_ATTEMPT;
-    await customer(ctx, { requestId: "r" });
-    expect(hookCalls[0]!.args.error).toEqual({
-      status: 200,
-      type: "vitral_app",
-      code: "retries_exhausted",
-      message: "Stripe answered HTTP 200 with an unexpected body",
-    });
+    for (const attempt of [0, LAST_ATTEMPT]) {
+      const { ctx, hookCalls } = actionCtx({ status: 200, raw: "not json" });
+      ctx.attempt = attempt;
+      await customer(ctx, { requestId: "r" });
+      expect(hookCalls[0]!.args.error).toEqual({
+        status: 200,
+        type: "vitral_app",
+        code: "unexpected_response",
+        message: "Stripe answered HTTP 200 with an unexpected body",
+      });
+    }
   });
 
   test("with no hook bound the last attempt throws too, so the job ends failed", async () => {
@@ -830,5 +866,155 @@ describe("the last attempt of a job", () => {
     fine.ctx.attempt = LAST_ATTEMPT;
     expect(await customer(fine.ctx, { requestId: "r" })).toEqual({ ok: true });
     expect(fine.hookCalls[0]!.args.ok).toBe(true);
+  });
+});
+
+describe("with no hook bound, a failure leaves a trace in the function logs", () => {
+  test("a missing key, a bad argument and a Stripe 4xx are logged, without the key", async () => {
+    const loaded = await load({});
+    const handler = loaded.actions.get("stripe:createCustomer")!.handler;
+    // No key.
+    const none = actionCtx();
+    expect(await handler(none.ctx, { requestId: "r" })).toEqual({ ok: false });
+    expect(none.sent).toEqual([]);
+    expect(loaded.logs).toEqual(["stripe:createCustomer: missing_api_key: STRIPE_SECRET_KEY is not set"]);
+    // A bad argument.
+    loaded.env.STRIPE_SECRET_KEY = KEY;
+    await handler(actionCtx().ctx, { requestId: "r", email: "" });
+    expect(loaded.logs[1]).toBe("stripe:createCustomer: invalid_args: email must not be empty");
+    // A 4xx whose message echoes the key.
+    const rejected = actionCtx({ status: 401, body: { error: { type: "invalid_request_error", message: `Invalid API Key provided: ${KEY}` } } });
+    await handler(rejected.ctx, { requestId: "r" });
+    expect(loaded.logs[2]).toBe("stripe:createCustomer: HTTP 401: Invalid API Key provided: [redacted]");
+    expectNoSecret(loaded.logs);
+    // A success logs nothing.
+    await handler(actionCtx({ status: 200, body: { id: "cus_1" } }).ctx, { requestId: "r" });
+    expect(loaded.logs).toHaveLength(3);
+  });
+
+  test("with a hook bound nothing is logged: the hook is told", async () => {
+    const loaded = await load({ hooks: { onResult: HOOK } });
+    await loaded.actions.get("stripe:createCustomer")!.handler(actionCtx().ctx, { requestId: "r" });
+    expect(loaded.logs).toEqual([]);
+  });
+});
+
+describe("optional arguments that arrive as null mean 'not given'", () => {
+  async function setup() {
+    const loaded = await load({ hooks: { onResult: HOOK } });
+    loaded.env.STRIPE_SECRET_KEY = KEY;
+    loaded.env.STRIPE_WEBHOOK_SECRET = WEBHOOK_SECRET;
+    return {
+      customer: loaded.actions.get("stripe:createCustomer")!.handler,
+      checkout: loaded.actions.get("stripe:createCheckoutSession")!.handler,
+      verify: loaded.mutations.get("stripe:verifyWebhook")!.handler,
+    };
+  }
+  const base = { requestId: "r", mode: "payment", successUrl: "https://example.com/ok", lineItems: [{ price: "price_1", quantity: 1 }] };
+  const allNull = { cancelUrl: null, customer: null, customerEmail: null, clientReferenceId: null, currency: null, metadata: null };
+
+  function expectNoNullText(body: string | undefined): void {
+    expect(body).toBeDefined();
+    expect(body!).not.toMatch(/null/);
+    expect(body!).not.toMatch(/undefined/);
+  }
+
+  test("createCustomer with every optional field null creates an empty customer", async () => {
+    const { customer } = await setup();
+    const { ctx, sent, hookCalls } = actionCtx({ status: 200, body: { id: "cus_1", email: null } });
+    expect(await customer(ctx, { requestId: "r", email: null, name: null, description: null, metadata: null })).toEqual({ ok: true });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.body).toBe("");
+    expect(hookCalls[0]!.args.ok).toBe(true);
+  });
+
+  test("createCustomer sends the fields that are given and none of the null ones", async () => {
+    const { customer } = await setup();
+    const { ctx, sent } = actionCtx({ status: 200, body: { id: "cus_1" } });
+    await customer(ctx, { requestId: "r", email: "ada@example.com", name: null, description: null, metadata: { order: "42" } });
+    expect(sent[0]!.body).toBe("email=ada%40example.com&metadata[order]=42");
+    expectNoNullText(sent[0]!.body);
+  });
+
+  test("createCheckoutSession with every optional field null sends only the required ones", async () => {
+    const { checkout } = await setup();
+    const { ctx, sent, hookCalls } = actionCtx({ status: 200, body: { id: "cs_1", url: "https://checkout.stripe.com/c/pay/cs_1", mode: "payment" } });
+    expect(await checkout(ctx, { ...base, ...allNull })).toEqual({ ok: true });
+    expect(sent[0]!.body).toBe(
+      "mode=payment&success_url=https%3A%2F%2Fexample.com%2Fok&line_items[0][price]=price_1&line_items[0][quantity]=1",
+    );
+    expectNoNullText(sent[0]!.body);
+    expect(hookCalls[0]!.args.ok).toBe(true);
+  });
+
+  test("customer null with customerEmail given is accepted, and the other way round", async () => {
+    const { checkout } = await setup();
+    const a = actionCtx({ status: 200, body: { id: "cs_1" } });
+    expect(await checkout(a.ctx, { ...base, customer: null, customerEmail: "ada@example.com" })).toEqual({ ok: true });
+    expect(a.sent[0]!.body).toContain("customer_email=ada%40example.com");
+    expect(a.sent[0]!.body).not.toMatch(/(^|&)customer=/);
+    const b = actionCtx({ status: 200, body: { id: "cs_1" } });
+    expect(await checkout(b.ctx, { ...base, customer: "cus_1", customerEmail: null })).toEqual({ ok: true });
+    expect(b.sent[0]!.body).toContain("customer=cus_1");
+    expect(b.sent[0]!.body).not.toContain("customer_email");
+    // Both really given is still refused.
+    const c = actionCtx();
+    expect(await checkout(c.ctx, { ...base, customer: "cus_1", customerEmail: "a@b.co" })).toEqual({ ok: false });
+    expect(c.sent).toEqual([]);
+  });
+
+  test("lineItems null counts as absent: required unless setup", async () => {
+    const { checkout } = await setup();
+    const payment = actionCtx();
+    expect(await checkout(payment.ctx, { ...base, lineItems: null })).toEqual({ ok: false });
+    expect(payment.sent).toEqual([]);
+    expect((payment.hookCalls[0]!.args.error as { code: string; message: string }).message).toContain("lineItems is required");
+    const setupSession = actionCtx({ status: 200, body: { id: "cs_2", mode: "setup" } });
+    expect(await checkout(setupSession.ctx, { requestId: "r", mode: "setup", successUrl: "https://example.com/ok", lineItems: null, currency: "usd" })).toEqual({ ok: true });
+    expect(setupSession.sent[0]!.body).toBe("mode=setup&success_url=https%3A%2F%2Fexample.com%2Fok&currency=usd");
+  });
+
+  test("currency null in setup mode is refused without a request", async () => {
+    const { checkout } = await setup();
+    const { ctx, sent, hookCalls } = actionCtx();
+    expect(await checkout(ctx, { requestId: "r", mode: "setup", successUrl: "https://example.com/ok", currency: null })).toEqual({ ok: false });
+    expect(sent).toEqual([]);
+    expect((hookCalls[0]!.args.error as { code: string; message: string }).message).toContain("currency is required");
+  });
+
+  test("a null inside metadata or lineItems is reported, not thrown or sent", async () => {
+    const { customer, checkout } = await setup();
+    const a = actionCtx();
+    expect(await customer(a.ctx, { requestId: "r", metadata: { order: null } })).toEqual({ ok: false });
+    expect(a.sent).toEqual([]);
+    expect((a.hookCalls[0]!.args.error as { code: string }).code).toBe("invalid_args");
+    // An item that is null breaks the shape the validators promise: still reported, never retried.
+    const b = actionCtx();
+    expect(await checkout(b.ctx, { ...base, lineItems: [null] })).toEqual({ ok: false });
+    expect(b.sent).toEqual([]);
+    expect(b.hookCalls[0]!.args.error).toEqual({
+      status: 0,
+      type: "vitral_app",
+      code: "invalid_args",
+      message: "the arguments could not be read",
+    });
+  });
+
+  test("line items are refused in setup mode", async () => {
+    const { checkout } = await setup();
+    const { ctx, sent, hookCalls } = actionCtx();
+    expect(await checkout(ctx, { requestId: "r", mode: "setup", successUrl: "https://example.com/ok", currency: "usd", lineItems: [{ price: "price_1", quantity: 1 }] })).toEqual({ ok: false });
+    expect(sent).toEqual([]);
+    expect((hookCalls[0]!.args.error as { message: string }).message).toBe('lineItems is not allowed when mode is "setup"');
+  });
+
+  test("verifyWebhook with toleranceSecs null uses the default", async () => {
+    const { verify } = await setup();
+    const nowSecs = 1_800_000_000;
+    const ctx = { crypto: nodeCrypto(), now: () => nowSecs * 1000 };
+    const body = JSON.stringify({ id: "evt_1", type: "x" });
+    const sig = (t: number) => `t=${t},v1=${createHmac("sha256", WEBHOOK_SECRET).update(`${t}.${body}`, "utf8").digest("hex")}`;
+    expect(await verify(ctx, { payload: body, signature: sig(nowSecs - 299), toleranceSecs: null })).toMatchObject({ ok: true });
+    expect(await verify(ctx, { payload: body, signature: sig(nowSecs - 301), toleranceSecs: null })).toMatchObject({ ok: false, error: { code: "outside_tolerance" } });
   });
 });

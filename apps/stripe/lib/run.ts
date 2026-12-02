@@ -12,7 +12,11 @@ import { onResult } from "./options.ts";
  * retries, replaying the saved fetch step.
  */
 async function report(ctx: ActionCtx, requestId: string, action: string, outcome: Outcome): Promise<void> {
-  if (onResult === null) return;
+  if (onResult === null) {
+    // Nobody to tell: leave a trace in the function logs. Messages are scrubbed and name no key.
+    if (!outcome.ok) console.error(`stripe:${action}: ${outcome.error.code ?? `HTTP ${outcome.error.status}`}: ${outcome.error.message}`);
+    return;
+  }
   const payload: Record<string, unknown> = { requestId, operation: action, ok: outcome.ok };
   if (outcome.ok) payload.result = outcome.result;
   else payload.error = outcome.error;
@@ -32,7 +36,13 @@ export async function runAction(
   pick: (response: Record<string, unknown>) => Record<string, unknown>,
 ): Promise<{ ok: boolean }> {
   let outcome: Outcome;
-  const built = build();
+  let built: Built | StripeFailure;
+  try {
+    built = build();
+  } catch {
+    // An argument of a shape the validators let through: a retry cannot fix it, so tell the app.
+    built = local("invalid_args", "the arguments could not be read");
+  }
   if (isFailure(built)) {
     outcome = { ok: false, error: built };
   } else {

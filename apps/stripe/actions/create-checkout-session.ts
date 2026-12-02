@@ -1,4 +1,5 @@
 // stripe:createCheckoutSession -> POST /v1/checkout/sessions. Result: { id, url, mode }.
+import { dropNulls } from "../lib/args.ts";
 import { isFailure, local } from "../lib/failure.ts";
 import { fieldPath, metadataFields } from "../lib/form.ts";
 import { runAction } from "../lib/run.ts";
@@ -13,10 +14,12 @@ internalAction("stripe:createCheckoutSession", {
     customer: v.optional(v.string()),
     customerEmail: v.optional(v.string()),
     clientReferenceId: v.optional(v.string()),
+    currency: v.optional(v.string()),
     metadata: v.optional(v.record(v.string())),
   },
-  handler: async (ctx, args) =>
-    runAction(
+  handler: async (ctx, given) => {
+    const args = dropNulls(given); // `null` means "not given"
+    return runAction(
       ctx,
       "createCheckoutSession",
       args.requestId,
@@ -34,15 +37,24 @@ internalAction("stripe:createCheckoutSession", {
           ["customer", args.customer],
           ["customer_email", args.customerEmail],
           ["client_reference_id", args.clientReferenceId],
+          ["currency", args.currency],
         ];
         for (const [name, value] of optional) {
           if (value === undefined) continue;
           if (value === "") return local("invalid_args", `${name} must not be empty`);
           form.push([name, value]);
         }
+        // Stripe requires `currency` in setup mode unless allowed_payment_method_types is set, which
+        // this action does not expose: without it every setup session would be a 400.
+        if (args.mode === "setup" && args.currency === undefined) {
+          return local("invalid_args", 'currency is required when mode is "setup"');
+        }
         const items = args.lineItems;
         if (items === undefined || items.length === 0) {
           if (args.mode !== "setup") return local("invalid_args", `lineItems is required when mode is "${args.mode}"`);
+        } else if (args.mode === "setup") {
+          // A setup session collects a payment method: Stripe takes no line items in this mode.
+          return local("invalid_args", 'lineItems is not allowed when mode is "setup"');
         } else {
           for (const [i, item] of items.entries()) {
             if (item.price === "") return local("invalid_args", `lineItems[${i}].price must not be empty`);
@@ -63,5 +75,6 @@ internalAction("stripe:createCheckoutSession", {
         url: typeof session.url === "string" ? session.url : null,
         mode: typeof session.mode === "string" ? session.mode : null,
       }),
-    ),
+    );
+  },
 });

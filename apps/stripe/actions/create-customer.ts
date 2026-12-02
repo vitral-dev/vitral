@@ -1,4 +1,5 @@
 // stripe:createCustomer -> POST /v1/customers. Result: { id, email }.
+import { dropNulls } from "../lib/args.ts";
 import { isFailure, local } from "../lib/failure.ts";
 import { metadataFields } from "../lib/form.ts";
 import { runAction } from "../lib/run.ts";
@@ -11,8 +12,9 @@ internalAction("stripe:createCustomer", {
     description: v.optional(v.string()),
     metadata: v.optional(v.record(v.string())),
   },
-  handler: async (ctx, args) =>
-    runAction(
+  handler: async (ctx, given) => {
+    const args = dropNulls(given); // `null` means "not given"
+    return runAction(
       ctx,
       "createCustomer",
       args.requestId,
@@ -30,5 +32,6 @@ internalAction("stripe:createCustomer", {
         return { path: "/v1/customers", form };
       },
       (customer) => ({ id: customer.id, email: typeof customer.email === "string" ? customer.email : null }),
-    ),
+    );
+  },
 });

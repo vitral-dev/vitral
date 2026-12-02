@@ -75,7 +75,9 @@ printf %s "$STRIPE_WEBHOOK_SECRET" | vitral env set STRIPE_WEBHOOK_SECRET
 if it is unset later, the next start boots with no functions at all, your project's included. For a
 payment key that is too sharp: a preview environment or a fresh checkout would not deploy.
 Instead, an action that finds no key reports `ok: false` with code `missing_api_key` to your hook
-(no request is made, nothing retries), and `verifyWebhook` answers `missing_secret`.
+(no request is made, nothing retries), and `verifyWebhook` answers `missing_secret`. With no hook
+bound, the failure is written to the function logs instead (`stripe:<action>: missing_api_key: …`,
+never the key), so it is not silent.
 `GET /admin/components` shows `set: true | false` for each variable, so a missing one is easy to
 spot.
 
@@ -103,6 +105,8 @@ internalMutation("billing:onStripeResult", {
   - From Stripe (a 4xx): `status` is the HTTP status, and `type`, `code`, `message` and `param`
     are the fields of Stripe's `error` object. A body that is not a Stripe error gives
     `{ status, message: "Stripe answered HTTP <status>" }`.
+  - `code: "unexpected_response"` (type `"vitral_app"`): Stripe answered 2xx with something that is
+    not an object with an `id`; `status` is that HTTP status. It is reported at once, not retried.
   - `code: "retries_exhausted"` (type `"vitral_app"`): every attempt failed with a transient error
     (network, 429, 5xx); `status` is the last HTTP status, `0` for a network error. See
     [Retries and idempotency](#retries-and-idempotency).
@@ -115,7 +119,10 @@ internalMutation("billing:onStripeResult", {
 If your hook throws, the action throws and the job retries (the Stripe call is replayed from its
 saved step, not made again).
 
-## Operations
+## Actions reference
+
+An optional argument that is `null` counts as not given, exactly like an absent one (the engine
+lets `v.optional` fields be `null`), so it is never sent to Stripe.
 
 Every action takes `requestId: v.string()`: a value of your choosing (an id of your own
 document works well) that comes back unchanged in the hook, so you can tell which request ended.
@@ -129,7 +136,7 @@ document works well) that comes back unchanged in the hook, so you can tell whic
 | `metadata` | `Record<string, string>?` | `metadata[<key>]` |
 
 `POST /v1/customers`. Result: `{ id, email }` (`email` is `null` if the customer has none). An
-empty string for `email`, `name` or `description`, or an empty metadata key, is `invalid_args`.
+empty string for `email`, `name` or `description`, or a metadata key that is empty or contains `[` or `]` (Stripe's nesting syntax), is `invalid_args`.
 With no field at all it still creates an empty customer, as Stripe does.
 
 ### `stripe:createCheckoutSession`
@@ -144,12 +151,17 @@ With no field at all it still creates an empty customer, as Stripe does.
 | `customer` | `string?` | `customer` |
 | `customerEmail` | `string?` | `customer_email` |
 | `clientReferenceId` | `string?` | `client_reference_id` |
+| `currency` | `string?` | `currency` (required when `mode` is `"setup"`) |
 | `metadata` | `Record<string, string>?` | `metadata[<key>]` |
 
 `POST /v1/checkout/sessions`. Result: `{ id, url, mode }` (`url` is `null` when Stripe returns
 none). Checked before any request, each failure being `invalid_args`:
 
-- `lineItems` is required (and not empty) unless `mode` is `"setup"`;
+- `lineItems` is required (and not empty) unless `mode` is `"setup"`, and not allowed when it is
+  (a setup session collects a payment method; Stripe takes no line items there);
+- `currency` is required when `mode` is `"setup"` (Stripe requires it there unless
+  `allowed_payment_method_types` is set, which this action does not expose; give a lowercase ISO
+  code such as `"usd"`). In the other modes leave it out: the price decides the currency;
 - `customer` and `customerEmail` cannot both be set;
 - every `price` is not empty and every `quantity` is a whole number of at least 1;
 - `successUrl` and the other optional strings are not empty when given.
@@ -296,9 +308,9 @@ internalMutation("billing:recordStripeEvent", {
   args: { eventId: v.string(), type: v.string(), object: v.any() },
   handler: async (ctx, args) => {
     // Stripe may deliver an event twice: the event id is the key.
-    if ((await ctx.db.get("stripe_events", args.eventId)) !== null) return null;
+    if ((await ctx.db.get("billing_events", args.eventId)) !== null) return null;
     const metadata = (args.object.metadata ?? {}) as Record<string, string>;
-    await ctx.db.insert("stripe_events", { id: args.eventId, tenantId: metadata.tenantId ?? "unknown", type: args.type });
+    await ctx.db.insert("billing_events", { id: args.eventId, tenantId: metadata.tenantId ?? "unknown", type: args.type });
     if (args.type === "checkout.session.completed" && metadata.orderId !== undefined) {
       // mark the order paid here
     }
@@ -320,8 +332,8 @@ again.
 |---|---|
 | 2xx | reports `ok: true` |
 | network failure, HTTP 429, HTTP 5xx | **throws**: the job retries with backoff (4 attempts in all); on the **last** attempt it reports `ok: false` with `code: "retries_exhausted"` instead (see below) |
-| any other status, 4xx included (a retry cannot fix it) | reports `ok: false`; does not throw |
-| a 2xx whose body is not a Stripe object | the same as a network failure: throws, and `retries_exhausted` on the last attempt |
+| any other status, 4xx included (a retry cannot fix it) | reports `ok: false`; does not throw. A **409** (Stripe's "a request with this idempotency key is still in progress") is reported like any other 4xx, not retried |
+| a 2xx whose body is not a Stripe object | reports `ok: false` with `code: "unexpected_response"` at once: the engine saved that step as finished, so a retry would only replay the same body |
 | no key, or a bad argument | reports `ok: false` (`status: 0`); does not throw |
 
 - **Stripe is told to deduplicate.** The Stripe app sets no `Idempotency-Key`; the engine adds
