@@ -34,10 +34,12 @@ cd scripts/sdk && bun install --frozen-lockfile && bun build.ts   # only build e
 - The CLI is an executable, not a library, so it does not go through `build.ts`: `pack.sh` runs
   `cli/build.ts` (`bun install --frozen-lockfile && bun run build`, one `dist/vitral.js` for Node 22+),
   packs it, checks the tarball holds `dist/vitral.js`, `LICENSE` and no sources or tests, and
-  installs it alone (with its pinned `esbuild` dependency) into a second fresh project. There it runs
-  `vitral --help`, `vitral --version` (`0.0.0`) and `vitral codegen` over a two-file scene against a
-  port where nothing listens: the bundle must build and the run must stop at "cannot reach the
-  engine". No engine and no Postgres are started.
+  installs it alone (with its pinned `esbuild`, MCP SDK and `zod` dependencies) into a second fresh
+  project. There it runs `vitral --help`, `vitral --version` (`0.0.0`) and `vitral codegen` over a
+  two-file scene against a port where nothing listens: the bundle must build and the run must stop
+  at "cannot reach the engine". It also runs `vitral status --json` against that port (it reports
+  the engine as unreachable) and `vitral mcp start`, which must answer the MCP handshake on stdio
+  and list its tools. No engine and no Postgres are started.
 - The members component is not built by `build.ts` either: `pack.sh` runs
   `components/members/build.ts`, which generates `server.ts` as a byte-for-byte copy of
   `scenes/members.ts`. It packs the component, checks the tarball holds exactly `component.js`,

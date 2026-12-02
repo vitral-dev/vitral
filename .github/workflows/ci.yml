@@ -125,6 +125,21 @@ jobs:
         run: |
           (cd cli && bun install --frozen-lockfile)
           cd components/members && bun test
+      # The developer CLI's engine tools (cli/src/tools: status, tables, data, query, functions, run,
+      # logs, metrics, env, keys) against target/debug/vitral in push mode, on a database of its own.
+      # Installs cli/node_modules itself, so it does not depend on the step above. The same file is
+      # skipped, not failed, by the `client` job's `bun test` in cli/ (no engine binary there, no
+      # VITRAL_TEST_PG); VITRAL_TOOLS_IT=1 makes a missing binary or database fail here.
+      - name: Developer CLI tools against the engine (bun test)
+        working-directory: cli
+        env:
+          VITRAL_TOOLS_IT: "1"
+        run: bun install --frozen-lockfile && bun test test/tools.integration.test.ts
+      # The Stripe app (apps/stripe): the same CLI sources bundle it and deploy it to
+      # target/debug/vitral in push mode (no call to Stripe: the key is a fake).
+      - name: Stripe app (bun test)
+        working-directory: apps/stripe
+        run: bun test
       # The OpenAI app (apps/openai): installed and deployed the same way, with a fake
       # OPENAI_API_KEY in the engine's environment; no action runs, so nothing leaves the runner.
       - name: OpenAI app (bun test)
@@ -171,6 +186,8 @@ jobs:
         run: bun test scripts/dev-identity.test.ts
       # The developer CLI (cli/, `vitral dev|deploy|codegen`): bundling, access lint, the deploy
       # queue and the HTTP client, against fake engines (no engine, no Postgres), then strict tsc.
+      # That includes the engine tools and the MCP server (cli/test/tools*.test.ts, mcp.test.ts, parity.test.ts)
+      # on a fake engine; tools.integration.test.ts needs the engine binary and skips itself here.
       - name: Developer CLI (bun test, tsc)
         working-directory: cli
         run: |
@@ -188,6 +205,14 @@ jobs:
       - name: Orgs component (tsc)
         working-directory: client/orgs
         run: bunx -p typescript@5.9.3 tsc -p tsconfig.component.json
+      # The Stripe app without an engine: its actions (server.ts and actions/) driven with a fake
+      # ctx and fake keys (no network), then its types and its server code under tsc.
+      - name: Stripe app (unit tests, tsc)
+        working-directory: apps/stripe
+        run: |
+          bun test test/stripe.test.ts
+          bunx -p typescript@5.9.3 tsc -p tsconfig.json
+          bunx -p typescript@5.9.3 tsc -p tsconfig.server.json
       # The OpenAI app without an engine: its server code is bundled by the CLI's bundler and
       # driven with a mocked fetch (no network, no key), then its types: the package's
       # (tsconfig.json) and the actions, lib/ and README example against scenes/vitral.d.ts.

@@ -19,3 +19,5 @@
 - End-user auth can use the built-in native auth or an OIDC provider (Clerk, Auth0, …): the engine
   verifies the JWT and functions read `ctx.auth.getUserIdentity()`. `tenantId` in the arguments is
   not access control.
+- **Planned:** Pick up external SQL writes automatically (Postgres logical replication / change stream),
+  so existing import jobs that write tables with raw SQL show up in live queries without a later mutation.

@@ -53,7 +53,7 @@ COPY --chown=vitral:vitral scenes/ /app/scenes/
 
 ```dockerfile
 # Or on top of the published image, pinned by digest (verify it first, see docs/self-host.md):
-FROM ghcr.io/vitral-dev/vitral@sha256:<digest>
+FROM ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151
 COPY --chown=vitral:vitral scenes/ /app/scenes/
 ```
 
@@ -69,7 +69,7 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ```
 
 This builds the image from the root `Dockerfile` (to use the published image instead, set
-`VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:<digest>` and start with `--no-build`; see
+`VITRAL_IMAGE=ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151` and start with `--no-build`; see
 [Run the published image](../self-host.md#run-the-published-image)) and starts Postgres 17 with pgvector
 (`max_connections=300`) and the engine with the scenes from `./scenes`, publishing port 8787 on
 `127.0.0.1` only: put a TLS proxy in front (tokens and keys travel over it). On first database

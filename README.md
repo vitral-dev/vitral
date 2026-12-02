@@ -64,7 +64,8 @@ cd cli && bun install --frozen-lockfile && bun run build
 ```
 
 `vitral deploy` pushes once; `vitral codegen` is a dry run that writes types without applying the
-bundle. See [cli/README.md](cli/README.md).
+bundle. See [cli/README.md](cli/README.md). The same CLI inspects a running engine (`vitral status`,
+`tables`, `data`, `functions`, `logs`, `env`) and serves those tools as an MCP server (`vitral mcp start`).
 
 Without Rust on the host, `docker-compose.dev.yml` builds the engine from this repository and runs it
 with its Postgres, on 127.0.0.1 only. There is no published engine image yet, so there is nothing to
@@ -78,8 +79,8 @@ Each release publishes a signed engine image (linux/amd64 only for now) to GitHu
 
 ```bash
 docker pull ghcr.io/vitral-dev/vitral:0.1.0
-docker pull ghcr.io/vitral-dev/vitral@sha256:<digest>   # pin the digest in production
-cosign verify ghcr.io/vitral-dev/vitral@sha256:<digest> \
+docker pull ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151   # pin the digest in production
+cosign verify ghcr.io/vitral-dev/vitral@sha256:9d85f29cb6f45bafe5c7e548a2db0a9bdbd2c467a661e3442b9163f8f7312151 \
   --certificate-identity-regexp '^https://github\.com/vitral-dev/vitral/\.github/workflows/publish-image\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -100,6 +101,18 @@ flowchart LR
   PG -->|data changes| Vitral
   Vitral -->|re-run query and push| App
 ```
+
+Live queries re-run only when a Vitral mutation commits. A worker or import job that writes
+directly to your tables with raw SQL will not show up for subscribed clients until a later
+mutation. To have those writes appear live, call a mutation over the HTTP API:
+
+```bash
+curl -s https://api.example.com/api/mutation \
+  -H "Authorization: Bearer $VITRAL_KEY" -H "Content-Type: application/json" \
+  -d '{"path":"addTask","args":{"tenantId":"t1","title":"Imported task"},"format":"json"}'
+```
+
+The full request form is in [HTTP API](docs/architecture.md#http-api).
 
 ## Compared to Postgres, Redis and Socket.io
 
@@ -125,7 +138,7 @@ In this repo:
 - [docs/cli.md](docs/cli.md): the engine's operations CLI (`vitral keys`, `vitral logs`, …)
 - [cli/README.md](cli/README.md): the developer CLI (`vitral dev`, `vitral deploy`, `vitral codegen`)
   and installable components (`vitral.config.ts`; [members](components/members/README.md)) and apps
-  ([OpenAI](apps/openai/README.md))
+  ([Stripe](apps/stripe/README.md), [OpenAI](apps/openai/README.md))
 - [docs/roadmap.md](docs/roadmap.md): what is not there yet
 
 ## Community
@@ -145,7 +158,6 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 The engine, `ui/data-browser`, and `ui/console-core` are licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
 The client packages (`client/`, `client/auth/`, `client/orgs/`, `ui/auth-ui/`, `cli/`), the members
-component (`components/members/`), the OpenAI app (`apps/openai/`), and the copy-in typings and
-templates under `scenes/` and `templates/` are licensed under the MIT License (see each folder's
-`LICENSE` and [NOTICE](NOTICE)).
+component (`components/members/`), the Stripe and OpenAI apps (`apps/stripe/`, `apps/openai/`), and the copy-in typings and
+templates under `scenes/` and `templates/` are licensed under the MIT License (see each folder's `LICENSE` and [NOTICE](NOTICE)).
 "Vitral" is a trademark of its owner; the license does not grant permission to use it.
