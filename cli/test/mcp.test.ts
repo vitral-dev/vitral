@@ -8,7 +8,7 @@ import { main } from "../src/cli.ts";
 import { createMcpServer, MAX_OUTPUT_CHARS } from "../src/mcp.ts";
 import { TOOLS } from "../src/tools/index.ts";
 import { capture } from "./helpers.ts";
-import { ENV_SECRET, fakeEngine, KEY, METRICS_TOKEN, REMOTE, settings, TOKEN } from "./fake-engine.ts";
+import { ENV_SECRET, fakeEngine, KEY, METRICS_TOKEN, NEW_KEY, REMOTE, settings, TOKEN } from "./fake-engine.ts";
 import { Client, type Message } from "./mcp-client.ts";
 
 const open: Client[] = [];
@@ -113,7 +113,7 @@ describe("the MCP server", () => {
     const status = JSON.parse((await c.call("status")).text);
     expect(status.engine).toMatchObject({ local: false, access: "blocked" });
     for (const tool of TOOLS.filter((t) => t.name !== "status")) {
-      const r = await c.call(tool.name, tool.name === "data" || tool.name === "query" ? { table: "notes" } : tool.name === "run" ? { function: "listNotes" } : tool.name.startsWith("env_") && tool.name !== "env_list" ? { name: "A", value: "x" } : {});
+      const r = await c.call(tool.name, tool.name === "data" || tool.name === "query" ? { table: "notes" } : tool.name === "run" ? { function: "listNotes" } : tool.name === "keys_create" ? { name: "a" } : tool.name === "keys_revoke" ? { nameOrId: "ci" } : tool.name.startsWith("env_") && tool.name !== "env_list" ? { name: "A", value: "x" } : {});
       expect(r.isError).toBe(true);
       expect(r.text).toContain("--dangerously-allow-remote-engine");
     }
@@ -131,7 +131,7 @@ describe("the MCP server", () => {
 
   test("--disable-tools: the tools are not listed and cannot be called", async () => {
     const engine = fakeEngine();
-    const c = await client({ policy: { disabledTools: ["run", "env"] }, engine });
+    const c = await client({ policy: { disabledTools: ["run", "env"], allowKeyManagement: false }, engine });
     const names = (await c.tools()).map((t) => t.name);
     expect(names).not.toContain("run");
     expect(names.filter((n) => n.startsWith("env_"))).toEqual([]);
@@ -155,7 +155,7 @@ describe("the MCP server", () => {
   });
 
   test("stdout carries protocol messages only; diagnostics are on stderr", async () => {
-    const c = await client();
+    const c = await client({ policy: { allowKeyManagement: false } });
     await c.tools();
     await c.call("status");
     await c.call("tables");
@@ -169,7 +169,7 @@ describe("the MCP server", () => {
   test("nothing the server sends or logs contains a credential", async () => {
     const c = await client();
     for (const tool of TOOLS) {
-      const input = tool.name === "data" || tool.name === "query" ? { table: "notes" } : tool.name === "run" ? { function: "listNotes" } : tool.name === "env_get" || tool.name === "env_remove" ? { name: "ACME_API_KEY" } : tool.name === "env_set" ? { name: "N", value: "n-value-12345" } : {};
+      const input = tool.name === "data" || tool.name === "query" ? { table: "notes" } : tool.name === "run" ? { function: "listNotes" } : tool.name === "env_get" || tool.name === "env_remove" ? { name: "ACME_API_KEY" } : tool.name === "env_set" ? { name: "N", value: "n-value-12345" } : tool.name === "keys_create" ? { name: "fresh-key" } : tool.name === "keys_revoke" ? { nameOrId: "ci" } : {};
       await c.call(tool.name, input);
     }
     const everything = c.raw.join("\n") + c.stderr.join("\n");
@@ -182,10 +182,124 @@ describe("the MCP server", () => {
     expect(await c.close()).toBe(0);
   });
 
-  test("createMcpServer registers a tool per registry entry and no others", () => {
-    const server = createMcpServer({ settings: settings() });
+  test("createMcpServer registers a tool per registry entry and no others (key management on)", () => {
+    const server = createMcpServer({ settings: settings({ policy: { allowKeyManagement: true } }) });
     const registered = Object.keys((server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools);
     expect(registered).toEqual(TOOLS.map((t) => t.name));
+  });
+
+  test("createMcpServer leaves out the key-management tools by default", () => {
+    const server = createMcpServer({ settings: settings() });
+    const registered = Object.keys((server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools);
+    expect(registered).toEqual(TOOLS.map((t) => t.name).filter((n) => n !== "keys_create" && n !== "keys_revoke"));
+    expect(registered).toHaveLength(13);
+  });
+});
+
+describe("key management over MCP", () => {
+  const OFF = { allowKeyManagement: false };
+
+  test("off (the default): keys_create and keys_revoke are not listed, cannot be called and never reach the engine", async () => {
+    const engine = fakeEngine();
+    const c = await client({ policy: OFF, engine });
+    const names = (await c.tools()).map((t) => t.name);
+    expect(names).toHaveLength(13);
+    expect(names).toContain("keys_list");
+    expect(names).not.toContain("keys_create");
+    expect(names).not.toContain("keys_revoke");
+    for (const [tool, args] of [["keys_create", { name: "x" }], ["keys_revoke", { nameOrId: "ci" }]] as const) {
+      const r = await c.call(tool, args);
+      expect(r.isError).toBe(true);
+    }
+    expect(engine.seen).toEqual([]);
+    // keys_list stays available.
+    expect((await c.call("keys_list")).isError).toBe(false);
+  });
+
+  test("on: both tools are listed with a schema and honest annotations, and they work", async () => {
+    const engine = fakeEngine();
+    const c = await client({ policy: { allowKeyManagement: true }, engine });
+    const listed = await c.tools();
+    expect(listed).toHaveLength(15);
+    const create = listed.find((t) => t.name === "keys_create");
+    const revoke = listed.find((t) => t.name === "keys_revoke");
+    expect(Object.keys(create.inputSchema.properties).sort()).toEqual(["name", "tenant"]);
+    expect(create.inputSchema.required).toEqual(["name"]);
+    expect(Object.keys(revoke.inputSchema.properties)).toEqual(["nameOrId"]);
+    expect(create.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(revoke.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(create.description).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+    expect(revoke.description).toContain("CANNOT BE UNDONE");
+
+    const made = await c.call("keys_create", { name: "deploy-bot", tenant: "acme" });
+    expect(made.isError).toBe(false);
+    expect(JSON.parse(made.text)).toEqual({ id: "k3", name: "deploy-bot", tenant: "acme", key: NEW_KEY });
+    expect(engine.seen.at(-1)).toMatchObject({ method: "POST", route: "/admin/keys", body: { name: "deploy-bot", tenant: "acme" } });
+    expect(engine.seen.at(-1)!.headers.authorization).toBe(`Bearer ${TOKEN}`);
+
+    const revoked = await c.call("keys_revoke", { nameOrId: "deploy-bot" });
+    expect(JSON.parse(revoked.text)).toMatchObject({ id: "k3", name: "deploy-bot", tenant: "acme", active: false, revokedAt: "2026-12-02T01:00:00Z" });
+    expect(revoked.text).not.toContain(NEW_KEY);
+    expect(revoked.text).not.toContain("prefix");
+  });
+
+  test("the startup warning says once whether key management is off or on", async () => {
+    const off = await client({ policy: OFF });
+    const on = await client({ policy: { allowKeyManagement: true } });
+    const warnings = (c: Client) => c.stderr.filter((line) => line.includes("key management"));
+    expect(warnings(off)).toHaveLength(1);
+    expect(warnings(off)[0]).toContain("key management is off (the default)");
+    expect(warnings(off)[0]).toContain("VITRAL_ALLOW_KEY_MANAGEMENT=1");
+    expect(warnings(on)).toHaveLength(1);
+    expect(warnings(on)[0]).toContain("key management is ON");
+  });
+
+  test("--disable-tools keys turns off the whole group, the new tools included", async () => {
+    const engine = fakeEngine();
+    const c = await client({ policy: { allowKeyManagement: true, disabledTools: ["keys"] }, engine });
+    expect((await c.tools()).map((t) => t.name).filter((n) => n.startsWith("keys_"))).toEqual([]);
+    expect((await c.call("keys_create", { name: "x" })).isError).toBe(true);
+    expect(engine.seen).toEqual([]);
+    expect(c.stderr.join("")).toContain("serving 12 tools");
+  });
+
+  test("a created key reaches the caller once and is in no log line", async () => {
+    const c = await client({ policy: { allowKeyManagement: true } });
+    const made = await c.call("keys_create", { name: "once" });
+    expect(JSON.parse(made.text).key).toBe(NEW_KEY);
+    // The result is the one place the key appears: one protocol line carries it, stderr never does.
+    expect(c.stderr.join("\n")).not.toContain(NEW_KEY);
+    expect(c.raw.filter((line) => line.includes(NEW_KEY))).toHaveLength(1);
+  });
+
+  test("errors never carry a key: a refused name, a taken name and a missing key", async () => {
+    const engine = fakeEngine();
+    const c = await client({ policy: { allowKeyManagement: true }, engine });
+    const bad = await c.call("keys_create", { name: "no spaces" });
+    expect(bad.isError).toBe(true);
+    const taken = await c.call("keys_create", { name: "ci" });
+    expect(taken.isError).toBe(true);
+    expect(taken.text).toContain("already active");
+    const missing = await c.call("keys_revoke", { nameOrId: "nope" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("no key has the name or id");
+    for (const text of [bad.text, taken.text, missing.text, c.stderr.join("\n")]) expect(text).not.toContain(NEW_KEY);
+  });
+
+  test("a handler that throws after it saw the key leaks it neither to the caller nor to the error log", async () => {
+    const engine = fakeEngine();
+    // The engine answers 201 with a name that is the key itself: the create tool rejects it after
+    // reading the plaintext, and the rejection message repeats the name.
+    engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY.slice(0, 60), prefix: "vtk_fake", key: NEW_KEY.slice(0, 60) } });
+    const c = await client({ policy: { allowKeyManagement: true }, engine });
+    const r = await c.call("keys_create", { name: "good-name" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("the engine created a key named");
+    expect(r.text).toContain("[redacted]");
+    expect(r.text).not.toContain(NEW_KEY.slice(0, 60));
+    expect(c.raw.join("\n")).not.toContain(NEW_KEY.slice(0, 60));
+    expect(c.stderr.join("\n")).toContain("keys_create: ToolError");
+    expect(c.stderr.join("\n")).not.toContain(NEW_KEY.slice(0, 60));
   });
 });
 

@@ -7,10 +7,10 @@ import { data, query } from "./data.ts";
 import { type Credentials, EngineApi } from "./engine-api.ts";
 import { InputError, SafetyError } from "./errors.ts";
 import { functions, run } from "./functions.ts";
-import { keysList } from "./keys.ts";
+import { keysCreate, keysList, keysRevoke } from "./keys.ts";
 import { isLocalUrl } from "./locality.ts";
 import { logs, metrics } from "./logs.ts";
-import { authorize, checkDisabled, DEFAULT_POLICY, type Policy, splitList } from "./safety.ts";
+import { authorize, checkDisabled, DEFAULT_POLICY, KEY_MANAGEMENT_ENV, keyManagementFromEnv, type Policy, splitList } from "./safety.ts";
 import { scrubMessage, scrubValue } from "./secrets.ts";
 import { status } from "./status.ts";
 import { tables } from "./tables.ts";
@@ -31,6 +31,9 @@ export const TOOLS: readonly AnyTool[] = [
   envSet,
   envRemove,
   keysList,
+  // Offered only with key management on (`Safety.keyManagement`): see `isOffered` and `authorize`.
+  keysCreate,
+  keysRevoke,
 ];
 
 export const TOOL_NAMES: readonly string[] = TOOLS.map((tool) => tool.name);
@@ -57,6 +60,7 @@ export interface SettingsFlags {
   "dangerously-allow-remote-engine"?: boolean | undefined;
   "allow-remote-data"?: boolean | undefined;
   "reveal-env-values"?: boolean | undefined;
+  "allow-key-management"?: boolean | undefined;
 }
 
 function envValue(env: Env, name: string): string | undefined {
@@ -78,6 +82,8 @@ export function settingsFrom(flags: SettingsFlags, env: Env): Settings {
       dangerouslyAllowRemoteEngine: flags["dangerously-allow-remote-engine"] === true,
       allowRemoteData: flags["allow-remote-data"] === true,
       revealEnvValues: flags["reveal-env-values"] === true,
+      // The flag or `VITRAL_ALLOW_KEY_MANAGEMENT` of exactly 1 / true; anything else is off.
+      allowKeyManagement: flags["allow-key-management"] === true || keyManagementFromEnv(env[KEY_MANAGEMENT_ENV]),
       disabledTools: disabled,
     },
   };
@@ -99,6 +105,13 @@ export function startupWarnings(settings: Settings, scope: "mcp" | "cli"): strin
     if (!settings.policy.allowRemoteData) out.push("reading rows, query results and logs stays blocked (--allow-remote-data)");
   }
   if (settings.policy.revealEnvValues && !local) out.push("--reveal-env-values is ignored: the engine is not on this machine");
+  if (scope === "mcp") {
+    out.push(
+      settings.policy.allowKeyManagement
+        ? "key management is ON: keys_create issues server API keys (the key is returned once, in the tool result) and keys_revoke revokes them for good"
+        : `key management is off (the default): keys_create and keys_revoke are not offered (${KEY_MANAGEMENT_ENV}=1 or --allow-key-management turns them on)`,
+    );
+  }
   if (scope === "mcp" && settings.token === undefined) out.push("no admin token (VITRAL_ADMIN_TOKEN or --token): the /admin tools will fail");
   return out;
 }
@@ -146,7 +159,7 @@ export async function runTool(tool: AnyTool, rawInput: unknown, runtime: Runtime
   }
   const parsed = tool.input.safeParse(rawInput ?? {});
   if (!parsed.success) throw new InputError(`${tool.name}: ${describeIssues(parsed.error.issues)}`);
-  const base = new EngineApi(settings.url, creds, runtime.transport, null, runtime.streamTransport);
+  const base = new EngineApi(settings.url, creds, runtime.transport, null, runtime.streamTransport, settings.policy.allowKeyManagement);
   const ctx: ToolContext = {
     api: decision.allowed ? base : base.blockedFor(decision.reason ?? "blocked"),
     url: settings.url,

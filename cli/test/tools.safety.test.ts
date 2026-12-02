@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
 import { UsageError } from "../src/config.ts";
-import { EngineApi, ROUTES } from "../src/tools/engine-api.ts";
+import { EngineApi, KEY_MANAGEMENT_ROUTES, ROUTES } from "../src/tools/engine-api.ts";
 import { InputError, MissingCredentialError, SafetyError, ToolError } from "../src/tools/errors.ts";
 import { runTool, settingsFrom, startupWarnings, TOOL_NAMES, TOOLS } from "../src/tools/index.ts";
 import { isLocalUrl } from "../src/tools/locality.ts";
-import { authorize, DEFAULT_POLICY, isDisabled, type Policy } from "../src/tools/safety.ts";
+import { authorize, DEFAULT_POLICY, isDisabled, isOffered, keyManagementFromEnv, type Policy } from "../src/tools/safety.ts";
 import { scrubMessage, scrubValue } from "../src/tools/secrets.ts";
 import { ENV_SECRET, fakeEngine, KEY, LOCAL, METRICS_TOKEN, REMOTE, settings, TOKEN } from "./fake-engine.ts";
 
@@ -24,6 +24,8 @@ const INPUTS: Record<string, unknown> = {
   env_set: { name: "NEW_ONE", value: "brand-new-secret-value" },
   env_remove: { name: "ACME_API_KEY" },
   keys_list: {},
+  keys_create: { name: "new-key" },
+  keys_revoke: { nameOrId: "ci" },
 };
 
 /** The expectation, written out by hand from the rules in the brief, not derived from `authorize`. */
@@ -35,11 +37,15 @@ const DANGEROUS = flags({ dangerouslyAllowRemoteEngine: true });
 const DATA_ONLY = flags({ allowRemoteData: true });
 const BOTH = flags({ dangerouslyAllowRemoteEngine: true, allowRemoteData: true });
 
+/**
+ * The matrix below is about the engine flags, so key management is ON here (the tools would
+ * otherwise be refused for another reason first); the opt-in has its own tests further down.
+ */
 async function outcome(name: string, url: string, policy: Partial<Policy>) {
   const engine = fakeEngine();
   const tool = TOOLS.find((t) => t.name === name)!;
   try {
-    await runTool(tool, INPUTS[name], { settings: settings({ url, policy }), transport: engine.transport });
+    await runTool(tool, INPUTS[name], { settings: settings({ url, policy: { allowKeyManagement: true, ...policy } }), transport: engine.transport });
     return { ran: true, error: null as Error | null, engine };
   } catch (err) {
     return { ran: false, error: err as Error, engine };
@@ -106,8 +112,9 @@ describe("the safety matrix", () => {
     }
   });
 
-  test("the tools that write are exactly env_set, env_remove and run", () => {
-    expect(TOOLS.filter((t) => t.safety.mutates).map((t) => t.name).sort()).toEqual(["env_remove", "env_set", "run"]);
+  test("the tools that write are exactly env_set, env_remove, run, keys_create and keys_revoke; the last two need the opt-in", () => {
+    expect(TOOLS.filter((t) => t.safety.mutates).map((t) => t.name).sort()).toEqual(["env_remove", "env_set", "keys_create", "keys_revoke", "run"]);
+    expect(TOOLS.filter((t) => t.safety.keyManagement === true).map((t) => t.name).sort()).toEqual(["keys_create", "keys_revoke"]);
     expect(TOOLS.filter((t) => t.safety.readsData).map((t) => t.name).sort()).toEqual([...READS_DATA].sort());
   });
 
@@ -194,8 +201,14 @@ describe("--reveal-env-values", () => {
     expect(warn(REMOTE, { ...BOTH, revealEnvValues: true })).toContain("--reveal-env-values is ignored");
     expect(warn("http://engine.example.com", DANGEROUS)).toContain("cross the network in clear");
     expect(warn("http://engine.example.com", DANGEROUS)).toContain("--allow-remote-data");
-    expect(warn(LOCAL, NONE)).toBe("");
+    // A local engine with the defaults: the one thing said is that key management is off.
+    expect(warn(LOCAL, NONE)).toBe(
+      "key management is off (the default): keys_create and keys_revoke are not offered (VITRAL_ALLOW_KEY_MANAGEMENT=1 or --allow-key-management turns them on)",
+    );
+    expect(warn(LOCAL, { allowKeyManagement: true })).toContain("key management is ON");
+    expect(warn(LOCAL, { allowKeyManagement: true }).split("\n")).toHaveLength(1);
     expect(startupWarnings(settings({ url: REMOTE }), "cli")).toEqual([]);
+    expect(startupWarnings(settings({ policy: { allowKeyManagement: true } }), "cli")).toEqual([]);
   });
 });
 
@@ -253,6 +266,8 @@ describe("the engine allow-list", () => {
       ["POST", "/admin/codegen"],
       ["POST", "/admin/keys"],
       ["DELETE", "/admin/keys/ci"],
+      ["DELETE", "/admin/keys"],
+      ["PUT", "/admin/keys"],
       ["POST", "/admin/admin-keys"],
       ["GET", "/admin/admin-keys"],
       ["GET", "/admin/sql-readers"],
@@ -271,7 +286,7 @@ describe("the engine allow-list", () => {
     }
   });
 
-  test("the routes that write are the env routes and /api/mutation, nothing else", () => {
+  test("the routes that write are the env routes and /api/mutation, nothing else (key management off)", () => {
     // The data browser's rows and count are POSTs that only read (a read-only transaction).
     const writes = ROUTES.filter((r) => r.method !== "GET" && !r.path.source.includes("data"));
     expect(writes.map((r) => `${r.method} ${r.path.source}`).sort()).toEqual([
@@ -279,6 +294,59 @@ describe("the engine allow-list", () => {
       "POST ^\\/api\\/(query|mutation)$",
       "PUT ^\\/admin\\/env\\/[A-Za-z0-9_]+$",
     ]);
+    expect(KEY_MANAGEMENT_ROUTES.map((r) => `${r.method} ${r.auth}`)).toEqual(["POST admin", "DELETE admin"]);
+    for (const route of KEY_MANAGEMENT_ROUTES) expect(ROUTES).not.toContain(route);
+  });
+
+  test("with key management on, POST /admin/keys and DELETE /admin/keys/<name-or-id> open up; nothing else does", async () => {
+    const engine = fakeEngine();
+    const on = new EngineApi(LOCAL, { admin: TOKEN }, engine.transport, null, undefined, true);
+    await on.request({ method: "POST", route: "/admin/keys", body: { name: "a" } });
+    await on.request({ method: "DELETE", route: "/admin/keys/a" });
+    await on.request({ method: "DELETE", route: "/admin/keys/01ARZ3NDEKTSV4RRFFQ69G5FAV", accept: [404] });
+    await on.request({ method: "DELETE", route: "/admin/keys/a.b-c_d", accept: [404] });
+    expect(engine.seen.map((s) => `${s.method} ${s.route}`)).toEqual(["POST /admin/keys", "DELETE /admin/keys/a", "DELETE /admin/keys/01ARZ3NDEKTSV4RRFFQ69G5FAV", "DELETE /admin/keys/a.b-c_d"]);
+    // The credential is the admin token, and it comes from the route.
+    expect(engine.seen.every((s) => s.headers.authorization === `Bearer ${TOKEN}`)).toBe(true);
+    const forbidden: [string, string][] = [
+      ["DELETE", "/admin/keys"],
+      ["DELETE", "/admin/keys/"],
+      ["DELETE", "/admin/keys/."],
+      ["DELETE", "/admin/keys/.."],
+      ["DELETE", "/admin/keys/a/b"],
+      ["DELETE", "/admin/keys/%2e%2e"],
+      ["DELETE", "/admin/keys/a%2Fb"],
+      ["DELETE", `/admin/keys/${"a".repeat(65)}`],
+      ["DELETE", `/admin/keys/${KEY}`],
+      ["DELETE", "/admin/keys?x=1"],
+      ["PUT", "/admin/keys"],
+      ["PUT", "/admin/keys/a"],
+      ["GET", "/admin/keys/a"],
+      ["POST", "/admin/keys/a"],
+      ["POST", "/admin/admin-keys"],
+      ["GET", "/admin/admin-keys"],
+      ["DELETE", "/admin/admin-keys/a"],
+      ["POST", "/api/action"],
+      ["POST", "/admin/deploy"],
+      ["POST", "/admin/data/tables/notes/writes"],
+    ];
+    for (const [method, route] of forbidden) {
+      await expect(on.request({ method: method as "GET", route })).rejects.toThrow(/engine route not allowed/);
+    }
+    // A blocked API stays blocked, and the opt-in survives `blockedFor` (it does not widen it).
+    const blocked = on.blockedFor("blocked for a test");
+    await expect(blocked.request({ method: "POST", route: "/admin/keys", body: { name: "a" } })).rejects.toBeInstanceOf(SafetyError);
+    await expect(blocked.request({ method: "POST", route: "/admin/admin-keys" })).rejects.toThrow(/engine route not allowed/);
+    expect(engine.seen).toHaveLength(4);
+  });
+
+  test("an API built without the opt-in (the default) refuses the key-management routes before sending anything", async () => {
+    const engine = fakeEngine();
+    for (const make of [() => new EngineApi(LOCAL, { admin: TOKEN }, engine.transport), () => new EngineApi(LOCAL, { admin: TOKEN }, engine.transport, null, undefined, false)]) {
+      await expect(make().request({ method: "POST", route: "/admin/keys", body: { name: "a" } })).rejects.toThrow(/engine route not allowed/);
+      await expect(make().request({ method: "DELETE", route: "/admin/keys/ci" })).rejects.toThrow(/engine route not allowed/);
+    }
+    expect(engine.seen).toEqual([]);
   });
 
   test("each credential goes only to its own routes", async () => {
@@ -320,7 +388,7 @@ describe("secrets never appear in output, errors or requests to the wrong place"
     const out: string[] = [];
     for (const tool of TOOLS) {
       try {
-        out.push(JSON.stringify(await runTool(tool, INPUTS[tool.name], { settings: settings(), transport: engine.transport })));
+        out.push(JSON.stringify(await runTool(tool, INPUTS[tool.name], { settings: settings({ policy: { allowKeyManagement: true } }), transport: engine.transport })));
       } catch (err) {
         out.push(String((err as Error).message));
       }
@@ -424,5 +492,90 @@ describe("secrets never appear in output, errors or requests to the wrong place"
     const err = await runTool(TOOLS.find((t) => t.name === "env_get")!, { name: TOKEN }, { settings: settings(), transport: fakeEngine().transport }).catch((e) => e);
     expect(err).toBeInstanceOf(InputError);
     expectClean(err.message);
+  });
+});
+
+describe("the key-management opt-in", () => {
+  const create = TOOLS.find((t) => t.name === "keys_create")!;
+  const revoke = TOOLS.find((t) => t.name === "keys_revoke")!;
+  const list = TOOLS.find((t) => t.name === "keys_list")!;
+
+  test("only exactly 1 or true (any case) turn it on", () => {
+    for (const on of ["1", "true", "TRUE", "True", "tRuE"]) {
+      expect({ on, value: settingsFrom({}, { VITRAL_ALLOW_KEY_MANAGEMENT: on }).policy.allowKeyManagement }).toEqual({ on, value: true });
+      expect(keyManagementFromEnv(on)).toBe(true);
+    }
+    for (const off of ["", "0", "false", "FALSE", "no", "yes", "on", "enabled", "2", "11", " 1", "1 ", "true ", "truee", "anything", "vitral"]) {
+      expect({ off, value: settingsFrom({}, { VITRAL_ALLOW_KEY_MANAGEMENT: off }).policy.allowKeyManagement }).toEqual({ off, value: false });
+    }
+    expect(settingsFrom({}, {}).policy.allowKeyManagement).toBe(false);
+    expect(keyManagementFromEnv(undefined)).toBe(false);
+    expect(DEFAULT_POLICY.allowKeyManagement).toBe(false);
+  });
+
+  test("the flag turns it on and wins over the environment", () => {
+    expect(settingsFrom({ "allow-key-management": true }, {}).policy.allowKeyManagement).toBe(true);
+    expect(settingsFrom({ "allow-key-management": true }, { VITRAL_ALLOW_KEY_MANAGEMENT: "0" }).policy.allowKeyManagement).toBe(true);
+    expect(settingsFrom({ "allow-key-management": undefined }, { VITRAL_ALLOW_KEY_MANAGEMENT: "false" }).policy.allowKeyManagement).toBe(false);
+  });
+
+  test("off: authorize refuses both tools with a message that names the variable and the flag; keys_list is allowed", () => {
+    for (const tool of [create, revoke]) {
+      const decision = authorize(tool, DEFAULT_POLICY, true);
+      expect(decision).toMatchObject({ allowed: false, denial: "key-management" });
+      expect(decision.reason).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+      expect(decision.reason).toContain("--allow-key-management");
+      expect(isOffered(tool, DEFAULT_POLICY)).toBe(false);
+      expect(authorize(tool, { ...DEFAULT_POLICY, allowKeyManagement: true }, true).allowed).toBe(true);
+      expect(isOffered(tool, { ...DEFAULT_POLICY, allowKeyManagement: true })).toBe(true);
+      // On, but disabled by name or by the group: not offered.
+      expect(isOffered(tool, { ...DEFAULT_POLICY, allowKeyManagement: true, disabledTools: ["keys"] })).toBe(false);
+      expect(isOffered(tool, { ...DEFAULT_POLICY, allowKeyManagement: true, disabledTools: [tool.name] })).toBe(false);
+    }
+    expect(authorize(list, DEFAULT_POLICY, true).allowed).toBe(true);
+    expect(isOffered(list, DEFAULT_POLICY)).toBe(true);
+  });
+
+  test("off: runTool refuses both tools before any request, even with input that would otherwise be refused", async () => {
+    for (const [tool, input] of [[create, { name: "x" }], [create, {}], [revoke, { nameOrId: "ci" }], [revoke, { nameOrId: ".." }]] as const) {
+      for (const url of [LOCAL, REMOTE]) {
+        const engine = fakeEngine();
+        const err = await runTool(tool, input, { settings: settings({ url, policy: { dangerouslyAllowRemoteEngine: true, allowRemoteData: true } }), transport: engine.transport }).catch((e) => e);
+        expect(err).toBeInstanceOf(SafetyError);
+        expect(err.message).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+        expect(err.message).toContain("--allow-key-management");
+        expect(engine.seen).toEqual([]);
+      }
+    }
+  });
+
+  test("off: even a handler that asks for the key routes is stopped by the allow-list", async () => {
+    // A tool that is not a key tool but tries a key route (a bug) still hits the allow-list.
+    const engine = fakeEngine();
+    const sneaky = { ...list, handler: async (ctx: any) => ctx.api.request({ method: "POST", route: "/admin/keys", body: { name: "x" } }) };
+    const err = await runTool(sneaky, {}, { settings: settings(), transport: engine.transport }).catch((e) => e);
+    expect(String(err.message)).toMatch(/engine route not allowed/);
+    expect(engine.seen).toEqual([]);
+  });
+
+  test("status reports the policy field", async () => {
+    const status = TOOLS.find((t) => t.name === "status")!;
+    const off = (await runTool(status, {}, { settings: settings(), transport: fakeEngine().transport })) as any;
+    const on = (await runTool(status, {}, { settings: settings({ policy: { allowKeyManagement: true } }), transport: fakeEngine().transport })) as any;
+    expect(off.policy.allowKeyManagement).toBe(false);
+    expect(on.policy.allowKeyManagement).toBe(true);
+    // A blocked (remote) engine still says it.
+    const blocked = (await runTool(status, {}, { settings: settings({ url: REMOTE, policy: { allowKeyManagement: true } }), transport: fakeEngine().transport })) as any;
+    expect(blocked.policy.allowKeyManagement).toBe(true);
+    expect(status.format(on)).toContain("key management on");
+    expect(status.format(off)).toContain("key management off");
+  });
+
+  test("a remote engine is still blocked with the opt-in on", async () => {
+    const engine = fakeEngine();
+    const err = await runTool(create, { name: "x" }, { settings: settings({ url: REMOTE, policy: { allowKeyManagement: true } }), transport: engine.transport }).catch((e) => e);
+    expect(err).toBeInstanceOf(SafetyError);
+    expect(err.message).toContain("--dangerously-allow-remote-engine");
+    expect(engine.seen).toEqual([]);
   });
 });

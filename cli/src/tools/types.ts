@@ -19,6 +19,11 @@ export interface Safety {
    * can only explain why (`status`).
    */
   offline?: boolean;
+  /**
+   * Creates or revokes server API keys: off unless `Policy.allowKeyManagement`. Neither the MCP
+   * server lists it nor `authorize` lets it run until then.
+   */
+  keyManagement?: boolean;
 }
 
 /** How a tool is spelled on the command line. */

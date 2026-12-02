@@ -28,6 +28,8 @@ export interface StatusResult {
     allowRemoteData: boolean;
     /** What is in force: the flag is honored for a local engine only. */
     revealEnvValues: boolean;
+    /** `VITRAL_ALLOW_KEY_MANAGEMENT` or `--allow-key-management`: `keys_create` and `keys_revoke` are offered. */
+    allowKeyManagement: boolean;
     disabledTools: string[];
   };
   /** Which credentials were given: never their values. */
@@ -81,6 +83,7 @@ async function handler(ctx: ToolContext): Promise<StatusResult> {
       dangerouslyAllowRemoteEngine: ctx.policy.dangerouslyAllowRemoteEngine,
       allowRemoteData: ctx.policy.allowRemoteData,
       revealEnvValues: ctx.policy.revealEnvValues && ctx.local,
+      allowKeyManagement: ctx.policy.allowKeyManagement,
       disabledTools: [...ctx.policy.disabledTools],
     },
     credentials: { adminToken: ctx.has.adminToken, metricsToken: ctx.has.metricsToken, serverKey: ctx.has.serverKey },
@@ -177,7 +180,7 @@ function format(r: StatusResult): string {
   fields.push(["credentials", `admin token ${has(r.credentials.adminToken)}, metrics token ${has(r.credentials.metricsToken)}, server key ${has(r.credentials.serverKey)}`]);
   fields.push([
     "flags",
-    `remote engine ${r.policy.dangerouslyAllowRemoteEngine ? "allowed" : "blocked"}, remote data ${r.policy.allowRemoteData ? "allowed" : "blocked"}, env values ${r.policy.revealEnvValues ? "shown" : "masked"}` +
+    `remote engine ${r.policy.dangerouslyAllowRemoteEngine ? "allowed" : "blocked"}, remote data ${r.policy.allowRemoteData ? "allowed" : "blocked"}, env values ${r.policy.revealEnvValues ? "shown" : "masked"}, key management ${r.policy.allowKeyManagement ? "on" : "off"}` +
       (r.policy.disabledTools.length > 0 ? `, disabled: ${r.policy.disabledTools.join(", ")}` : ""),
   ]);
   return renderFields(fields);

@@ -7,7 +7,7 @@ import { fullUsage, type Io, main } from "../src/cli.ts";
 import { commandSpellings, parseToolArgs } from "../src/tools/args.ts";
 import { TOOLS } from "../src/tools/index.ts";
 import { capture } from "./helpers.ts";
-import { ENV_SECRET, fakeEngine, KEY, LOCAL, METRICS_TOKEN, REMOTE, TOKEN } from "./fake-engine.ts";
+import { ENV_SECRET, fakeEngine, KEY, LOCAL, METRICS_TOKEN, NEW_KEY, REMOTE, TOKEN } from "./fake-engine.ts";
 
 const ENV = { VITRAL_ADMIN_TOKEN: TOKEN, VITRAL_METRICS_TOKEN: METRICS_TOKEN, VITRAL_KEY: KEY };
 
@@ -224,6 +224,157 @@ describe("engine tools on the command line", () => {
   });
 });
 
+describe("key management on the command line", () => {
+  const ON = { ...ENV, VITRAL_ALLOW_KEY_MANAGEMENT: "1" };
+
+  test("off by default: create and revoke parse, then fail naming the variable and the flag, with nothing sent", async () => {
+    for (const argv of [["keys", "create", "ci2"], ["keys", "revoke", "ci"], ["keys", "create", "ci2", "--tenant", "t1"]]) {
+      const r = await vitral(argv);
+      expect(r.code).toBe(1);
+      expect(r.out).toBe("");
+      expect(r.err).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+      expect(r.err).toContain("--allow-key-management");
+      expect(r.engine.seen).toEqual([]);
+    }
+    const json = await vitral(["keys", "revoke", "ci", "--json"]);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out).error.message).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+    expect(json.engine.seen).toEqual([]);
+  });
+
+  test("0, false, yes, an empty value and random strings stay off", async () => {
+    for (const value of ["0", "false", "yes", "", "on", "enabled", "2"]) {
+      const r = await vitral(["keys", "create", "ci2"], { env: { ...ENV, VITRAL_ALLOW_KEY_MANAGEMENT: value } });
+      expect({ value, code: r.code, sent: r.engine.seen.length }).toEqual({ value, code: 1, sent: 0 });
+    }
+  });
+
+  test("1, true (any case) and --allow-key-management turn it on", async () => {
+    for (const [env, extra] of [[{ VITRAL_ALLOW_KEY_MANAGEMENT: "1" }, []], [{ VITRAL_ALLOW_KEY_MANAGEMENT: "true" }, []], [{ VITRAL_ALLOW_KEY_MANAGEMENT: "TRUE" }, []], [{}, ["--allow-key-management"]], [{ VITRAL_ALLOW_KEY_MANAGEMENT: "0" }, ["--allow-key-management"]]] as const) {
+      const r = await vitral(["keys", "create", "ci2", ...extra], { env: { ...ENV, ...env } });
+      expect({ env, extra, code: r.code }).toEqual({ env, extra, code: 0 });
+      expect(r.engine.seen.map((s) => `${s.method} ${s.route}`)).toEqual(["POST /admin/keys"]);
+    }
+  });
+
+  test("create prints the key once, says it will not be shown again, and the key is not on stderr", async () => {
+    const r = await vitral(["keys", "create", "deploy-bot", "--tenant", "acme"], { env: ON });
+    expect(r.code).toBe(0);
+    expect(r.out.split(NEW_KEY)).toHaveLength(2);
+    expect(r.out).toContain(`key: ${NEW_KEY}`);
+    expect(r.out).toContain('created server key "deploy-bot" (tenant acme');
+    expect(r.out).toContain("only time the key is shown");
+    expect(r.err).toBe("");
+    expect(r.engine.seen).toHaveLength(1);
+    expect(r.engine.seen[0]).toMatchObject({ method: "POST", route: "/admin/keys", body: { name: "deploy-bot", tenant: "acme" } });
+    // Without a tenant: the body is {name} only.
+    const plain = await vitral(["keys", "create", "plain"], { env: ON });
+    expect(plain.engine.seen[0]!.body).toEqual({ name: "plain" });
+  });
+
+  test("create --json returns the structured result with the key", async () => {
+    const r = await vitral(["keys", "create", "bot", "--json"], { env: ON });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toEqual({ id: "k3", name: "bot", tenant: "*", key: NEW_KEY });
+    expect(r.err).toBe("");
+  });
+
+  test("create errors exit 1 or 2 and never print a key", async () => {
+    const taken = await vitral(["keys", "create", "ci"], { env: ON });
+    expect(taken.code).toBe(1);
+    expect(taken.err).toContain("already active");
+    const bad = await vitral(["keys", "create", "has space"], { env: ON });
+    expect(bad.code).toBe(2);
+    expect(bad.err).toContain("keys_create: name:");
+    expect(bad.engine.seen).toEqual([]);
+    const badTenant = await vitral(["keys", "create", "ok", "--tenant", "a/b"], { env: ON });
+    expect(badTenant.code).toBe(2);
+    expect(badTenant.engine.seen).toEqual([]);
+    const noName = await vitral(["keys", "create"], { env: ON });
+    expect(noName.code).toBe(2);
+    expect(noName.err).toContain("missing <name>");
+    const engine = fakeEngine();
+    engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: "x", key: NEW_KEY } });
+    const mismatch = await vitral(["keys", "create", "other"], { env: ON, engine });
+    expect(mismatch.code).toBe(1);
+    for (const r of [taken, bad, badTenant, noName, mismatch]) expect(r.out + r.err).not.toContain(NEW_KEY);
+  });
+
+  test("a rejected 201 body leaves the key out of stderr and --json output", async () => {
+    for (const json of [[], ["--json"]]) {
+      const engine = fakeEngine();
+      engine.override.set("POST /admin/keys", { status: 201, body: { id: "k9", name: NEW_KEY, key: NEW_KEY } });
+      const r = await vitral(["keys", "create", "other", ...json], { env: ON, engine });
+      expect(r.code).toBe(1);
+      expect(r.out + r.err).toContain("[redacted]");
+      expect(r.out + r.err).not.toContain(NEW_KEY);
+    }
+  });
+
+  test("revoke by name and by id prints the metadata and that it cannot be undone", async () => {
+    const byName = await vitral(["keys", "revoke", "ci"], { env: ON });
+    expect(byName.code).toBe(0);
+    expect(byName.out).toContain('revoked server key "ci"');
+    expect(byName.out).toContain("cannot be undone");
+    expect(byName.engine.seen.map((s) => `${s.method} ${s.route}`)).toEqual(["DELETE /admin/keys/ci"]);
+    const byId = await vitral(["keys", "revoke", "k1", "--json"], { env: ON });
+    expect(JSON.parse(byId.out)).toMatchObject({ id: "k1", name: "ci", active: false });
+    expect(byId.out).not.toContain("prefix");
+    expect(byId.out).not.toContain("deadbeef");
+  });
+
+  test("revoke: a missing key exits 1, and ., .., a path or a key itself exit 2 without a request", async () => {
+    const missing = await vitral(["keys", "revoke", "ghost"], { env: ON });
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("no key has the name or id");
+    for (const word of [".", "..", "a/b", KEY]) {
+      const r = await vitral(["keys", "revoke", word], { env: ON });
+      expect({ code: r.code, sent: r.engine.seen.length }).toEqual({ code: 2, sent: 0 });
+      expect(r.err).not.toContain(KEY);
+    }
+  });
+
+  test("--disable-tools keys turns off create and revoke too, and keys list", async () => {
+    for (const argv of [["keys", "create", "x"], ["keys", "revoke", "ci"], ["keys", "list"]]) {
+      const r = await vitral([...argv, "--disable-tools", "keys"], { env: ON });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("disabled");
+      expect(r.engine.seen).toEqual([]);
+    }
+  });
+
+  test("keys list is the same with or without the opt-in", async () => {
+    const off = await vitral(["keys", "list"]);
+    const on = await vitral(["keys", "list"], { env: ON });
+    expect(on.out).toBe(off.out);
+    expect(off.out).not.toContain("deadbeef");
+  });
+
+  test("status says whether key management is on", async () => {
+    expect((await vitral(["status"])).out).toContain("key management off");
+    expect((await vitral(["status"], { env: ON })).out).toContain("key management on");
+    expect(JSON.parse((await vitral(["status", "--json"], { env: ON })).out).policy.allowKeyManagement).toBe(true);
+    expect(JSON.parse((await vitral(["status", "--json"])).out).policy.allowKeyManagement).toBe(false);
+    expect(JSON.parse((await vitral(["status", "--json", "--allow-key-management"])).out).policy.allowKeyManagement).toBe(true);
+  });
+
+  test("help says the commands exist only with the opt-in, and create's says the key is shown once", async () => {
+    const create = await vitral(["keys", "create", "--help"]);
+    expect(create.code).toBe(0);
+    expect(create.out).toContain("Usage: vitral keys create <name> [options]");
+    expect(create.out).toContain("--tenant <text>");
+    expect(create.out).toContain("ONCE");
+    expect(create.out).toContain("VITRAL_ALLOW_KEY_MANAGEMENT");
+    expect(create.out).toContain("--allow-key-management");
+    const revoke = await vitral(["keys", "revoke", "--help"]);
+    expect(revoke.out).toContain("Usage: vitral keys revoke <nameOrId> [options]");
+    expect(revoke.out).toContain("CANNOT BE UNDONE");
+    expect((await vitral(["keys", "--help"])).out).toContain("Subcommands: list, create, revoke");
+    expect((await vitral(["--help"])).out).toContain("keys create");
+    expect((await vitral(["mcp", "start", "--help"])).out).toContain("--allow-key-management");
+  });
+});
+
 describe("safety on the command line", () => {
   test("a remote engine is blocked, with exit 1 and the flag to use", async () => {
     const r = await vitral(["tables", "--url", REMOTE]);
@@ -327,7 +478,12 @@ describe("parsing", () => {
     fails(["status", "--limit", "1"], /unknown option: --limit/);
     fails(["env"], /unknown command: vitral env/);
     fails(["env", "nope"], /unknown command: vitral env nope \(use vitral env list/);
-    fails(["keys", "create", "x"], /unknown command: vitral keys create \(use vitral keys list\)/);
+    fails(["keys", "nope"], /unknown command: vitral keys nope \(use vitral keys list, vitral keys create, vitral keys revoke\)/);
+    fails(["keys", "create"], /missing <name>/);
+    fails(["keys", "revoke"], /missing <nameOrId>/);
+    fails(["keys", "create", "x", "y"], /unexpected argument: y/);
+    fails(["keys", "list", "--tenant", "t"], /unknown option: --tenant/);
+    fails(["keys", "create", "x", "--allow-key-management=1"], /takes no value/);
     fails(["mcp"], /use vitral mcp start/);
     fails(["mcp", "stop"], /use vitral mcp start/);
     fails(["mcp", "start", "extra"], /unexpected argument: extra/);
