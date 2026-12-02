@@ -5,7 +5,9 @@ import { type Outcome, failure, isRecord } from "./result";
 
 /** The hook the app bound with `openai({ hooks: { onResult } })`, if any. */
 export function boundHook(): string | undefined {
-  const hooks = __VITRAL_OPTIONS__.hooks;
+  // Always defined in this app's bundle (the CLI inlines the install options, `{}` with none); the
+  // type from scenes/vitral.d.ts also allows `undefined`, for scenes bundled outside an app.
+  const hooks = __VITRAL_OPTIONS__?.hooks;
   if (!isRecord(hooks)) return undefined;
   const name = hooks.onResult;
   return typeof name === "string" && name !== "" ? name : undefined;

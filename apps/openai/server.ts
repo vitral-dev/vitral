@@ -21,6 +21,6 @@
 // The API key is read from `process.env.OPENAI_API_KEY` at call time. It goes in one request
 // header and nowhere else: not in a result, an error, a thrown message or a log line.
 //
-// Types come from scenes/vitral.d.ts and cli/src/component-globals.d.ts (tsconfig.server.json).
+// Types come from scenes/vitral.d.ts (tsconfig.server.json), `__VITRAL_OPTIONS__` included.
 import "./actions/create-chat-completion";
 import "./actions/create-embedding";

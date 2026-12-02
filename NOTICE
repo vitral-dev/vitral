@@ -6,7 +6,8 @@ only (see LICENSE), except the client packages below.
 
 The client packages are licensed under the MIT License, each with its own
 LICENSE file: client/ (@vitral-dev/client), client/auth (@vitral-dev/auth),
-client/orgs (@vitral-dev/orgs), ui/auth-ui (@vitral-dev/auth-ui) and cli/ (@vitral-dev/cli).
+client/orgs (@vitral-dev/orgs), ui/auth-ui (@vitral-dev/auth-ui), cli/ (@vitral-dev/cli)
+and apps/openai (@vitral-dev/openai).
 The scene typings and copy-in templates under scenes/ and templates/ are also
 licensed under the MIT License (see scenes/LICENSE, templates/dev/LICENSE and
 templates/scenes-repo/LICENSE).
