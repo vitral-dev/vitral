@@ -675,7 +675,11 @@ describe("package", () => {
 
   test("the README says it is not published and never tells the reader to install from npm", () => {
     const readme = read("README.md");
-    expect(readme).not.toMatch(/npm (install|i|add)\b|npx\b|bun add\b|pnpm add\b|yarn add\b/);
+    // The one npm install it may mention is the scoped CLI as a project dev dependency.
+    const withoutCli = readme.replaceAll("npm i -D @vitral-dev/cli", "");
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b|npx\b|bun add\b|pnpm add\b|yarn add\b/);
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*(@vitral-dev\/resend|\s-g\b|--global)/i);
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*\bvitral\b(?!\/)/i);
     expect(readme).toContain("not published");
   });
 });

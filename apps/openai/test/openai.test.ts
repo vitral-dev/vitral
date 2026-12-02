@@ -973,8 +973,13 @@ describe("README", () => {
 
   test("states what the package is today and does not promise an install it does not have", () => {
     expect(readme).toMatch(/not published to npm/i);
-    expect(readme).not.toMatch(/npm (install|i|add)\b/i);
-    expect(readme).not.toMatch(/\bnpx\b/);
+    // The one npm install it may mention is the scoped CLI as a project dev dependency.
+    const withoutCli = readme.replaceAll("npm i -D @vitral-dev/cli", "");
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b/i);
+    expect(withoutCli).not.toMatch(/@vitral-dev\/openai@|npm (install|i|add)\b[^\n`]*@vitral-dev\/openai/i);
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*(\s-g\b|--global)/i);
+    expect(withoutCli).not.toMatch(/npm (install|i|add)\b[^\n`]*\bvitral\b(?!\/)/i);
+    expect(withoutCli).not.toMatch(/\bnpx\b/);
     expect(readme).not.toMatch(/\b(pnpm|yarn) (add|install)\b/);
   });
 

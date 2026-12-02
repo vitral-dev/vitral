@@ -5,7 +5,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { fullUsage } from "../src/cli.ts";
+import { fullUsage, type Io, main } from "../src/cli.ts";
+import { USAGE_HEAD } from "../src/config.ts";
 import { commandSpellings, parseToolArgs, toolHelp } from "../src/tools/args.ts";
 import { TOOL_NAMES, TOOLS } from "../src/tools/index.ts";
 import { Client } from "./mcp-client.ts";
@@ -277,3 +278,41 @@ describe("docs", () => {
     expect(npmInstallClaims(`${warning}\nnpm i -g @vitral-dev/cli`)).toEqual(["npm i -g @vitral-dev/cli"]);
   });
 });
+
+describe("the identity check the docs give", () => {
+  // The docs tell the reader to tell the developer CLI from the engine's own `vitral` binary by what
+  // `vitral --help` prints. The phrase is on the third line, after the usage line, so "starts with"
+  // would be false: the docs say "prints", and this pins both the phrase and that wording.
+  const PHRASE = "Developer CLI for Vitral";
+  const CLAIM = `\`vitral --help\` prints "${PHRASE}"`;
+  const DOCS = ["cli/README.md", "skills/README.md", "skills/vitral-manage-env/SKILL.md", "skills/vitral-inspect-schema/SKILL.md"];
+
+  test("`vitral --help` prints the phrase, but does not start with it", async () => {
+    let out = "";
+    const code = await main(["--help"], { stdout: { write: (s: string) => ((out += s), true) }, stderr: { write: () => true }, env: {}, cwd: "/tmp" } as unknown as Io);
+    expect(code).toBe(0);
+    expect(out).toBe(fullUsage());
+    expect(out).toContain(PHRASE);
+    expect(out.startsWith(PHRASE)).toBe(false);
+    expect(out.split("\n")[0]).toBe("Usage: vitral <command> [options]");
+    expect(USAGE_HEAD).toContain(PHRASE);
+  });
+
+  test("every doc that gives the check says it with the agreed wording, never 'starts with'", () => {
+    for (const path of DOCS) {
+      const text = read(path);
+      expect(text, path).toContain(CLAIM);
+      expect(text, path).not.toMatch(/--help`? starts with/);
+    }
+    // No other doc or skill gives the check in the false form.
+    for (const path of ["cli/README.md", "README.md", ...skillFiles()]) {
+      if (existsSync(join(root, path))) expect(read(path), path).not.toMatch(/vitral --help`? starts with/);
+    }
+  });
+});
+
+function skillFiles(): string[] {
+  return readdirSync(join(root, "skills"), { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? [`skills/${e.name}/SKILL.md`] : e.name.endsWith(".md") ? [`skills/${e.name}`] : [],
+  );
+}

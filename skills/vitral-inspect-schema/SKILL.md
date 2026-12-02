@@ -7,7 +7,7 @@ description: Find out which Vitral engine you are talking to and what it has - i
 
 Three read-only commands of the developer CLI, all with `--json` so you can parse the answer. None of
 them returns rows. (`vitral` here is the developer CLI built from the Vitral repository, not the engine
-binary of the same name: `vitral --help` starts with "Developer CLI for Vitral". See
+binary of the same name: `vitral --help` prints "Developer CLI for Vitral". See
 [skills/README.md](../README.md#which-vitral).)
 
 ## Steps

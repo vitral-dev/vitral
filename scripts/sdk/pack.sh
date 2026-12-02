@@ -50,7 +50,8 @@ for dir in "${packages[@]}" "$members"; do
 done
 
 # The developer CLI is the one publishable package: @vitral-dev/cli, public, with no lifecycle
-# script that could publish or build as a side effect of `npm publish`.
+# script that could publish or build as a side effect of `npm publish` (prepublish, prepublishOnly,
+# publish, postpublish, and also prepare, prepack and postpack, which run during it too).
 node -e '
   const p = require(process.argv[1]);
   const bad = [];
@@ -62,7 +63,7 @@ node -e '
   if (p.bin?.vitral !== "dist/vitral.js") bad.push("bin.vitral must be dist/vitral.js");
   if (JSON.stringify(p.files) !== JSON.stringify(["dist", "LICENSE", "README.md"])) bad.push("files must be dist, LICENSE, README.md");
   if (p.repository?.url !== "git+https://github.com/vitral-dev/vitral.git" || p.repository?.directory !== "cli") bad.push("repository must be vitral-dev/vitral, directory cli");
-  for (const s of ["prepublish", "prepublishOnly", "publish", "postpublish"]) if (p.scripts?.[s]) bad.push(`no ${s} script`);
+  for (const s of ["prepublish", "prepublishOnly", "publish", "postpublish", "prepare", "prepack", "postpack"]) if (p.scripts?.[s]) bad.push(`no ${s} script`);
   if (bad.length) { console.error(`${process.argv[1]}: ${bad.join(", ")}`); process.exit(1); }
 ' "$repo/$cli/package.json"
 [ -f "$repo/$cli/LICENSE" ] || { echo "$cli: LICENSE missing" >&2; exit 1; }

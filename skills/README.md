@@ -48,7 +48,7 @@ node /path/to/vitral/cli/dist/vitral.js --version     # prints 0.1.0
 ```
 
 Put a `vitral` on the `PATH` that runs that file (a shell alias or a one-line wrapper script), or use
-`./node_modules/.bin/vitral` in a project that installed the package. `vitral --help` starts with "Developer CLI for Vitral": if it does not,
+`./node_modules/.bin/vitral` in a project that installed the package. `vitral --help` prints "Developer CLI for Vitral": if it does not,
 you are running the engine binary.
 
 ## Credentials and safety
