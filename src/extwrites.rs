@@ -275,19 +275,26 @@ language sql immutable as $fn$
 $fn$;
 "#;
 
+/// Every SECURITY DEFINER function below pins `search_path = pg_catalog, <schema>, pg_temp` (the
+/// temporary schema last) and names its relations with the schema: a session that creates a TEMP
+/// table called `ext_pending`, `ext_mark` or `commits` (or a function in `pg_temp`) must not be
+/// able to make the owner write into it or run its triggers. Functions and operators are never
+/// looked up in `pg_temp` implicitly, and the transition tables (`new_rows`, `old_rows`) are
+/// named relations that take precedence over any table.
+///
 /// Stage, then arm (once per cycle), then insert the mark, in that order: with
 /// `SET CONSTRAINTS ALL IMMEDIATE` the flush fires inside the `insert into ext_mark` and resets the
 /// setting; setting it after the insert would leave it stuck and lose statements 2..n. The staging
 /// insert and the arming are outside any EXCEPTION block (no subtransaction per statement).
 const STAGE_SQL: &str = r#"
 create or replace function vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean)
-returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@ as $fn$
+returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare x text := pg_current_xact_id()::text;
 begin
-  insert into ext_pending (changes, tenants, wide) values (p_changes, p_tenants, p_wide);
+  insert into @SCHEMA@.ext_pending (changes, tenants, wide) values (p_changes, p_tenants, p_wide);
   if coalesce(current_setting('vitral.ext_mark', true), '') <> x then
     perform set_config('vitral.ext_mark', x, true);
-    insert into ext_mark default values;
+    insert into @SCHEMA@.ext_mark default values;
   end if;
 end $fn$;
 "#;
@@ -295,7 +302,7 @@ end $fn$;
 /// Runs at COMMIT (or at the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`).
 const FLUSH_SQL: &str = r#"
 create or replace function vitral_ext_flush() returns trigger
-language plpgsql security definer set search_path = pg_catalog, @SCHEMA@ as $fn$
+language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare
   x xid8 := pg_current_xact_id();
   v_changes jsonb;
@@ -305,24 +312,24 @@ declare
 begin
   -- Disarm first: a later write in this transaction arms again and gets its own flush.
   perform set_config('vitral.ext_mark', '', true);
-  delete from ext_mark where xid = x;
+  delete from @SCHEMA@.ext_mark where xid = x;
   -- An engine write (a pool without the application_name marker): its commit row is already
   -- there. Only rows with origin 'engine' count: this flush's own earlier 'ext' row has the same
   -- xid and must not make a second flush discard its changes.
-  if exists (select 1 from commits where xid = x and origin = 'engine') then
-    delete from ext_pending where xid = x;
+  if exists (select 1 from @SCHEMA@.commits where xid = x and origin = 'engine') then
+    delete from @SCHEMA@.ext_pending where xid = x;
     return null;
   end if;
-  select bool_or(wide) into v_wide from ext_pending where xid = x;
+  select bool_or(wide) into v_wide from @SCHEMA@.ext_pending where xid = x;
   if v_wide is null then
     return null;
   end if;
   select jsonb_agg(e.c order by p.seq, e.o) into v_changes
-    from ext_pending p cross join lateral jsonb_array_elements(p.changes) with ordinality as e(c, o)
+    from @SCHEMA@.ext_pending p cross join lateral jsonb_array_elements(p.changes) with ordinality as e(c, o)
    where p.xid = x;
   select coalesce(array_agg(distinct t), '{}') into v_tenants
-    from ext_pending p cross join lateral unnest(p.tenants) t where p.xid = x;
-  delete from ext_pending where xid = x;
+    from @SCHEMA@.ext_pending p cross join lateral unnest(p.tenants) t where p.xid = x;
+  delete from @SCHEMA@.ext_pending where xid = x;
 
   if not v_wide and cardinality(v_tenants) > @TENANT_CAP@ then
     v_wide := true;
@@ -348,7 +355,7 @@ begin
       perform pg_advisory_xact_lock(58235, k);
     end loop;
   end if;
-  insert into commits (changed, tenants, wide, origin, at)
+  insert into @SCHEMA@.commits (changed, tenants, wide, origin, at)
   values (v_changes, v_tenants, v_wide, 'ext', clock_timestamp());
   return null;
 end $fn$;
@@ -357,7 +364,7 @@ end $fn$;
 /// One per operation: only the source of the rows differs (the transition tables).
 const CAPTURE_SQL: &str = r#"
 create or replace function vitral_ext_capture_@OP@() returns trigger
-language plpgsql security definer set search_path = pg_catalog, @SCHEMA@ as $fn$
+language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare
   v_n bigint;
   v_wide boolean;
@@ -409,7 +416,7 @@ end $fn$;
 
 const TRUNCATE_SQL: &str = r#"
 create or replace function vitral_ext_capture_trunc() returns trigger
-language plpgsql security definer set search_path = pg_catalog, @SCHEMA@ as $fn$
+language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 begin
   if current_setting('application_name', true) like 'vitral-engine%' then
     return null;
@@ -455,6 +462,26 @@ alter table documents enable always trigger vitral_ext_trunc;
 alter table ext_mark enable always trigger vitral_ext_flush;
 "#;
 
+/// Nothing here is meant to be called by a session: the trigger functions run as triggers, and the
+/// helpers run inside them as the owner. Functions are executable by PUBLIC by default, and
+/// `vitral_ext_stage` is a plain function (not a trigger function): left open, any role that can
+/// reach the schema could write `commits` and take the engine's advisory locks as the owner. A
+/// direct call of a trigger function fails anyway ("trigger functions can only be called as
+/// triggers"); the revoke is for good measure. Part of the install text, so part of the fingerprint.
+const REVOKE_SQL: &str = r#"
+revoke execute on function @SCHEMA@.vitral_tenant_key(text) from public;
+revoke execute on function @SCHEMA@.vitral_ext_slim(jsonb) from public;
+revoke execute on function @SCHEMA@.vitral_ext_untrusted(text, jsonb) from public;
+revoke execute on function @SCHEMA@.vitral_ext_coarse(text, text) from public;
+revoke execute on function @SCHEMA@.vitral_ext_allowed(text) from public;
+revoke execute on function @SCHEMA@.vitral_ext_stage(jsonb, text[], boolean) from public;
+revoke execute on function @SCHEMA@.vitral_ext_flush() from public;
+revoke execute on function @SCHEMA@.vitral_ext_capture_ins() from public;
+revoke execute on function @SCHEMA@.vitral_ext_capture_upd() from public;
+revoke execute on function @SCHEMA@.vitral_ext_capture_del() from public;
+revoke execute on function @SCHEMA@.vitral_ext_capture_trunc() from public;
+"#;
+
 const DROP_SQL: &str = r#"
 drop trigger if exists vitral_ext_ins on documents;
 drop trigger if exists vitral_ext_upd on documents;
@@ -474,9 +501,10 @@ drop function if exists vitral_ext_coarse(text, text);
 drop function if exists vitral_tenant_key(text);
 "#;
 
-/// The full install script for `schema`. The same text and settings give the same fingerprint,
-/// so a boot with an unchanged configuration runs no DDL.
-pub fn install_sql(schema: &str, cfg: &Config) -> String {
+/// The install script for `schema`, in two parts: the staging tables and the tenant-key function
+/// (what the parity probe needs), then everything else. The same text and settings give the same
+/// fingerprint, so a boot with an unchanged configuration runs no DDL.
+fn install_parts(schema: &str, cfg: &Config) -> (String, String) {
     let schema = quote_ident(schema);
     let sub = |text: &str| {
         text.replace("@SCHEMA@", &schema)
@@ -494,9 +522,10 @@ pub fn install_sql(schema: &str, cfg: &Config) -> String {
             .join(", "),
         cfg.allowed_expr()
     );
+    let mut pre = String::new();
+    pre.push_str(TABLES_SQL);
+    pre.push_str(TENANT_KEY_SQL);
     let mut sql = String::new();
-    sql.push_str(TABLES_SQL);
-    sql.push_str(TENANT_KEY_SQL);
     sql.push_str(HELPERS_SQL);
     sql.push_str(&allowed);
     sql.push_str(&sub(STAGE_SQL));
@@ -514,8 +543,15 @@ pub fn install_sql(schema: &str, cfg: &Config) -> String {
         );
     }
     sql.push_str(&sub(TRUNCATE_SQL));
+    sql.push_str(&sub(REVOKE_SQL));
     sql.push_str(TRIGGERS_SQL);
-    sql
+    (pre, sql)
+}
+
+/// The full install script (both parts).
+pub fn install_sql(schema: &str, cfg: &Config) -> String {
+    let (pre, rest) = install_parts(schema, cfg);
+    format!("{pre}{rest}")
 }
 
 pub fn fingerprint(sql: &str) -> String {
@@ -527,9 +563,20 @@ pub fn fingerprint(sql: &str) -> String {
 
 /// Boot step. Enabled: install or upgrade the objects (idempotent, serialized by an advisory
 /// lock, DDL under a short `lock_timeout` with retries) and check that the SQL tenant key agrees
-/// with the Rust one. Disabled: drop the objects if a previous run left them (a catalog lookup
-/// first, so a normal boot takes no lock on `documents`).
+/// with the Rust one, before any trigger exists. Disabled: drop the objects if a previous run left
+/// them (a catalog lookup first, so a normal boot takes no lock on `documents`).
 pub async fn ensure(pool: &PgPool, cfg: &Config) -> Result<(), String> {
+    ensure_with(pool, cfg, crate::mutate::tenant_key).await
+}
+
+/// `ensure` with the Rust side of the tenant-key check as a parameter, so a test can make it
+/// disagree. Production passes `mutate::tenant_key`.
+#[doc(hidden)]
+pub async fn ensure_with(
+    pool: &PgPool,
+    cfg: &Config,
+    rust_key: fn(&str) -> i32,
+) -> Result<(), String> {
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(pool)
         .await
@@ -539,12 +586,39 @@ pub async fn ensure(pool: &PgPool, cfg: &Config) -> Result<(), String> {
         if installed == 0 {
             return Ok(());
         }
-        return run_locked(pool, &Job::Remove).await;
+        return match run_locked(pool, &Job::Remove, rust_key).await {
+            Ok(()) => Ok(()),
+            // The objects belong to another role (for example after a restore without ownership)
+            // and this role may not drop them. Starting matters more than the cleanup: the
+            // leftover triggers keep capturing until someone with the right role drops them.
+            Err(fail) if fail.code.as_deref() == Some("42501") => {
+                eprintln!(
+                    "vitral: external writes are off, but the capture objects are still installed \
+                     and this role cannot drop them ({}); starting anyway. Drop the `vitral_ext_*` \
+                     triggers and functions as their owner, or fix their ownership",
+                    fail.msg
+                );
+                Ok(())
+            }
+            Err(fail) => Err(fail.msg),
+        };
     }
-    let sql = install_sql(&schema, cfg);
-    let print = fingerprint(&sql);
-    run_locked(pool, &Job::Install { schema, sql, print }).await?;
-    probe_tenant_key(pool).await
+    let (pre, rest) = install_parts(&schema, cfg);
+    let print = fingerprint(&format!("{pre}{rest}"));
+    let job = Job::Install {
+        schema,
+        pre,
+        rest,
+        print,
+    };
+    run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
+    // An unchanged install skips the check above, but the Rust key may have changed since: check
+    // again, and take the capture out rather than leave it running on mismatched locks.
+    if let Err(err) = probe_with(pool, rust_key).await {
+        let _ = run_locked(pool, &Job::Remove, rust_key).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 async fn installed_triggers(pool: &PgPool, schema: &str) -> Result<i64, String> {
@@ -563,10 +637,29 @@ async fn installed_triggers(pool: &PgPool, schema: &str) -> Result<i64, String> 
 enum Job {
     Install {
         schema: String,
-        sql: String,
+        pre: String,
+        rest: String,
         print: String,
     },
     Remove,
+}
+
+/// Why a job failed: the message, and the SQLSTATE when Postgres gave one.
+struct Fail {
+    code: Option<String>,
+    msg: String,
+}
+
+enum JobError {
+    Db(sqlx::Error),
+    /// The tenant-key check failed (nothing was installed).
+    Key(String),
+}
+
+impl From<sqlx::Error> for JobError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Db(err)
+    }
 }
 
 const TRIES: u32 = 30;
@@ -574,31 +667,39 @@ const TRIES: u32 = 30;
 /// Runs the job on a dedicated connection with a short `lock_timeout`, retrying when the lock
 /// cannot be had (55P03) or on a deadlock (40P01): DDL on `documents` must not stall the engine's
 /// own writes behind a long external transaction.
-async fn run_locked(pool: &PgPool, job: &Job) -> Result<(), String> {
+async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Result<(), Fail> {
+    let plain = |msg: String| Fail { code: None, msg };
     let mut conn = sqlx::postgres::PgConnection::connect_with(&*pool.connect_options())
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| plain(err.to_string()))?;
     sqlx::query(&format!(
         "SET lock_timeout = '{}ms'",
         crate::db::SCHEMA_LOCK_TIMEOUT_MS
     ))
     .execute(&mut conn)
     .await
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| plain(err.to_string()))?;
     let mut last = String::new();
     for attempt in 0..TRIES {
         let out = match job {
-            Job::Install { schema, sql, print } => {
-                install_once(&mut conn, schema, sql, print).await
-            }
-            Job::Remove => remove_once(&mut conn).await,
+            Job::Install {
+                schema,
+                pre,
+                rest,
+                print,
+            } => install_once(&mut conn, schema, pre, rest, print, rust_key).await,
+            Job::Remove => remove_once(&mut conn).await.map_err(JobError::from),
         };
         match out {
             Ok(()) => {
                 let _ = conn.close().await;
                 return Ok(());
             }
-            Err(err) => {
+            Err(JobError::Key(msg)) => {
+                let _ = conn.close().await;
+                return Err(plain(msg));
+            }
+            Err(JobError::Db(err)) => {
                 let code = err
                     .as_database_error()
                     .and_then(|e| e.code().map(|c| c.to_string()));
@@ -609,22 +710,27 @@ async fn run_locked(pool: &PgPool, job: &Job) -> Result<(), String> {
                     continue;
                 }
                 let _ = conn.close().await;
-                return Err(format!("{err} in: external writes"));
+                return Err(Fail {
+                    code,
+                    msg: format!("{err} in: external writes"),
+                });
             }
         }
     }
     let _ = conn.close().await;
-    Err(format!(
+    Err(plain(format!(
         "external writes: could not get the lock on `documents` ({last})"
-    ))
+    )))
 }
 
 async fn install_once(
     conn: &mut sqlx::postgres::PgConnection,
     schema: &str,
-    sql: &str,
+    pre: &str,
+    rest: &str,
     print: &str,
-) -> Result<(), sqlx::Error> {
+    rust_key: fn(&str) -> i32,
+) -> Result<(), JobError> {
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
         .bind(DDL_LOCK_CLASS)
@@ -646,9 +752,13 @@ async fn install_once(
     .fetch_one(&mut *tx)
     .await?;
     if current.as_deref() == Some(print) && present == TRIGGERS.len() as i64 {
-        return tx.commit().await;
+        return Ok(tx.commit().await?);
     }
-    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+    // The key function first, and the parity check on it, before a trigger exists: on a mismatch
+    // the transaction rolls back and nothing is left installed.
+    sqlx::raw_sql(pre).execute(&mut *tx).await?;
+    check_key(&mut tx, rust_key).await?;
+    sqlx::raw_sql(rest).execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO schema_state (name, hash, applied_at) VALUES ($1, $2, now()) \
          ON CONFLICT (name) DO UPDATE SET hash = EXCLUDED.hash, applied_at = now()",
@@ -657,7 +767,7 @@ async fn install_once(
     .bind(print)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    Ok(tx.commit().await?)
 }
 
 /// Drops the triggers and functions, and leaves the staging tables and the `commits` columns.
@@ -688,23 +798,43 @@ pub const PROBE_TENANTS: [&str; 8] = [
 ];
 
 /// The flush takes its locks through `vitral_tenant_key`; if it ever disagreed with
-/// `mutate::tenant_key`, optimistic validation would silently lose soundness. Refuse to start.
-pub async fn probe_tenant_key(pool: &PgPool) -> Result<(), String> {
+/// `mutate::tenant_key`, optimistic validation would silently lose soundness.
+async fn check_key(
+    conn: &mut sqlx::postgres::PgConnection,
+    rust_key: fn(&str) -> i32,
+) -> Result<(), JobError> {
     for tenant in PROBE_TENANTS {
         let sql: i32 = sqlx::query_scalar("SELECT vitral_tenant_key($1)")
             .bind(tenant)
-            .fetch_one(pool)
-            .await
-            .map_err(|err| format!("{err} in: external writes"))?;
-        let rust = crate::mutate::tenant_key(tenant);
+            .fetch_one(&mut *conn)
+            .await?;
+        let rust = rust_key(tenant);
         if sql != rust {
-            return Err(format!(
+            return Err(JobError::Key(format!(
                 "external writes: vitral_tenant_key({tenant:?}) = {sql} but the engine computes {rust}; \
                  refusing to enable the capture"
-            ));
+            )));
         }
     }
     Ok(())
+}
+
+async fn probe_with(pool: &PgPool, rust_key: fn(&str) -> i32) -> Result<(), String> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    check_key(&mut conn, rust_key)
+        .await
+        .map_err(|err| match err {
+            JobError::Key(msg) => format!("{msg} (the capture objects were removed)"),
+            JobError::Db(err) => format!("{err} in: external writes"),
+        })
+}
+
+/// Checks the SQL tenant key against the Rust one on a pooled connection.
+pub async fn probe_tenant_key(pool: &PgPool) -> Result<(), String> {
+    probe_with(pool, crate::mutate::tenant_key).await
 }
 
 #[cfg(test)]

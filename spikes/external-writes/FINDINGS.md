@@ -19,13 +19,13 @@ holds only these notes: the code is in the engine.
 
 | Piece | Where |
 |---|---|
-| Config (`VITRAL_EXTERNAL_WRITES`, three caps), generated SQL objects, idempotent install under an advisory lock with `lock_timeout` retries, removal when off, start-up probe that the SQL tenant key equals `mutate::tenant_key` | `src/extwrites.rs` |
+| Config (`VITRAL_EXTERNAL_WRITES`, three caps), generated SQL objects, idempotent install under an advisory lock with `lock_timeout` retries, removal when off (a permission error on removal is logged and start-up continues), tenant-key parity check that runs inside the install before any trigger exists (and again at every start, removing the objects on failure). `SECURITY DEFINER` functions pin `search_path = pg_catalog, <schema>, pg_temp` and qualify their relations; `EXECUTE` is revoked from `PUBLIC` on every function | `src/extwrites.rs` |
 | `commits.origin` and `commits.wide` (constant defaults); the three tenant-scoped predicates over `commits` now read `wide OR tenants && ...` (query tag, "no lower in-scope commit" guard, mutation validation) | `schema.sql`, `src/query.rs` (2), `src/mutate.rs` (1) |
-| Coarse changes: `{"$unknown": true}` before/after means "rows not listed"; `id: "*"`; `tenantId: "*"` means every tenant; `table: "*"` means every table | `src/anno.rs` (`hit`, `ChangeIndex`) |
+| Coarse changes: `{"$unknown": true}` before/after means "rows not listed"; `id: "*"`; `tenantId: "*"` means every tenant; `table: "*"` means every table, but only together with the coarse marker (a table literally named `*` is an ordinary table) | `src/anno.rs` (`hit`, `ChangeIndex`, `is_global`) |
 | Optional `tenant` on `Read::Point` and `Read::Index`, filled by `Session::read` from the hint it already receives; a coarse change of tenant A matches those reads only when their tenant is A or unknown | `src/anno.rs`, `src/db.rs` and the four call sites that build the reads (no behavior change for them) |
-| Engine pools carry `application_name = vitral-engine` when the feature is on (the triggers skip those sessions) | `src/db.rs` |
+| Engine pools carry `application_name = vitral-engine` when the feature is on (the triggers skip those sessions); the option builder (`pool_options`) is unit-tested | `src/db.rs` |
 | `Engine::boot_with_ext` and `TestServer::start_ext`: explicit configuration, since tests share a process | `src/subscribe.rs`, `src/harness.rs` |
-| Tests | `tests/it/external_writes.rs` (24, one ignored probe), `tests/external_writes_locks.rs` (own binary: it holds the scope lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
+| Tests | `tests/it/external_writes.rs` (28, one ignored probe), `tests/external_writes_locks.rs` and `tests/external_writes_tag.rs` (own binaries: they hold the engine's scope lock / the sequencer's database-wide lock by hand), unit tests in `src/anno.rs`, `src/db.rs`, `src/extwrites.rs` |
 
 ### How a write travels
 
@@ -71,11 +71,25 @@ holds only these notes: the code is in the engine.
   transaction changed and committed that row, runs again and returns the new value; the same
   scenario on a table outside the allowlist commits on the stale value (the control). A table-wide
   external commit, which carries no tenant, makes a tenant-scoped mutation conflict only because of
-  the `wide` predicate. A tenant-scoped query's tag covers a visible, still unnumbered wide commit.
+  the `wide` predicate. A tenant-scoped query's tag covers a visible, still unnumbered wide commit, and the "no lower in-scope commit" guard refuses a tag when a wide commit the snapshot did not see was numbered below a visible in-scope commit (both with the sequencer held by hand, so they do not depend on its tick).
 - An external COMMIT waits for an engine-style holder of the same tenant lock and not for another
   tenant; a table-wide external COMMIT waits for any holder; 30 rounds of a two-tenant external
   transaction (keys on both sides of 2^31, statements in the opposite order) against an engine-style
   locker never deadlock.
+- A session that holds only DML on `documents` (and `TEMPORARY`) plants temporary tables named
+  `ext_pending`, `ext_mark`, `commits`, `new_rows` and `old_rows`, each with a trigger that would
+  run a function of its own: captures still land in the real tables (autocommit and a multi-
+  statement transaction), none of the look-alikes is touched and no trigger of the session runs.
+- No function the install creates is executable by `PUBLIC` (checked in the catalog). A role with
+  `USAGE` on the schema and nothing else gets `permission denied for function` on
+  `vitral_ext_stage` and the helpers, including inside `SET CONSTRAINTS ALL IMMEDIATE` (so it can
+  neither write `commits` nor take the scope lock); a role with no grants gets `permission denied
+  for schema`. The trigger functions are not callable as functions even by the owner.
+- A tenant-key mismatch (the Rust side is skewed in the test) installs nothing: no trigger, no
+  function, no staging table, no `schema_state` row. On an unchanged install the later check
+  removes the objects.
+- Disabling with a login role that does not own `documents`: the drop fails with `42501`, the engine
+  logs and continues, the objects remain; the owner can still remove them.
 - `vitral_tenant_key` equals `mutate::tenant_key` on 800+ strings (multi-byte, 64+ bytes, keys of
   both signs). SQL-built `changed` decodes with `db::changes_from` and equals `anno::slim` on the
   test document.
@@ -83,8 +97,10 @@ holds only these notes: the code is in the engine.
   the functions; turning it off removes the triggers and functions.
 - Negative controls (each makes the matching test fail, then reverted): unsigned lock order
   (deadlock), arming after the mark insert, no `wide` predicate in validation, no `wide` predicate
-  in the query tag, dedupe on any row of the `xid`, staging insert inside an `EXCEPTION` block, no
-  tenant on the reads.
+  in the query tag (the query answers at once instead of waiting for the number), no `wide`
+  predicate in the "no lower in-scope commit" guard (no re-read), dedupe on any row of the `xid`,
+  staging insert inside an `EXCEPTION` block, no tenant on the reads, unqualified relations with
+  `pg_temp` first on the search path (the captures are lost to the planted tables).
 
 ## Measured costs
 
@@ -119,7 +135,9 @@ tick plus the re-run.
    `DISABLE TRIGGER` imports).
 4. No watchdog: a dropped or disabled trigger, a changed owner (for example after a restore without
    ownership) and a function owned by another role are only repaired by the next start. Boot checks
-   trigger presence and fingerprint, not ownership.
+   trigger presence and fingerprint, not ownership. With the feature on and objects owned by
+   another role the install cannot replace them and the engine refuses to start; with it off the
+   engine logs a warning and starts, and the leftover triggers keep capturing until dropped.
 5. Configuration is the environment variable only: no per-table option next to the schema, no
    exclude list, no config file.
 6. Undecodable `commits.changed` rows are skipped silently by the fan-out drain (existing
@@ -134,7 +152,14 @@ tick plus the re-run.
     the flush point, a multi-flush transaction that widens (shared to exclusive scope lock), a
     `lock_timeout` hit during the COMMIT-time step, and the DDL retry behind a long external
     transaction. The docs describe the expected behavior; none is measured here.
-11. Backup and restore were not exercised with the feature on. The objects live in the engine's
+11. Hardening scope: only relations are schema-qualified. Functions and operators are resolved
+    through `pg_catalog, <schema>` and Postgres never looks in `pg_temp` for them implicitly; a
+    role that may create objects in the engine's schema, or a superuser, is outside the model. The
+    attack tests use `SET ROLE` on a superuser connection (the privilege check is the same) except
+    for the removal test, which logs in as a real role. The production marker path is covered by a
+    unit test of the option builder, not by a pool that reads the environment (that read is one
+    line in `connect_pool`).
+12. Backup and restore were not exercised with the feature on. The objects live in the engine's
     schema, so a dump carries them; nothing re-checks their owner after a restore.
 
 ## Open questions

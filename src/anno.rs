@@ -176,12 +176,17 @@ impl<'a> ChangeIndex<'a> {
     /// The first commit after `after` that touches this read.
     fn first_touch_one(&self, read: &Read, after: i64) -> Option<i64> {
         // A global change (`table: "*"`, from `TRUNCATE documents`) touches every document read.
+        // Only a coarse one counts: a document table literally named `*` is an ordinary table.
         let global = if matches!(read, Read::Session { .. }) {
             None
         } else {
-            self.by_table
-                .get(GLOBAL)
-                .and_then(|changes| changes.iter().map(|(num, _)| *num).filter(|n| *n > after).min())
+            self.by_table.get(GLOBAL).and_then(|changes| {
+                changes
+                    .iter()
+                    .filter(|(num, change)| *num > after && is_global(change))
+                    .map(|(num, _)| *num)
+                    .min()
+            })
         };
         let own = self.first_touch_in_table(read, after);
         match (global, own) {
@@ -247,6 +252,12 @@ fn coarse_tenant(change: &Change) -> Option<&str> {
     unknown.then_some(change.tenant_id.as_str())
 }
 
+/// A change to every table: `table: "*"` AND the coarse marker. The triggers always write both;
+/// without the marker a table named `*` is an ordinary table.
+fn is_global(change: &Change) -> bool {
+    change.table == GLOBAL && coarse_tenant(change).is_some()
+}
+
 /// What a coarse change of `owner` (a tenant, or `*`) does to a read confined to `tenant`.
 /// A read whose tenant is not known is hit by every tenant's coarse change: over-invalidated,
 /// never missed.
@@ -258,7 +269,7 @@ fn hit(read: &Read, change: &Change) -> bool {
     if let Read::Session { sid } = read {
         return change.table == "auth_sessions" && change.id == *sid;
     }
-    if change.table == GLOBAL {
+    if is_global(change) {
         return true;
     }
     if let Some(owner) = coarse_tenant(change) {
@@ -760,6 +771,25 @@ mod coarse_tests {
             assert!(hits(&read, &global), "{read:?}");
         }
         assert!(!hits(&Read::Session { sid: "s".into() }, &global));
+    }
+
+    #[test]
+    fn a_table_literally_named_star_is_not_global_without_the_coarse_marker() {
+        let plain = Change {
+            table: "*".into(),
+            id: "x1".into(),
+            tenant_id: "A".into(),
+            before: None,
+            after: Some(json!({"id": "x1", "tenantId": "A"})),
+        };
+        for read in [point(Some("A")), index(Some("A")), equality(Some("A")), collection("A")] {
+            assert!(!hits(&read, &plain), "{read:?}");
+        }
+        // It is still an ordinary table: a read of table `*` sees its own rows.
+        let own = Read::Point { table: "*".into(), id: "x1".into(), tenant: Some("A".into()) };
+        assert!(hits(&own, &plain));
+        // With the marker it is global again.
+        assert!(hits(&point(Some("A")), &coarse("*", "*")));
     }
 
     #[test]

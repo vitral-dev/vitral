@@ -34,12 +34,32 @@ schema, under an advisory lock so that two engines starting together do not coll
 
 The engine's database role must own `documents`. The DDL runs under a short `lock_timeout` and
 retries, so it does not stall engine writes behind a long transaction. The installed version is
-fingerprinted (allowlist, caps and function bodies), so a boot with the same settings runs no DDL.
-It also checks that the SQL key used for locking equals the engine's (`tenant_key`) and refuses to
-start if not.
+fingerprinted (allowlist, caps, function bodies and privileges), so a boot with the same settings
+runs no DDL, and an upgrade of the capture code is applied at the next start.
+
+Before any trigger exists, the install checks that the SQL key used for locking equals the
+engine's (`tenant_key`). On a mismatch it refuses to start and leaves nothing installed (the whole
+install rolls back). The check also runs at every start when nothing needs installing: if it fails
+then, the capture objects are removed and the engine refuses to start.
+
+**Privileges.** The capture functions run as the owner (`SECURITY DEFINER`), so they are
+hardened: each one pins `search_path = pg_catalog, <schema>, pg_temp` (the session's temporary
+schema is searched last) and names its tables with the schema, so a writer that creates `TEMP`
+tables or functions called `ext_pending`, `ext_mark`, `commits` and so on cannot make the owner
+write into them or run their triggers. `EXECUTE` is revoked from `PUBLIC` on every `vitral_*`
+function the install creates, so a role that can reach the schema cannot call the staging function
+(it would write `commits` and take the engine's advisory locks as the owner). The trigger functions
+cannot be called as functions at all (`trigger functions can only be called as triggers`); the
+revoke on them is belt and braces. A writer needs only DML on `documents`: no grant on the staging
+tables or the functions.
 
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
-The staging tables and the two `commits` columns stay.
+The staging tables and the two `commits` columns stay. If the objects are owned by a role other
+than the engine's (for example after `pg_restore --no-owner` run by another role) and the engine
+may not drop them, the engine logs a warning and **starts anyway**: the leftover triggers keep
+capturing until someone drops the `vitral_*` triggers and functions as their owner (or restores
+the ownership), and the engine retries at every start. With the feature on, the same situation
+means the install cannot replace the functions and the engine refuses to start.
 
 **Order of rollout.** Upgrade every engine first, then enable. Disable first, then downgrade. An
 older engine does not know the new kinds of change record and would re-run too little.
@@ -101,7 +121,12 @@ not a security boundary.)
   captured tables. The first makes the step run after every statement (every statement is still
   recorded, but the locks are then held until COMMIT); a prepared transaction keeps its locks until
   `COMMIT PREPARED`.
-- Writers are trusted: a raw write skips the engine's schema checks, quotas and access rules.
+- Writers are trusted: a raw write skips the engine's schema checks, quotas and access rules. They
+  are not trusted with the engine role: a writer with DML on `documents` only cannot reach the
+  capture helpers (above).
+- A document table literally named `*` is an ordinary table. Only the capture's own marker (the
+  coarse change the triggers write for `TRUNCATE` and for unattributable writes) counts as a change
+  to every table.
 
 ## What it does not do
 
@@ -112,6 +137,11 @@ not a security boundary.)
 - Not captured: `ALTER TABLE ... DISABLE TRIGGER`, a superuser dropping the triggers, a migration
   that recreates `documents` (the next start reinstalls), rows applied by logical replication
   (it fires row triggers only), `files`, `auth_sessions` and the other engine tables.
+- Not measured: a transaction that starts row-level and then widens (the shared scope lock becomes
+  exclusive inside one transaction) can deadlock with another such writer and holds up new engine
+  commits while it waits; deferred checks queued after the COMMIT-time step run under the tenant
+  locks; `SET CONSTRAINTS ALL IMMEDIATE` holds the locks until COMMIT. None loses data silently
+  (the writer's transaction aborts and rolls back), but they are failure modes a writer can see.
 - No debounce and no limit on table-wide changes: a writer that keeps committing table-wide changes
   re-runs every subscriber of that table each time, and each one stops all engine commits while it
   holds the scope lock.

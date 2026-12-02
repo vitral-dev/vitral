@@ -121,19 +121,31 @@ pub async fn pool_for_app(
     connect_pool(url, schema, Some(application_name)).await
 }
 
+/// Connection options of every engine pool. With the external-writes capture on, the sessions
+/// carry the marker `application_name` the triggers skip (the engine's own writes already have
+/// their commit row); an explicit name (tests) wins.
+fn pool_options(
+    url: &str,
+    schema: &str,
+    application_name: Option<&str>,
+    ext_on: bool,
+) -> Result<PgConnectOptions, String> {
+    let mut opts = options_for(url, schema)?;
+    if let Some(name) = application_name {
+        opts = opts.application_name(name);
+    } else if ext_on {
+        opts = opts.application_name(crate::extwrites::ENGINE_APP);
+    }
+    Ok(opts)
+}
+
 async fn connect_pool(
     url: &str,
     schema: &str,
     application_name: Option<&str>,
 ) -> Result<(PgPool, PgConnectOptions), String> {
-    let mut opts = options_for(url, schema)?;
-    if let Some(name) = application_name {
-        opts = opts.application_name(name);
-    } else if crate::extwrites::Config::from_env().is_ok_and(|cfg| cfg.enabled()) {
-        // The external-writes triggers skip sessions with this name: the engine's own writes
-        // already have their commit row.
-        opts = opts.application_name(crate::extwrites::ENGINE_APP);
-    }
+    let ext_on = crate::extwrites::Config::from_env().is_ok_and(|cfg| cfg.enabled());
+    let opts = pool_options(url, schema, application_name, ext_on)?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(crate::limits::acquire_timeout())
         .max_connections(crate::limits::env_usize("DATABASE_POOL_SIZE", 8).clamp(1, 256) as u32)
@@ -1711,6 +1723,28 @@ mod tests {
             prepare_replace("a", "t", json!(1)),
             Err(OpErr::User(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod pool_marker_tests {
+    use super::*;
+
+    const URL: &str = "postgres://u@127.0.0.1:1/d";
+
+    fn name(ext_on: bool, explicit: Option<&str>) -> Option<String> {
+        pool_options(URL, "s", explicit, ext_on)
+            .unwrap()
+            .get_application_name()
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn engine_pools_carry_the_marker_only_when_the_capture_is_on() {
+        assert_eq!(name(true, None).as_deref(), Some(crate::extwrites::ENGINE_APP));
+        assert_eq!(name(false, None), None);
+        // An explicit name (tests) wins over the marker.
+        assert_eq!(name(true, Some("x")).as_deref(), Some("x"));
     }
 }
 

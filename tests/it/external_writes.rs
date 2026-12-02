@@ -880,24 +880,291 @@ async fn a_tenant_scoped_mutation_conflicts_with_a_table_wide_external_commit() 
     );
 }
 
-/// A tenant-scoped query's tag covers a visible, still unnumbered wide commit: the query path
-/// numbers it before answering, so the subscriber starts from a commit at or after it.
+// The query-tag cases (a visible unnumbered table-wide commit; one the snapshot did not see) hold
+// the sequencer's database-wide lock, so they live in `tests/external_writes_tag.rs`, a binary of
+// their own.
+
+/// A role that is not the owner and holds only what its name says. `SET ROLE` on a plain
+/// connection makes the session act as it (the engine role stays the owner of every object).
+struct Low {
+    role: String,
+}
+
+impl Low {
+    async fn create(server: &TestServer, kind: &str, usage: bool, dml: bool) -> Self {
+        let role = format!("ext_{kind}_{}", server.schema());
+        let q = |name: &str| format!("\"{name}\"");
+        let mut sql = format!("CREATE ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE", q(&role));
+        if usage {
+            sql.push_str(&format!("; GRANT USAGE ON SCHEMA {} TO {}", q(server.schema()), q(&role)));
+        }
+        if dml {
+            // Some databases withhold TEMPORARY from PUBLIC; the writer here may create them.
+            let db: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(server.pool())
+                .await
+                .unwrap();
+            sql.push_str(&format!("; GRANT TEMPORARY ON DATABASE \"{db}\" TO {}", q(&role)));
+            sql.push_str(&format!(
+                "; GRANT SELECT, INSERT, UPDATE, DELETE ON {}.documents TO {}",
+                q(server.schema()),
+                q(&role)
+            ));
+        }
+        sqlx::raw_sql(&sql).execute(server.pool()).await.unwrap();
+        Self { role }
+    }
+
+    async fn become_it(&self, conn: &mut PgConnection) {
+        run(conn, &format!("SET ROLE \"{}\"", self.role)).await;
+    }
+
+    async fn drop_it(self, pool: &PgPool) {
+        let role = format!("\"{}\"", self.role);
+        sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// A session that may write documents (and nothing else) cannot make the owner run its code by
+/// planting temporary tables or functions under the names the capture functions use: they are
+/// SECURITY DEFINER, with `pg_temp` last on the search path and qualified relation names.
 #[tokio::test]
-async fn a_tenant_scoped_query_tag_covers_a_visible_wide_commit() {
+async fn temp_tables_planted_by_a_writer_never_run_as_the_owner_and_captures_still_land() {
     let server = start("orders").await;
-    harness::seed(server.pool(), "orders", "o1", "A", json!({"n": 1}))
-        .await
-        .unwrap();
-    let mut psql = raw(&server).await;
-    run(&mut psql, "TRUNCATE documents").await;
     let c = WsClient::connect(&server.url).await.unwrap();
-    let first = sub_list(&c, "s", "orders", "A").await;
-    let num: Option<i64> = sqlx::query_scalar("SELECT num FROM commits WHERE origin = 'ext'")
-        .fetch_one(server.pool())
+    sub_list(&c, "s", "orders", "A").await;
+    let low = Low::create(&server, "tmp", true, true).await;
+    let mut psql = raw(&server).await;
+    low.become_it(&mut psql).await;
+    // Look-alikes of every relation the definer functions touch, each with a trigger that would
+    // run `spy` (as the owner, if it ever fired from a definer function).
+    run(
+        &mut psql,
+        "CREATE TEMP TABLE seen (tbl text, who text); \
+         CREATE FUNCTION pg_temp.spy() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+           BEGIN INSERT INTO pg_temp.seen VALUES (TG_TABLE_NAME, current_user); RETURN NULL; END $f$; \
+         CREATE TEMP TABLE ext_pending (seq bigserial primary key, xid xid8 DEFAULT pg_current_xact_id(), \
+           changes jsonb, tenants text[], wide boolean); \
+         CREATE TEMP TABLE ext_mark (xid xid8 DEFAULT pg_current_xact_id()); \
+         CREATE TEMP TABLE commits (id bigserial, changed jsonb, tenants text[], wide boolean, \
+           origin text DEFAULT 'engine', xid xid8 DEFAULT pg_current_xact_id(), num bigint, at timestamptz); \
+         CREATE TEMP TABLE new_rows (table_name text, id text, tenant_id text, data jsonb); \
+         CREATE TEMP TABLE old_rows (table_name text, id text, tenant_id text, data jsonb); \
+         CREATE TRIGGER spy_p AFTER INSERT OR DELETE ON pg_temp.ext_pending FOR EACH ROW EXECUTE FUNCTION pg_temp.spy(); \
+         CREATE TRIGGER spy_m AFTER INSERT OR DELETE ON pg_temp.ext_mark FOR EACH ROW EXECUTE FUNCTION pg_temp.spy(); \
+         CREATE TRIGGER spy_c AFTER INSERT OR DELETE ON pg_temp.commits FOR EACH ROW EXECUTE FUNCTION pg_temp.spy();",
+    )
+    .await;
+
+    // Autocommit statements, then a transaction with an insert and an update.
+    run(&mut psql, &doc_sql("orders", "t1", "A")).await;
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql(&doc_sql("orders", "t2", "A"))
+        .execute(&mut *tx)
         .await
         .unwrap();
-    let num = num.expect("the query numbered the commit it saw");
-    assert!(harness::as_i64(&first["commit"]) >= num, "{first} vs {num}");
+    sqlx::raw_sql("UPDATE documents SET data = jsonb_set(data, '{n}', '5') WHERE table_name = 'orders' AND id = 't1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // The capture landed in the real tables, and nothing of the look-alikes was touched.
+    assert_eq!(ext_commits(server.pool()).await, 2, "one commit per statement / transaction");
+    assert_staging_empty(server.pool()).await;
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM pg_temp.seen), (SELECT count(*) FROM pg_temp.ext_pending), \
+                (SELECT count(*) FROM pg_temp.ext_mark), (SELECT count(*) FROM pg_temp.commits)",
+    )
+    .fetch_one(&mut psql)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0, 0), "no trigger of the session ran as the owner");
+    wait_ids(&c, "s", &["t1", "t2"]).await;
+
+    low.drop_it(server.pool()).await;
+    server.shutdown().await;
+}
+
+/// Nothing the capture installs is callable by PUBLIC: `vitral_ext_stage` is a plain function
+/// that writes `commits` and takes the engine's advisory locks as the owner.
+#[tokio::test]
+async fn a_role_without_grants_cannot_call_the_capture_helpers() {
+    let server = start("orders").await;
+    // Every installed function, trigger functions included, has no EXECUTE for PUBLIC.
+    let open: i64 = count(
+        server.pool(),
+        "SELECT count(*) FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace \
+         AND p.proname LIKE 'vitral\\_%' \
+         AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) a \
+                                          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'))",
+    )
+    .await;
+    assert_eq!(open, 0, "a function is executable by PUBLIC");
+    assert!(functions(server.pool()).await >= 11);
+
+    // A role that can reach the schema and call nothing: `permission denied for function`.
+    let low = Low::create(&server, "noexec", true, false).await;
+    let mut psql = raw(&server).await;
+    low.become_it(&mut psql).await;
+    for call in [
+        "SELECT vitral_ext_stage('[]'::jsonb, '{}', true)",
+        "SELECT vitral_tenant_key('a')",
+        "SELECT vitral_ext_coarse('t', 'a')",
+    ] {
+        let err = sqlx::raw_sql(call).execute(&mut psql).await.unwrap_err();
+        let db = err.as_database_error().unwrap_or_else(|| panic!("{err}"));
+        assert_eq!(db.code().as_deref(), Some("42501"), "{call}: {err}");
+        assert!(db.message().contains("permission denied for function"), "{call}: {err}");
+    }
+    // The held-lock attack from the review (`SET CONSTRAINTS ALL IMMEDIATE`, then a wide stage)
+    // gets the same answer and takes no lock.
+    let mut tx = psql.begin().await.unwrap();
+    sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await.unwrap();
+    assert!(
+        sqlx::raw_sql("SELECT vitral_ext_stage('[]'::jsonb, '{}', true)")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(count(server.pool(), "SELECT count(*) FROM commits").await, 0);
+    drop(psql);
+    low.drop_it(server.pool()).await;
+
+    // A role with no grants at all does not even reach the schema.
+    let none = Low::create(&server, "none", false, false).await;
+    let mut psql = raw(&server).await;
+    none.become_it(&mut psql).await;
+    let err = sqlx::raw_sql(&format!(
+        "SELECT \"{}\".vitral_ext_stage('[]'::jsonb, '{{}}', true)",
+        server.schema()
+    ))
+    .execute(&mut psql)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("42501"),
+        "{err}"
+    );
+    drop(psql);
+    none.drop_it(server.pool()).await;
+
+    // A trigger function is not callable as a function even by the owner.
+    for f in ["vitral_ext_capture_ins", "vitral_ext_capture_trunc", "vitral_ext_flush"] {
+        let err = sqlx::query(&format!("SELECT {f}()"))
+            .execute(server.pool())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("trigger functions can only be called as triggers"),
+            "{f}: {err}"
+        );
+    }
+    server.shutdown().await;
+}
+
+/// Skews the Rust side of the tenant-key check, as a future change of `mutate::tenant_key` would.
+fn skewed_key(tenant: &str) -> i32 {
+    vitral::mutate::tenant_key(tenant).wrapping_add(1)
+}
+
+async fn nothing_installed(pool: &PgPool) {
+    assert_eq!(triggers(pool).await, 0);
+    assert_eq!(functions(pool).await, 0);
+}
+
+/// A tenant-key mismatch is found before any trigger exists: nothing is installed, not even the
+/// staging tables, and the writers' statements are untouched.
+#[tokio::test]
+async fn a_tenant_key_mismatch_installs_nothing() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    let pool = server.pool();
+    let err = vitral::extwrites::ensure_with(pool, &Config::parse("orders").unwrap(), skewed_key)
+        .await
+        .unwrap_err();
+    assert!(err.contains("refusing to enable"), "{err}");
+    nothing_installed(pool).await;
+    let tables: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('ext_pending')::text")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(tables, None, "the staging tables were rolled back too");
+    let state = count(pool, "SELECT count(*) FROM schema_state WHERE name = 'ext_capture'").await;
+    assert_eq!(state, 0);
+    let mut psql = raw(&server).await;
+    run(&mut psql, &doc_sql("orders", "o1", "A")).await;
+    assert_eq!(count(pool, "SELECT count(*) FROM commits").await, 0);
+    // The same configuration with the right key installs.
+    vitral::extwrites::ensure(pool, &Config::parse("orders").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    server.shutdown().await;
+}
+
+/// An install that is already there skips its DDL but not the key check: a mismatch removes it.
+#[tokio::test]
+async fn a_tenant_key_mismatch_on_an_existing_install_removes_it() {
+    let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
+    let pool = server.pool();
+    let on = Config::parse("orders").unwrap();
+    vitral::extwrites::ensure(pool, &on).await.unwrap();
+    assert_eq!(triggers(pool).await, 5);
+    let err = vitral::extwrites::ensure_with(pool, &on, skewed_key)
+        .await
+        .unwrap_err();
+    assert!(err.contains("refusing to enable") && err.contains("removed"), "{err}");
+    nothing_installed(pool).await;
+    server.shutdown().await;
+}
+
+/// Turning the feature off with objects this role cannot drop (owned by another role after a
+/// restore without ownership) logs and starts anyway; any other error still refuses.
+#[tokio::test]
+async fn turning_it_off_without_the_right_to_drop_logs_and_continues() {
+    let server = start("orders").await;
+    assert_eq!(triggers(server.pool()).await, 5);
+    // An engine role that is not the owner of `documents` (it may use the schema).
+    let role = format!("ext_np_{}", server.schema());
+    let schema = server.schema().to_string();
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'np'; \
+         GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\"; \
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA \"{schema}\" TO \"{role}\""
+    ))
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let opts = vitral::db::options_for(&url, &schema)
+        .unwrap()
+        .username(&role)
+        .password("np");
+    let np = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    vitral::extwrites::ensure(&np, &Config::off())
+        .await
+        .expect("a role that cannot drop the objects still starts");
+    assert_eq!(triggers(server.pool()).await, 5, "the objects are still there");
+    np.close().await;
+    sqlx::raw_sql(&format!("DROP OWNED BY \"{role}\"; DROP ROLE \"{role}\""))
+        .execute(server.pool())
+        .await
+        .unwrap();
+    // The owner can still turn it off.
+    vitral::extwrites::ensure(server.pool(), &Config::off())
+        .await
+        .unwrap();
+    nothing_installed(server.pool()).await;
     server.shutdown().await;
 }
 
