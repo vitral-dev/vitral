@@ -478,6 +478,11 @@ declare const console: {
   assert(condition: unknown, ...data: unknown[]): void;
 };
 
+/** The component's install options, inlined by the developer CLI when the scene is bundled as a
+ * component (`cli/README.md`, Components, `__VITRAL_OPTIONS__`). Unset (the identifier is
+ * undefined) when the scene is loaded from `SCENES_DIR` or copied in. Read-only. */
+declare const __VITRAL_OPTIONS__: Readonly<Record<string, unknown>> | undefined;
+
 interface CronJobs {
   /** Every `every` (minimum 1 s), aligned to the epoch. Missed ticks run only once. */
   interval(name: string, every: { hours?: number; minutes?: number; seconds?: number }, fn: string, args?: unknown): CronJobs;
