@@ -6,7 +6,10 @@ import type { ResendOutcome, ResendTransient } from "./types";
 
 /** The app function bound to `onResult`, or `undefined` when the install left it unbound. */
 export function resendHookName(): string | undefined {
-  const hooks = __VITRAL_OPTIONS__.hooks;
+  // Always defined in the bundle the CLI builds for an installed app; the `typeof` guard is the one
+  // scenes/vitral.d.ts asks for, since the identifier does not exist in any other kind of bundle.
+  const options = typeof __VITRAL_OPTIONS__ === "undefined" ? undefined : __VITRAL_OPTIONS__;
+  const hooks = options?.hooks;
   if (hooks === null || typeof hooks !== "object") return undefined;
   const name = (hooks as Record<string, unknown>).onResult;
   return typeof name === "string" && name !== "" ? name : undefined;
