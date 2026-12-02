@@ -18,6 +18,9 @@
       "types": "./dist/config.d.ts",
       "default": "./dist/config.js"
     },
+    "./component-globals": {
+      "types": "./dist/component-globals.d.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [

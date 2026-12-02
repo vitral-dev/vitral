@@ -1,5 +1,6 @@
 // Bundles the scene files into the one JavaScript *script* the engine evaluates as the `app` unit,
 // and a component's server entry into the script of its own unit (`bundleEntry`), with the same rules.
+// A component bundle also has its installation options inlined as `__VITRAL_OPTIONS__`.
 //
 // Entries are the top-level `*.ts` files of the scenes directory except `*.d.ts`, sorted by name,
 // like the engine's `script::load_dir`. A synthetic entry imports them in that order, and esbuild
@@ -13,6 +14,8 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { Message, Plugin } from "esbuild";
+
+import { OPTIONS_GLOBAL } from "./options.ts";
 
 /** Largest bundle the engine accepts (`deploy::MAX_BUNDLE_BYTES`), in bytes of JS. */
 export const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
@@ -118,7 +121,13 @@ export function formatBundleMessage(message: BundleMessage): string {
  * synthetic entry resolves them from. `label` prefixes the error messages (empty for the app).
  * Throws `BundleError`.
  */
-async function bundleFiles(entries: string[], dir: string, cwd: string, label: string): Promise<Bundle> {
+async function bundleFiles(
+  entries: string[],
+  dir: string,
+  cwd: string,
+  label: string,
+  define?: Record<string, string>,
+): Promise<Bundle> {
   const contents = entries
     .map((file) => `import ${JSON.stringify(`./${relative(dir, file).split("\\").join("/")}`)};`)
     .join("\n");
@@ -140,6 +149,7 @@ async function bundleFiles(entries: string[], dir: string, cwd: string, label: s
       charset: "utf8",
       logLevel: "silent",
       plugins: [localOnly],
+      ...(define === undefined ? {} : { define }),
     });
   } catch (err) {
     const failure = err as { errors?: Message[] };
@@ -159,7 +169,8 @@ async function bundleFiles(entries: string[], dir: string, cwd: string, label: s
     );
   }
   const inputs = Object.keys(result.metafile.inputs)
-    .filter((path) => !path.includes(ENTRY_NAME))
+    // Not files: the synthetic entry, and the module esbuild injects for an object `define`.
+    .filter((path) => !path.includes(ENTRY_NAME) && !/^<define:[^>]*>$/.test(path))
     .map((path) => resolve(cwd, path));
   return { js, bytes, entries, inputs };
 }
@@ -173,10 +184,17 @@ export async function bundleScenes(scenesDir: string, cwd: string = process.cwd(
 /**
  * Bundles one entry file (a component's server entry) into one script, with the same rules as the
  * scenes: relative imports only, an IIFE, no source maps. `label` (`component "hello": `) prefixes
- * its error messages. Throws `BundleError`.
+ * its error messages. `optionsJson` (the component's checked installation options, `{}` without
+ * any) replaces the global identifier `__VITRAL_OPTIONS__` as a constant literal (esbuild `define`).
+ * Throws `BundleError`.
  */
-export async function bundleEntry(entry: string, cwd: string = process.cwd(), label = ""): Promise<Bundle> {
+export async function bundleEntry(
+  entry: string,
+  cwd: string = process.cwd(),
+  label = "",
+  optionsJson = "{}",
+): Promise<Bundle> {
   const file = resolve(cwd, entry);
   if (!existsSync(file) || !statSync(file).isFile()) throw new BundleError(`${label}entry file not found: ${file}`);
-  return bundleFiles([file], dirname(file), cwd, label);
+  return bundleFiles([file], dirname(file), cwd, label, { [OPTIONS_GLOBAL]: optionsJson });
 }

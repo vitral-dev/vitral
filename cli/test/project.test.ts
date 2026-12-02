@@ -233,9 +233,9 @@ export default defineProject({ components: [hello(), other()] });
 describe("ProjectSession", () => {
   function counting() {
     const calls: string[] = [];
-    const bundle = async (entry: string, cwd: string, label: string): Promise<Bundle> => {
+    const bundle = async (entry: string, cwd: string, label: string, optionsJson: string): Promise<Bundle> => {
       calls.push(entry);
-      return bundleEntry(entry, cwd, label);
+      return bundleEntry(entry, cwd, label, optionsJson);
     };
     return { calls, bundle };
   }

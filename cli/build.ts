@@ -2,6 +2,7 @@
 // esbuild stays a dependency (it ships a native binary per platform), never bundled.
 // Also builds the `@vitral-dev/cli/config` entry (src/define.ts) into dist/config.js and its
 // declarations into dist/config.d.ts: what vitral.config.ts and component packages import.
+// And copies src/component-globals.d.ts (`__VITRAL_OPTIONS__`) for component server code.
 //
 //   cd cli && bun install --frozen-lockfile && bun run build
 import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -80,3 +81,7 @@ try {
   rmSync(tmp, { recursive: true, force: true });
 }
 console.log(`built ${configOut} and ${join(dist, "config.d.ts")}`);
+
+// `@vitral-dev/cli/component-globals`: declarations only (`__VITRAL_OPTIONS__`).
+copyFileSync(join(import.meta.dir, "src/component-globals.d.ts"), join(dist, "component-globals.d.ts"));
+console.log(`copied ${join(dist, "component-globals.d.ts")}`);

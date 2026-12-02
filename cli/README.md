@@ -188,9 +188,51 @@ Calling the factory (`orgs({ hooks: … })`) returns a plain object, a `Componen
 `{ kind: "vitral.component", manifest, entry, options }`, with `manifest` and `entry` as absolute
 `file:` URLs. `import.meta.url` is what makes this robust: the descriptor points at the package's
 real files whether it is hoisted, nested or symlinked by a workspace, and the manifest's directory
-is the package root. The package lists `@vitral-dev/cli` as a peer dependency. Installation
-`options` are carried in the descriptor but **not sent to the engine yet** (hooks are validated in
-a later change).
+is the package root. The package lists `@vitral-dev/cli` as a peer dependency.
+
+**Installation options.** What the project passes to the factory reaches both the engine and the
+component's own code:
+
+```ts
+// vitral.config.ts: bind the component's hook to a function of your app
+export default defineProject({
+  components: [orgs({ hooks: { sendInvitation: "mail:sendInvitation" } })],
+});
+```
+
+- The engine gets them as the unit's `options`. It checks `options.hooks` against the hooks the
+  manifest declares: each `options.hooks.<name>` names an app function (`"<app function name>"`)
+  of the kind the hook declares, and every hook that is not optional must be bound.
+- The component's server code reads them as `__VITRAL_OPTIONS__`. When the CLI bundles the
+  component's entry it replaces that identifier with the options' JSON, a constant literal (`{}`
+  when there are none; the app's own bundle does not define it). Type it with
+  `/// <reference types="@vitral-dev/cli/component-globals" />` at the top of the server entry
+  (or `"types": ["@vitral-dev/cli/component-globals"]` in its tsconfig), which declares
+  `declare const __VITRAL_OPTIONS__: Readonly<Record<string, unknown>>`. The CLI exposes these
+  types through its `exports` map only, so the component package's tsconfig needs
+  `"moduleResolution"` set to `node16`, `nodenext` or `bundler` (the legacy `node`/`node10` does
+  not find them):
+
+  ```ts
+  // server.ts of the component package
+  /// <reference types="@vitral-dev/cli/component-globals" />
+  const hooks = (__VITRAL_OPTIONS__.hooks ?? {}) as Record<string, string>;
+  // later, in a mutation: await ctx.scheduler.runAt(ctx.now(), hooks.sendInvitation, { email });
+  ```
+
+Options must be plain JSON data: objects, arrays, strings, booleans, `null` and integers. The CLI
+refuses, before anything is sent and naming the component and the option path
+(`component "orgs": options.hooks.sendInvitation is a function …`): functions, `undefined`,
+`NaN`/`Infinity`, numbers with a fraction (the engine accepts integers only) or beyond the safe
+integer range, `bigint`, symbols, class instances (`Date`, `Map`, …), getters, sparse arrays,
+cycles, strings or keys with a NUL character or a lone surrogate, the key `__proto__` at any depth
+(`key options.hooks.__proto__ is not allowed …`), objects and arrays nested deeper than 64 levels
+(the options object is level 1: `options.a.b… nests deeper than 64 levels`), and more than 64 KiB
+of compact JSON. `defineComponent({ optionKeys })` also rejects unknown top-level keys.
+
+**Options are not secrets.** They are stored with the deployment in clear, listed by the engine's
+admin routes, and inlined in the component's bundle. Pass an API key or a password through an
+environment variable the component reads at run time, never as an option.
 
 **What is sent.** For each component, in config order, the CLI:
 
@@ -198,19 +240,26 @@ a later change).
    digits, up to 32, not `app`), `package`, `version` (non-empty, no spaces) and `mode` (`library`
    or `isolated`); the engine validates the rest and answers `invalid_manifest` with the reason.
    Two components with the same `name` are an error before anything is sent;
-2. bundles its server entry into its own script with the same rules as the app (see
-   [Bundling](#bundling): relative imports only, an IIFE, no source maps), errors prefixed with
-   `component "<name>":`;
-3. sends it as `{"name": "<name>", "js": "<bundle>", "manifest": {…the manifest as read…}}`.
+2. checks its installation options (see above);
+3. bundles its server entry into its own script with the same rules as the app (see
+   [Bundling](#bundling): relative imports only, an IIFE, no source maps), with
+   `__VITRAL_OPTIONS__` replaced by its options, errors prefixed with `component "<name>":`;
+4. sends it as `{"name": "<name>", "js": "<bundle>", "manifest": {…the manifest as read…}}`, plus
+   `"options": {…}` when the project passed any (a component installed as `orgs()` has no
+   `options` key, so its unit is exactly as before).
 
-The app unit is last and never has a manifest:
+The app unit is last and never has a manifest or options:
 
 ```json
 { "units": [
-  { "name": "orgs", "js": "<bundle>", "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" } },
+  { "name": "orgs", "js": "<bundle>", "manifest": { "name": "orgs", "package": "@vitral-dev/orgs", "version": "1.0.0", "mode": "library" },
+    "options": { "hooks": { "sendInvitation": "mail:sendInvitation" } } },
   { "name": "app", "js": "<bundle>" }
 ] }
 ```
+
+In `vitral dev`, a component's bundle is reused across app saves while its package, manifest,
+options and source files are unchanged; a change of options (a `vitral.config.ts` save) rebundles it.
 
 The 2 MiB limit applies to the JS of all units together and is checked before sending. The access
 lint covers the project's own scenes, not component packages. When the engine refuses the
