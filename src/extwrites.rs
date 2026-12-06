@@ -14,7 +14,8 @@
 //! engine's reconciler (`extreconcile.rs`) rebuilds it from the current rows afterwards.
 //!
 //! The objects live in the engine's own schema and are created by [`ensure`] at boot, only when
-//! the feature is on. When it is off, [`ensure`] removes them if a previous run left them.
+//! the feature is on. When it is off, [`ensure`] removes them if a previous run left them. While
+//! the engine runs, `extwatchdog.rs` checks that they are still there and reinstalls them.
 
 use std::collections::BTreeSet;
 
@@ -51,6 +52,8 @@ const QUARANTINE_AFTER: usize = 5;
 const GLOBAL_MIN_SECS: u64 = 10;
 /// The largest `VITRAL_EXT_GLOBAL_MIN_SECS`: a larger value is clamped to it at start-up.
 const GLOBAL_MIN_SECS_MAX: u64 = 300;
+/// Seconds between checks that the capture is still in place (`extwatchdog.rs`).
+const WATCHDOG_SECS: u64 = 60;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,10 @@ pub struct Config {
     /// table (and global ones, for the global scope) are merged into one re-run this many seconds
     /// later. 0 delivers every one at once. Delivery only: validation sees them at once.
     pub global_min_secs: u64,
+    /// Seconds between checks that the triggers are still installed and enabled, a fingerprint is
+    /// recorded and no other role can create objects in the schema (`extwatchdog.rs`). A
+    /// broken capture is reinstalled by the check that finds it. 0 turns the checks off.
+    pub watchdog_secs: u64,
 }
 
 impl Config {
@@ -80,6 +87,7 @@ impl Config {
             tenant_cap: TENANT_CAP,
             quarantine_after: QUARANTINE_AFTER,
             global_min_secs: GLOBAL_MIN_SECS,
+            watchdog_secs: WATCHDOG_SECS,
         }
     }
 
@@ -88,7 +96,7 @@ impl Config {
     /// empty or `off`: the feature is off. Caps: `VITRAL_EXT_STMT_ROW_CAP` (200),
     /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64),
     /// `VITRAL_EXT_QUARANTINE_AFTER` (5), `VITRAL_EXT_GLOBAL_MIN_SECS` (10; 0 turns the delay off,
-    /// more than 300 is clamped to 300).
+    /// more than 300 is clamped to 300), `VITRAL_EXT_WATCHDOG_SECS` (60; 0 turns the checks off).
     pub fn from_env() -> Result<Self, String> {
         let spec = std::env::var("VITRAL_EXTERNAL_WRITES").unwrap_or_default();
         let mut cfg = Self::parse(&spec)?;
@@ -99,6 +107,10 @@ impl Config {
             crate::limits::env_usize("VITRAL_EXT_QUARANTINE_AFTER", QUARANTINE_AFTER);
         cfg.global_min_secs =
             global_min_secs(std::env::var("VITRAL_EXT_GLOBAL_MIN_SECS").ok().as_deref());
+        cfg.watchdog_secs = parse_secs(
+            std::env::var("VITRAL_EXT_WATCHDOG_SECS").ok().as_deref(),
+            WATCHDOG_SECS,
+        );
         Ok(cfg)
     }
 
@@ -650,7 +662,7 @@ pub async fn ensure_with(
             return Ok(());
         }
         return match run_locked(pool, &Job::Remove, rust_key).await {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             // The objects belong to another role (for example after a restore without ownership)
             // and this role may not drop them. Starting matters more than the cleanup: the
             // leftover triggers keep capturing until someone with the right role drops them.
@@ -681,23 +693,45 @@ pub async fn ensure_with(
              `REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC` (and from the other roles listed)"
         ));
     }
-    let (pre, rest) = install_parts(&schema, cfg);
+    install_checked(pool, cfg, &schema, rust_key, false)
+        .await
+        .map(|_| ())
+}
+
+/// The install of [`ensure`] after the privilege check: the idempotent install under the advisory
+/// lock, then the tenant-key check. The watchdog repairs with it too (`extwatchdog.rs`). `true`
+/// when this call ran the DDL, `false` when the capture was already installed and healthy (another
+/// process got there first). `fail_probe` makes the check after the install fail as a dropped
+/// connection would (see [`FAIL_NEXT_PROBE`]).
+async fn install_checked(
+    pool: &PgPool,
+    cfg: &Config,
+    schema: &str,
+    rust_key: fn(&str) -> i32,
+    fail_probe: bool,
+) -> Result<bool, String> {
+    let (pre, rest) = install_parts(schema, cfg);
     let print = fingerprint(&format!("{pre}{rest}"));
     let job = Job::Install {
-        schema,
+        schema: schema.to_string(),
         pre,
         rest,
         print,
     };
-    run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
+    let ran = run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
     // An unchanged install skips the check above, but the Rust key may have changed since: check
     // again. A mismatch takes the capture out rather than leave it running on mismatched locks; any
     // other error (a pool timeout, a dropped connection, a missing function) fails the start but
     // leaves the capture as it is: it says nothing about the key.
-    match probe_job(pool, rust_key).await {
-        Ok(()) => Ok(()),
+    let probed = if fail_probe {
+        Err(JobError::Db(sqlx::Error::PoolTimedOut))
+    } else {
+        probe_job(pool, rust_key).await
+    };
+    match probed {
+        Ok(()) => Ok(ran),
         Err(JobError::Key(msg)) => match run_locked(pool, &Job::Remove, rust_key).await {
-            Ok(()) => Err(format!("{msg} (the capture objects were removed)")),
+            Ok(_) => Err(format!("{msg} (the capture objects were removed)")),
             // The capture is still installed, on mismatched locks: say so.
             Err(fail) => Err(format!(
                 "{msg} (removing the capture objects failed: {}; the triggers are still installed: \
@@ -707,6 +741,132 @@ pub async fn ensure_with(
         },
         Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
     }
+}
+
+async fn current_schema(pool: &PgPool) -> Result<String, String> {
+    sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(pool)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))
+}
+
+/// When set, the next repair has the check that follows its install fail, as a dropped connection
+/// would make it, and clears this. Only tests set it, to reach the path where the install
+/// committed and the repair still reports an error.
+#[doc(hidden)]
+pub static FAIL_NEXT_PROBE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Puts a broken capture back: the install of boot (the same advisory lock, `lock_timeout`,
+/// retries and tenant-key check) without the privilege check, which refuses exactly when the
+/// schema is exposed. `true` when this call ran the DDL; `false` when the capture was already
+/// healthy under the lock because another process had just put it back.
+///
+/// An error does not mean nothing changed: the install may have committed and the check after it
+/// failed (no connection from the pool, say). The caller looks at the capture again.
+pub async fn repair(pool: &PgPool, cfg: &Config) -> Result<bool, String> {
+    use std::sync::atomic::Ordering;
+    let schema = current_schema(pool).await?;
+    let fail_probe = FAIL_NEXT_PROBE.swap(false, Ordering::SeqCst);
+    install_checked(pool, cfg, &schema, crate::mutate::tenant_key, fail_probe).await
+}
+
+/// The table each trigger of the capture sits on.
+fn trigger_table(name: &str) -> &'static str {
+    if name == "vitral_ext_flush" {
+        "ext_mark"
+    } else {
+        "documents"
+    }
+}
+
+/// The capture triggers of `schema` as the catalog has them: name, table and `tgenabled`.
+async fn trigger_rows<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    schema: &str,
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.tgname::text, c.relname::text, t.tgenabled::text FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND t.tgname = ANY($2) AND NOT t.tgisinternal",
+    )
+    .bind(schema.to_string())
+    .bind(TRIGGERS.map(String::from).to_vec())
+    .fetch_all(db)
+    .await
+}
+
+/// What is wrong with the triggers in `found`, one line each: each of the five must exist on its
+/// table and be `ENABLE ALWAYS`. The install and the watchdog both use this, so they agree on
+/// what a healthy capture is.
+fn trigger_problems(found: &[(String, String, String)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in TRIGGERS {
+        let table = trigger_table(name);
+        match found.iter().find(|(n, t, _)| n == name && t == table) {
+            None => problems.push(format!("trigger {name} on {table} is missing")),
+            Some((_, _, state)) if state != "A" => problems.push(format!(
+                "trigger {name} on {table} is {} (it must be ENABLE ALWAYS)",
+                if state == "D" {
+                    "disabled"
+                } else {
+                    "not enabled for every session"
+                }
+            )),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
+/// The fingerprint recorded in `schema_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// It is the one this configuration produces.
+    pub ours: bool,
+    /// When it was written, in microseconds since the epoch (the database's clock).
+    pub applied_micros: i64,
+}
+
+/// The installed capture as the watchdog finds it.
+#[derive(Debug)]
+pub struct Capture {
+    /// What needs a reinstall, one line each: a trigger that is missing or not `ENABLE ALWAYS`, or
+    /// no recorded fingerprint. Empty: the capture is working.
+    pub problems: Vec<String>,
+    /// The recorded fingerprint, if there is one. A fingerprint that is not this configuration's
+    /// is not a problem by itself (see `extwatchdog.rs`): another process may have installed its
+    /// own.
+    pub recorded: Option<Recorded>,
+}
+
+/// Reads the catalogs and one `schema_state` row.
+pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, String> {
+    let schema = current_schema(pool).await?;
+    let found = trigger_rows(pool, &schema)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    let mut problems = trigger_problems(&found);
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT hash, (extract(epoch FROM applied_at) * 1000000)::bigint \
+         FROM schema_state WHERE name = $1",
+    )
+    .bind(STATE_NAME.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))?;
+    let want = fingerprint(&install_sql(&schema, cfg));
+    let recorded = row.map(|(hash, applied_micros)| Recorded { ours: hash == want, applied_micros });
+    if recorded.is_none() {
+        problems.push("no install fingerprint is recorded".to_string());
+    }
+    Ok(Capture { problems, recorded })
+}
+
+/// [`create_holders`] for the schema of `pool`.
+pub async fn schema_create_holders(pool: &PgPool) -> Result<Vec<String>, String> {
+    let schema = current_schema(pool).await?;
+    create_holders(pool, &schema).await
 }
 
 /// Roles, other than this one and the schema's owner, that may create objects in `schema`
@@ -720,7 +880,7 @@ async fn create_holders(pool: &PgPool, schema: &str) -> Result<Vec<String>, Stri
          WHERE n.nspname = $1 AND a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
            AND (a.grantee = 0 OR pg_get_userbyid(a.grantee) <> current_user)",
     )
-    .bind(schema)
+    .bind(schema.to_string())
     .fetch_one(pool)
     .await
     .map_err(|err| format!("{err} in: external writes"))
@@ -772,7 +932,7 @@ const TRIES: u32 = 30;
 /// Runs the job on a dedicated connection with a short `lock_timeout`, retrying when the lock
 /// cannot be had (55P03) or on a deadlock (40P01): DDL on `documents` must not stall the engine's
 /// own writes behind a long external transaction.
-async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Result<(), Fail> {
+async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Result<bool, Fail> {
     let plain = |msg: String| Fail { code: None, msg };
     let mut conn = sqlx::postgres::PgConnection::connect_with(&*pool.connect_options())
         .await
@@ -793,12 +953,15 @@ async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Resu
                 rest,
                 print,
             } => install_once(&mut conn, schema, pre, rest, print, rust_key).await,
-            Job::Remove => remove_once(&mut conn).await.map_err(JobError::from),
+            Job::Remove => remove_once(&mut conn)
+                .await
+                .map(|()| true)
+                .map_err(JobError::from),
         };
         match out {
-            Ok(()) => {
+            Ok(ran) => {
                 let _ = conn.close().await;
-                return Ok(());
+                return Ok(ran);
             }
             Err(JobError::Key(msg)) => {
                 let _ = conn.close().await;
@@ -835,7 +998,7 @@ async fn install_once(
     rest: &str,
     print: &str,
     rust_key: fn(&str) -> i32,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
         .bind(DDL_LOCK_CLASS)
@@ -847,32 +1010,28 @@ async fn install_once(
             .bind(STATE_NAME)
             .fetch_optional(&mut *tx)
             .await?;
-    let present: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
-         JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = $1 AND t.tgname = ANY($2) AND NOT t.tgisinternal AND t.tgenabled = 'A'",
-    )
-    .bind(schema)
-    .bind(TRIGGERS.map(String::from).to_vec())
-    .fetch_one(&mut *tx)
-    .await?;
-    if current.as_deref() == Some(print) && present == TRIGGERS.len() as i64 {
-        return Ok(tx.commit().await?);
+    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty();
+    if current.as_deref() == Some(print) && healthy {
+        tx.commit().await?;
+        return Ok(false);
     }
     // The key function first, and the parity check on it, before a trigger exists: on a mismatch
-    // the transaction rolls back and nothing is left installed.
-    sqlx::raw_sql(pre).execute(&mut *tx).await?;
+    // the transaction rolls back and nothing is left installed. (`Executor::execute` on the text,
+    // not `raw_sql`: the watchdog runs this from a spawned task, and the `raw_sql` future is not
+    // provably `Send` for every lifetime. Both send the text as one simple query.)
+    sqlx::Executor::execute(&mut *tx, pre).await?;
     check_key(&mut tx, rust_key).await?;
-    sqlx::raw_sql(rest).execute(&mut *tx).await?;
+    sqlx::Executor::execute(&mut *tx, rest).await?;
     sqlx::query(
-        "INSERT INTO schema_state (name, hash, applied_at) VALUES ($1, $2, now()) \
-         ON CONFLICT (name) DO UPDATE SET hash = EXCLUDED.hash, applied_at = now()",
+        "INSERT INTO schema_state (name, hash, applied_at) VALUES ($1, $2, clock_timestamp()) \
+         ON CONFLICT (name) DO UPDATE SET hash = EXCLUDED.hash, applied_at = clock_timestamp()",
     )
     .bind(STATE_NAME)
     .bind(print)
     .execute(&mut *tx)
     .await?;
-    Ok(tx.commit().await?)
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Drops the triggers and functions, and leaves the staging tables and the `commits` columns.
@@ -882,7 +1041,7 @@ async fn remove_once(conn: &mut sqlx::postgres::PgConnection) -> Result<(), sqlx
         .bind(DDL_LOCK_CLASS)
         .execute(&mut *tx)
         .await?;
-    sqlx::raw_sql(DROP_SQL).execute(&mut *tx).await?;
+    sqlx::Executor::execute(&mut *tx, DROP_SQL).await?;
     sqlx::query("DELETE FROM schema_state WHERE name = $1")
         .bind(STATE_NAME)
         .execute(&mut *tx)
@@ -990,6 +1149,15 @@ mod tests {
         for junk in ["-1", "1.5", "ten", "5s"] {
             assert_eq!(parse_secs(Some(junk), 10), 10, "{junk:?}");
         }
+    }
+
+    #[test]
+    fn the_watchdog_checks_every_minute_unless_told_otherwise() {
+        assert_eq!(Config::off().watchdog_secs, 60);
+        assert_eq!(Config::parse("orders").unwrap().watchdog_secs, 60);
+        assert_eq!(parse_secs(Some("0"), WATCHDOG_SECS), 0, "0 is a value, not unset");
+        assert_eq!(parse_secs(Some("5"), WATCHDOG_SECS), 5);
+        assert_eq!(parse_secs(Some("soon"), WATCHDOG_SECS), 60);
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 48;
+const N_COUNTERS: usize = 55;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -346,9 +346,26 @@ pub enum Counter {
     ExtWideCommits = 46,
     /// Of those, the ones merged into a delayed wake (`VITRAL_EXT_GLOBAL_MIN_SECS`).
     ExtWideDelayed = 47,
+    /// External commits (`origin` `ext`, `ext-hint`, `ext-notify`) the drain saw.
+    ExtCommits = 48,
+    /// Watchdog rounds (`extwatchdog.rs`).
+    ExtWatchdogChecks = 49,
+    /// Reinstalls this process ran after finding the capture broken (not one that another process
+    /// had already made, nor one whose check after the install failed).
+    ExtWatchdogRepairs = 50,
+    /// Failures to reinstall the capture or to announce after a repair, and rounds from the third
+    /// in a row in which a check could not run. One per failure, so a round can add more than one.
+    ExtWatchdogFailures = 51,
+    /// Checks that could not run (a timeout, no connection), each counted when it happens.
+    ExtWatchdogCheckErrors = 52,
+    /// Times another process was found to have installed a different capture configuration.
+    ExtWatchdogDisagreements = 53,
+    /// A gauge, not a count: roles that can create objects in the engine's schema as of the last
+    /// round (see `docs/operations/external-writes.md`). `reset()` leaves it alone.
+    ExtSchemaCreateExposed = 54,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtWideDelayed as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtSchemaCreateExposed as usize == N_COUNTERS - 1);
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -398,10 +415,22 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_reconcile_quarantined",
     "ext_wide_commits",
     "ext_wide_delayed",
+    "ext_commits",
+    "ext_watchdog_checks",
+    "ext_watchdog_repairs",
+    "ext_watchdog_failures",
+    "ext_watchdog_check_errors",
+    "ext_watchdog_disagreements",
+    "ext_schema_create_exposed",
 ];
 
 pub fn bump(counter: Counter, n: u64) {
     COUNTERS[counter as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Sets a counter that is a gauge (`ExtSchemaCreateExposed`).
+pub fn set(counter: Counter, n: u64) {
+    COUNTERS[counter as usize].store(n, Ordering::Relaxed);
 }
 
 pub fn counter(counter: Counter) -> u64 {
@@ -509,7 +538,13 @@ pub fn reset() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    COUNTERS.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+    // The exposure gauge is only rewritten by the next watchdog round: zeroing it would resolve
+    // `ext_schema_exposed` for a whole interval while the grant is still there.
+    for (i, c) in COUNTERS.iter().enumerate() {
+        if i != Counter::ExtSchemaCreateExposed as usize {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

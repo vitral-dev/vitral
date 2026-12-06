@@ -475,6 +475,14 @@ impl Engine {
             &ext,
             engine.cancel.subscribe(),
         );
+        // The same: checks now and then that the capture is still in place and puts it back.
+        crate::extwatchdog::spawn(
+            engine.pool.clone(),
+            engine.kick.clone(),
+            &ext,
+            engine.cancel.subscribe(),
+        )
+        .await;
         spawn_listener(engine.clone());
         spawn_env_watch(engine.clone());
         spawn_sweeper(engine.clone());
@@ -1509,6 +1517,7 @@ impl Engine {
             // later wake. The ones that came due since the last drain join this batch with their
             // own numbers, so a subscriber that has re-run past them is left alone.
             let split = live.wide.split(std::time::Instant::now(), parsed);
+            crate::metrics::bump(crate::metrics::Counter::ExtCommits, split.external);
             crate::metrics::bump(crate::metrics::Counter::ExtWideCommits, split.wide);
             crate::metrics::bump(crate::metrics::Counter::ExtWideDelayed, split.delayed);
             let batch = split.now;
