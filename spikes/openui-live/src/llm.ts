@@ -17,8 +17,9 @@ export const EARLY_END = "The answer ended early.";
 
 /**
  * Reads the proxy's answer: server-sent events, `data: <json string>` per piece, `event: error` or
- * `event: done` to end. A stream that closes without either did not finish: it throws, so the page
- * never shows a half-written screen as a finished one.
+ * `event: done` to end. An `event: error`, or a stream that closes without either, throws. The pieces
+ * that came before the throw have already gone to `onText`; this function does not take them back.
+ * The page keeps them on screen and marks the screen incomplete (src/App.tsx).
  */
 export async function readEvents(body: ReadableStream<Uint8Array>, onText: (text: string) => void): Promise<void> {
   const reader = body.getReader();

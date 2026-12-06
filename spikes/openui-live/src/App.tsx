@@ -1,9 +1,10 @@
 import { useVitralAuth } from "@vitral-dev/client/react";
 import { Renderer, type OpenUIError } from "@openuidev/react-lang";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { client, fake, generate } from "./client";
+import { client, fake, generate as defaultGenerate } from "./client";
 import { mode, tenantId, url } from "./config";
 import { SAMPLE_REQUESTS } from "./fixtures/canned-screens";
+import type { Generate } from "./llm";
 import { library } from "./library";
 import { TenantProvider } from "./live";
 
@@ -25,7 +26,8 @@ function useFixtureRunning(): boolean {
   return running;
 }
 
-export function App() {
+/** `generate` is a seam for tests; the page passes nothing and gets the one for its mode (src/client.ts). */
+export function App({ generate = defaultGenerate }: { generate?: Generate } = {}) {
   const { isLoading, isAuthenticated } = useVitralAuth();
   const [authError, setAuthError] = useState<string | null>(null);
   useEffect(() => client.onAuthError(setAuthError), []);
@@ -62,7 +64,9 @@ export function App() {
         },
       });
     } catch (error) {
-      if (!mine.signal.aborted) setFailure(error instanceof Error ? error.message : String(error));
+      // A run that a newer one replaced says nothing. One that stopped for any other reason, the
+      // Stop button included, leaves what arrived on screen, marked incomplete.
+      if (controller.current === mine) setFailure(mine.signal.aborted ? "You stopped it." : error instanceof Error ? error.message : String(error));
     } finally {
       if (controller.current === mine) {
         controller.current = null;
@@ -121,12 +125,12 @@ export function App() {
               </li>
             ))}
           </ul>
-          {failure !== null && <p role="alert">Could not generate the screen: {failure}</p>}
+          {failure !== null && source === "" && <p role="alert">Could not generate the screen: {failure}</p>}
           <details>
             <summary>Source (what the model wrote)</summary>
             <pre aria-live="off">{source === "" ? "Nothing yet." : source}</pre>
           </details>
-          {!busy && errors.length > 0 && (
+          {!busy && failure === null && errors.length > 0 && (
             <div role="alert">
               <p>The screen has problems:</p>
               <ul>
@@ -142,6 +146,11 @@ export function App() {
           )}
         </div>
         <div className="screen-pane" aria-busy={busy}>
+          {failure !== null && source !== "" && (
+            <p role="alert">
+              This screen is incomplete: {failure} What is shown is only what arrived before that, and parts of it may be missing or wrong.
+            </p>
+          )}
           {isLoading ? (
             <p>Signing in…</p>
           ) : !isAuthenticated ? (

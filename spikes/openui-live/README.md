@@ -125,8 +125,14 @@ The proxy needs Node 22.18 or later: it imports `src/prompt.ts` without a build 
   (so a page on another site, or a DNS-rebinding page, cannot use it); it sets no CORS header. It
   rejects a request longer than 1000 characters or a body over 8 KB, cuts an answer past 20 000
   characters, and gives up on a model call that sends nothing for 60 seconds (the first byte) or that
-  goes silent for 30 seconds between two chunks. A long answer is fine while it keeps arriving, and a
-  timeout is reported as "The model service timed out."
+  goes silent for 30 seconds between two chunks; such a timeout is reported as "The model service timed
+  out." A long answer is fine while it keeps arriving, up to 5 minutes in all, 1 MB read from the model
+  service and 64 KB for one line that never ends; past any of these the answer is cut.
+- **An answer that did not finish is not shown as finished.** The proxy ends with `event: done` only
+  when the model service sent `[DONE]` and did not stop at its length limit. If the service closes
+  without `[DONE]` the proxy sends `event: error` ("The answer ended early."), and for
+  `finish_reason: "length"` it sends "The model stopped at its length limit." After any error, or after
+  Stop, the page keeps what arrived on screen with an alert that the screen is incomplete.
 - **No browser secret.** Nothing in `src/` reads `LLM_*` or `process.env`; a test scans for it. Never put
   a server key (`vtk_...`) or an admin token in a `VITE_` variable.
 - **No third-party code in the page.** In development, `@openuidev/react-lang` mounts OpenUI's inspect
@@ -196,6 +202,6 @@ DOM tests use [happy-dom](https://github.com/capricorn86/happy-dom) (pinned), re
 - OpenUI is MIT-licensed. This folder's code follows the repository's license (see the `LICENSE` at the
   root; like the other spikes, this folder has none of its own). It imports `client/vitral.ts` and
   `client/react.tsx`, which are MIT (`client/LICENSE`).
-- Two transitive dependencies have other licenses (both in `bun.lock`): `lightningcss` (MPL-2.0, a
-  dependency of Vite, used at build time only) and `lucide-react` (ISC, a dependency of
-  `@openuidev/devtools`, which `@openuidev/react-lang` depends on).
+- Every dependency in `bun.lock` (including the optional per-platform packages) is MIT, ISC, BSD or
+  Apache-2.0, except `lightningcss` and its per-platform binary packages (MPL-2.0; a dependency of Vite, used
+  at build time only and not bundled).

@@ -24,10 +24,18 @@ export const MAX_RESPONSE_CHARS = 20_000;
 export const FIRST_BYTE_TIMEOUT_MS = 60_000;
 /** The longest it may stay silent between two chunks once it has started. A long answer is fine while it keeps coming. */
 export const IDLE_TIMEOUT_MS = 30_000;
+/** The longest the whole answer may take, however steadily it comes. */
+export const TOTAL_TIMEOUT_MS = 5 * 60_000;
+/** The most raw bytes read from the model service, all kinds of lines counted. */
+export const MAX_UPSTREAM_BYTES = 1_000_000;
+/** The longest a single line from the model service may grow without its newline. */
+export const MAX_LINE_BYTES = 64 * 1024;
 /** The origins of the Vite dev server (vite.config.ts fixes port 5173). */
 export const ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
 
 const TIMED_OUT = "The model service timed out.";
+const ENDED_EARLY = "The answer ended early.";
+const LENGTH_LIMIT = "The model stopped at its length limit.";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -79,29 +87,59 @@ function readBody(req, res) {
   });
 }
 
-/** The text of each `data:` line of a chat-completions stream, in order. `onChunk` is called for every chunk received. */
-async function* deltas(body, onChunk) {
+/** The model service sent more than the proxy reads (see MAX_UPSTREAM_BYTES and MAX_LINE_BYTES). */
+class LimitError extends Error {}
+
+/** What one line of a chat-completions stream says: `done` for `[DONE]`, else its text and finish reason, if any. */
+function readLine(line) {
+  if (!line.startsWith("data:")) return {};
+  const data = line.slice("data:".length).trim();
+  if (data === "[DONE]") return { done: true };
+  try {
+    const choice = JSON.parse(data).choices?.[0];
+    const text = choice?.delta?.content;
+    const finish = choice?.finish_reason;
+    return { text: typeof text === "string" && text !== "" ? text : undefined, finish: typeof finish === "string" ? finish : undefined };
+  } catch {
+    // A line that is not JSON says nothing we can show.
+    return {};
+  }
+}
+
+/**
+ * The text of each `data:` line of a chat-completions stream, in order. `onChunk` is called for every
+ * chunk received. `state` is filled as the stream is read: `done` once `[DONE]` has come, `finish` with
+ * the last `finish_reason`. Throws `LimitError` when the service sends more bytes than `maxBytes` or a
+ * line longer than `maxLineBytes` that has no end.
+ */
+async function* deltas(body, state, { maxBytes, maxLineBytes }, onChunk) {
   const decoder = new TextDecoder();
   let buffer = "";
+  let bytes = 0;
+  const take = (line) => {
+    const read = readLine(line.trim());
+    if (read.done) state.done = true;
+    if (read.finish !== undefined) state.finish = read.finish;
+    return read;
+  };
   for await (const chunk of body) {
     onChunk();
+    bytes += chunk.length;
+    if (bytes > maxBytes) throw new LimitError();
     buffer += decoder.decode(chunk, { stream: true });
     let newline = buffer.indexOf("\n");
     while (newline !== -1) {
-      const line = buffer.slice(0, newline).trim();
+      const read = take(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
       newline = buffer.indexOf("\n");
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice("data:".length).trim();
-      if (data === "[DONE]") return;
-      try {
-        const text = JSON.parse(data).choices?.[0]?.delta?.content;
-        if (typeof text === "string" && text !== "") yield text;
-      } catch {
-        // A line that is not JSON says nothing we can show.
-      }
+      if (read.done) return;
+      if (read.text !== undefined) yield read.text;
     }
+    if (Buffer.byteLength(buffer) > maxLineBytes) throw new LimitError();
   }
+  // A last line the service did not end with a newline.
+  const last = take(buffer + decoder.decode());
+  if (!last.done && last.text !== undefined) yield last.text;
 }
 
 /** The host name of a Host header, or "" when it is not one. */
@@ -119,14 +157,17 @@ function event(res, name, payload) {
 
 /**
  * Builds the server without listening. `log` receives short lines with no request or credential in
- * them. `timeouts` is for tests: the time to the first byte and the silence allowed between chunks.
+ * them. `timeouts` and `limits` are for tests: the time to the first byte, the silence allowed between
+ * chunks and the time for the whole answer; and the bytes read from the model service, the longest
+ * unterminated line and the characters relayed.
  */
 export function createProxy({
   config,
   systemPrompt,
   log = console.log,
   origins = ALLOWED_ORIGINS,
-  timeouts: { firstByteMs = FIRST_BYTE_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS } = {},
+  timeouts: { firstByteMs = FIRST_BYTE_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS, totalMs = TOTAL_TIMEOUT_MS } = {},
+  limits: { upstreamBytes = MAX_UPSTREAM_BYTES, lineBytes = MAX_LINE_BYTES, responseChars = MAX_RESPONSE_CHARS } = {},
 }) {
   const handle = async (req, res) => {
     if (!LOOPBACK.has(hostnameOf(req.headers.host))) return send(res, 403, { error: "This server answers requests for this machine only." });
@@ -146,21 +187,30 @@ export function createProxy({
     if (typeof request !== "string" || request.trim() === "") return send(res, 400, { error: 'Send {"request": "what you want to see"}.' });
     if (request.length > MAX_REQUEST_CHARS) return send(res, 413, { error: `The request is longer than ${MAX_REQUEST_CHARS} characters.` });
 
-    // One timer: it waits for the first byte, then for each next chunk (see `deltas`). It is not a
-    // limit on the whole answer; the size cap is that.
+    // Two timers. One waits for the first byte, then for each next chunk (see `deltas`). The other
+    // bounds the whole answer, steady or not. Besides them, the size caps bound what is read and relayed.
     const upstream = new AbortController();
     let timedOut = false;
-    let timer;
+    let tooLong = false;
+    let idleTimer;
     const wait = (ms) => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
         timedOut = true;
         upstream.abort();
       }, ms);
     };
+    const totalTimer = setTimeout(() => {
+      tooLong = true;
+      upstream.abort();
+    }, totalMs);
+    const stopTimers = () => {
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+    };
     wait(firstByteMs);
     res.on("close", () => {
-      clearTimeout(timer);
+      stopTimers();
       if (!res.writableFinished) upstream.abort();
     });
 
@@ -180,8 +230,8 @@ export function createProxy({
         signal: upstream.signal,
       });
     } catch {
-      clearTimeout(timer);
-      if (timedOut) {
+      stopTimers();
+      if (timedOut || tooLong) {
         log("generate: the model service timed out");
         return send(res, 504, { error: TIMED_OUT });
       }
@@ -189,7 +239,7 @@ export function createProxy({
       return send(res, 502, { error: "Could not reach the model service." });
     }
     if (!answer.ok || answer.body === null) {
-      clearTimeout(timer);
+      stopTimers();
       await answer.body?.cancel();
       log(`generate: the model service answered ${answer.status}`);
       return send(res, 502, { error: `The model service answered with status ${answer.status}.` });
@@ -198,24 +248,30 @@ export function createProxy({
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-content-type-options": "nosniff" });
     let sent = 0;
     let outcome = "done";
+    const state = { done: false, finish: undefined };
     try {
-      for await (const piece of deltas(answer.body, () => wait(idleMs))) {
+      for await (const piece of deltas(answer.body, state, { maxBytes: upstreamBytes, maxLineBytes: lineBytes }, () => wait(idleMs))) {
         sent += piece.length;
-        if (sent > MAX_RESPONSE_CHARS) {
+        if (sent > responseChars) {
           outcome = "cut";
           upstream.abort();
           break;
         }
         event(res, "message", piece);
       }
-    } catch {
+    } catch (error) {
       // Closing the stream after our own abort throws too: that is not the model service failing.
-      if (outcome === "done") outcome = timedOut ? "timeout" : "failed";
+      if (outcome === "done") outcome = error instanceof LimitError ? "oversized" : tooLong ? "too-long" : timedOut ? "timeout" : "failed";
     }
-    clearTimeout(timer);
+    stopTimers();
+    if (outcome === "done") outcome = state.finish === "length" ? "length" : state.done ? "done" : "early";
     if (outcome === "done") event(res, "done", "");
-    else if (outcome === "cut") event(res, "error", `The answer was longer than ${MAX_RESPONSE_CHARS} characters and was cut.`);
+    else if (outcome === "cut") event(res, "error", `The answer was longer than ${responseChars} characters and was cut.`);
+    else if (outcome === "oversized") event(res, "error", "The model service sent more than the proxy reads, and the answer was cut.");
+    else if (outcome === "too-long") event(res, "error", "The answer took too long and was cut.");
     else if (outcome === "timeout") event(res, "error", TIMED_OUT);
+    else if (outcome === "length") event(res, "error", LENGTH_LIMIT);
+    else if (outcome === "early") event(res, "error", ENDED_EARLY);
     else event(res, "error", "The model service stopped answering.");
     res.end();
   };

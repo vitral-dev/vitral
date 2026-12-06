@@ -2,8 +2,9 @@ name: OpenUI live spike
 
 # spikes/openui-live is a prototype: a model writes a screen in OpenUI Lang and every table and chart
 # in it is bound to a live Vitral query. It imports client/vitral.ts and client/react.tsx (no copy) and
-# its tests read templates/crm/scenes/crm.ts, so a change to any of those runs it. The tests and the
-# build use fixture mode: no engine, no model, no network and no secret. `bun test` also starts
+# its tests read templates/crm/scenes/crm.ts, so a change to any of those runs it. The tests use fixture
+# mode; the build runs in live mode with a canary token, to check that the token is not bundled. Nothing
+# here needs an engine, a model, the network or a secret. `bun test` also starts
 # server/llm-proxy.mjs under Node 22 (with a stub model service on 127.0.0.1) and loads src/prompt.ts
 # without a build, which needs Node's type stripping (22.18 or later; setup-node takes the latest 22).
 #

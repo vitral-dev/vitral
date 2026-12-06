@@ -136,6 +136,18 @@ exact = Stat("Won deals", "crmDealsByStage", {stage: "won", limit: 5}, "count")
     await line.unmount();
   });
 
+  test("a table that shows exactly its limit of rows says in its caption that it is capped; one below the limit does not", async () => {
+    // The seed has 2 deals in "lead" (9 in all) and 2 in "won".
+    const capped = await mount(screen('LiveTable("crmDealsByStage", {stage: "lead", limit: 2}, ["title"])'));
+    expect(capped.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    expect(capped.container.querySelector("caption")?.textContent).toBe("Deals · stage: lead · limit: 2 (capped: read up to the row limit)");
+    await capped.unmount();
+    const whole = await mount(screen('LiveTable("crmDealsByStage", {stage: "lead", limit: 5}, ["title"])'));
+    expect(whole.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    expect(whole.container.querySelector("caption")?.textContent).not.toContain("capped");
+    await whole.unmount();
+  });
+
   test("a table shows at most 200 rows and says so", async () => {
     const rows = seedRows();
     const lead = rows.deals[0]!;
@@ -252,6 +264,15 @@ table = LiveTable("crmDealsByStage", {stage: $stage}, ["title", "stage"])
     await page.settle();
     expect(stagesShown()).toEqual(new Set(["won"]));
     expect(select.value).toBe("won");
+    // "All" is still there, and choosing it reads every stage again.
+    expect([...select.options].map((option) => option.value)).toEqual(["", "lead", "won"]);
+    await act(async () => {
+      select.value = "";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.settle();
+    expect(select.value).toBe("");
+    expect(stagesShown()).toEqual(new Set(["lead", "qualified", "proposal", "won", "lost"]));
     await page.unmount();
   });
 

@@ -2,7 +2,7 @@
 // renderers. Every live component checks its `query`, `args` and columns against the catalog when it
 // renders and says what is wrong in place; none of them throws.
 import { createLibrary, defineComponent, useIsStreaming, useStateField } from "@openuidev/react-lang";
-import { useId, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { MAX_ROWS } from "./catalog";
 import { Chart } from "./chart";
 import { formatCell, formatTotal, points, sum } from "./data";
@@ -69,13 +69,13 @@ const LiveTable = defineComponent({
     <Ready prepared={prepareTable(props)} name="LiveTable">
       {(table) => (
         <LiveRows query={table.query} requests={table.requests}>
-          {(rows) =>
+          {(rows, capped) =>
             rows.length === 0 ? (
               <p className="muted">No rows.</p>
             ) : (
               <>
                 <table>
-                  <caption>{caption(table)}</caption>
+                  <caption>{capped ? `${caption(table)} (capped: read up to the row limit)` : caption(table)}</caption>
                   <thead>
                     <tr>
                       {table.columns.map((column) => (
@@ -148,11 +148,15 @@ const Select = defineComponent({
     // What is shown is what is queried: an unset variable has its own first option, and a value that
     // is not in the list (the screen will say so) is shown as itself, never as the first option.
     const odd = value !== "" && !options.includes(value);
+    // A variable that started unset keeps its "All" option for the whole session, so the person can go
+    // back to it. The first render sees no value yet (undefined); the first value it gets says how it started.
+    const [startedUnset, setStartedUnset] = useState<boolean | null>(null);
+    if (startedUnset === null && field.value !== undefined) setStartedUnset(value === "");
     return (
       <div className="filter">
         <label htmlFor={id}>{props.label}</label>{" "}
         <select id={id} value={value} onChange={(event) => field.setValue(event.target.value)}>
-          {value === "" && <option value="">{UNSET_LABEL}</option>}
+          {(value === "" || startedUnset === true) && <option value="">{UNSET_LABEL}</option>}
           {odd && <option value={value}>{value}</option>}
           {options.map((option) => (
             <option key={option} value={option}>

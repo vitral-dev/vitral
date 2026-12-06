@@ -28,6 +28,8 @@ export interface Mounted {
   show(response: string | null, isStreaming?: boolean): Promise<void>;
   /** Lets pending answers of the fake client reach the screen. */
   settle(): Promise<void>;
+  /** The last OpenUI source this page was asked to render (what `show` or `mount` passed to the Renderer). */
+  source(): string | null;
   /** The text of the page, with spaces collapsed. */
   text(): string;
   unmount(): Promise<void>;
@@ -58,7 +60,9 @@ export async function mount(
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   };
+  let last: string | null = response;
   const show = async (text: string | null, streaming = false) => {
+    last = text;
     await act(async () => {
       root.render(tree(text, streaming));
     });
@@ -70,6 +74,7 @@ export async function mount(
     client,
     show,
     settle,
+    source: () => last,
     text: () => (container.textContent ?? "").replace(/\s+/g, " ").trim(),
     unmount: async () => {
       await act(async () => root.unmount());

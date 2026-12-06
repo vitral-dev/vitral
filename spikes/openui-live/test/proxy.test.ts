@@ -7,8 +7,11 @@ import {
   ALLOWED_ORIGINS,
   ConfigError,
   MAX_BODY_BYTES,
+  MAX_LINE_BYTES,
   MAX_REQUEST_CHARS,
   MAX_RESPONSE_CHARS,
+  MAX_UPSTREAM_BYTES,
+  TOTAL_TIMEOUT_MS,
   createProxy,
   readConfig,
   startProxy,
@@ -310,6 +313,166 @@ describe("timeouts: the first byte, then the silence between chunks", () => {
     const reply = await call({ port: timedPort });
     expect(reply.body).toContain("was cut");
     expect(reply.body).not.toContain("timed out");
+  });
+});
+
+describe("an answer must end properly to be called done", () => {
+  const finish = (reason: string | null) => `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: reason }] })}\n\n`;
+
+  test("a stream that closes without [DONE] ends with an error event, after what it sent, never `done`", async () => {
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("root = Screen("));
+      res.end(); // the model service hangs up
+    };
+    const reply = await call();
+    expect(reply.status).toBe(200);
+    expect(pieces(reply.body)).toContain("root = Screen(");
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The answer ended early.");
+    expect(reply.body).not.toContain("event: done");
+  });
+
+  test("an empty stream is also an early end", async () => {
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end();
+    };
+    const reply = await call();
+    expect(reply.body).toContain("The answer ended early.");
+    expect(reply.body).not.toContain("event: done");
+  });
+
+  test('finish_reason "length" is an error that says so, even when [DONE] follows', async () => {
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("root = Screen("));
+      res.write(finish("length"));
+      res.end("data: [DONE]\n\n");
+    };
+    const reply = await call();
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The model stopped at its length limit.");
+    expect(reply.body).not.toContain("event: done");
+    expect(reply.body).not.toContain("ended early");
+  });
+
+  test('finish_reason "stop" then [DONE] is done, and so is a final [DONE] line with no newline after it', async () => {
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("ok"));
+      res.write(finish("stop"));
+      res.end("data: [DONE]\n\n");
+    };
+    const stopped = await call();
+    expect(pieces(stopped.body)).toBe("ok");
+    expect(stopped.body).toContain("event: done");
+    expect(stopped.body).not.toContain("event: error");
+
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("ok"));
+      res.end("data: [DONE]");
+    };
+    const bare = await call();
+    expect(bare.body).toContain("event: done");
+    expect(bare.body).not.toContain("event: error");
+  });
+});
+
+describe("limits on what is read and on the time of the whole answer", () => {
+  const TOTAL_MS = 600;
+  const UPSTREAM_BYTES = 5000;
+  const LINE_BYTES = 2000;
+  let stub: http.Server;
+  let limited: http.Server;
+  let limitedPort = 0;
+  let behave: (res: http.ServerResponse) => void = () => {};
+
+  beforeAll(async () => {
+    stub = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => behave(res));
+    });
+    const stubPort = await listening(stub);
+    const config = readConfig({ LLM_API_KEY: KEY, LLM_BASE_URL: `http://127.0.0.1:${stubPort}/v1`, LLM_MODEL: "stub-model" });
+    limited = createProxy({
+      config,
+      systemPrompt: "prompt",
+      log: () => {},
+      // Idle and first-byte timeouts far above the total, so only the total can stop a steady answer.
+      timeouts: { firstByteMs: 5000, idleMs: 5000, totalMs: TOTAL_MS },
+      limits: { upstreamBytes: UPSTREAM_BYTES, lineBytes: LINE_BYTES },
+    });
+    limitedPort = await listening(limited);
+  });
+
+  afterAll(() => {
+    limited.closeAllConnections();
+    limited.close();
+    stub.closeAllConnections();
+    stub.close();
+  });
+
+  /** Writes `part` every `everyMs` until the proxy hangs up. */
+  const forever = (part: () => string, everyMs = 5) => (res: http.ServerResponse) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const write = () => {
+      if (res.destroyed) return;
+      res.write(part());
+      setTimeout(write, everyMs);
+    };
+    write();
+  };
+
+  test("the defaults: five minutes in all, 1 MB read, 64 KB for a line without its end", () => {
+    expect(TOTAL_TIMEOUT_MS).toBe(300_000);
+    expect(MAX_UPSTREAM_BYTES).toBe(1_000_000);
+    expect(MAX_LINE_BYTES).toBe(65_536);
+  });
+
+  test("more raw bytes than the cap, even if none of them is text, cut the answer", async () => {
+    behave = forever(() => `: ${"p".repeat(500)}\n\n`); // comment lines: they carry no text
+    const reply = await call({ port: limitedPort });
+    expect(reply.status).toBe(200);
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("was cut");
+    expect(reply.body).not.toContain("event: done");
+    expect(reply.body).not.toContain("timed out");
+  });
+
+  test("a line that grows without an end is cut", async () => {
+    behave = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("first"));
+      res.write(`data: ${"z".repeat(LINE_BYTES + 500)}`); // no newline, and nothing after it
+    };
+    const reply = await call({ port: limitedPort });
+    expect(pieces(reply.body)).toContain("first");
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("was cut");
+    expect(reply.body).not.toContain("event: done");
+    expect(reply.body).not.toContain("timed out");
+  });
+
+  test("a steady answer that never ends is stopped by the limit on the whole answer", async () => {
+    behave = forever(() => chunk("."), 40); // about 40 bytes every 40 ms: far under the byte cap
+    const started = Date.now();
+    const reply = await call({ port: limitedPort });
+    const took = Date.now() - started;
+    expect(took).toBeGreaterThanOrEqual(TOTAL_MS - 200);
+    expect(took).toBeLessThan(TOTAL_MS + 3000);
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The answer took too long and was cut.");
+    expect(reply.body).not.toContain("event: done");
+    expectNoKey(reply);
+  });
+
+  test("a model service that is silent from the start is a 504 when the whole-answer limit is the shortest", async () => {
+    behave = () => {};
+    const reply = await call({ port: limitedPort });
+    expect(reply.status).toBe(504);
+    expect(JSON.parse(reply.body)).toEqual({ error: "The model service timed out." });
   });
 });
 
