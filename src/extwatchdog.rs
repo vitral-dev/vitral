@@ -36,6 +36,15 @@
 //!   A problem is logged once with the statements that fix it, and the number of them is
 //!   `ext_owner_problems`. Never repaired: a reinstall cannot change an owner, and a role that is
 //!   not the owner cannot replace the objects. The engine keeps running.
+//! - A session that is not the engine's, or a prepared transaction, that holds the exclusive scope
+//!   lock in a transaction older than [`WIDE_LOCK_LONG_SECS`] is logged once and counted in the
+//!   `ext_wide_lock_long_holds` gauge. Nothing is cancelled. The same round copies the database's
+//!   count of table-wide flushes that slept for `VITRAL_EXT_WIDE_LOCK_MIN_MS` into the
+//!   `ext_wide_throttled` gauge. At start-up the watchdog says once if the role cannot see other
+//!   roles' sessions (neither a superuser nor a member of `pg_read_all_stats`), because the check
+//!   would then find nothing.
+//! - The sequences that hold the state of that limit must exist: one that is gone is logged and
+//!   the capture is reinstalled like a missing hint function (nothing is announced).
 //!
 //! Writes made while a trigger was off were not recorded, so after a repair one global change is
 //! announced (a `('*', '*')` `ext-hint` commit, the one a `TRUNCATE` makes): subscribers re-run and
@@ -66,6 +75,10 @@ const QUERY_TIMEOUT_MS: u32 = 4_000;
 /// Rounds in a row with a check that could not run before it counts as a failure.
 const CHECK_ERRORS_BEFORE_ALERT: u32 = 3;
 
+/// Seconds a session other than the engine's may hold the exclusive scope lock, in one
+/// transaction, before the watchdog reports it.
+const WIDE_LOCK_LONG_SECS: u64 = 30;
+
 /// Starts the task when the feature and the checks are both on; does nothing otherwise.
 pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Receiver<bool>) {
     if !cfg.enabled() || cfg.watchdog_secs == 0 {
@@ -83,6 +96,16 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
                 .clone()
                 .options([("statement_timeout", QUERY_TIMEOUT_MS.to_string())]),
         );
+    // Logged once, here: the check for a long hold of the scope lock needs to see the other roles'
+    // sessions, and without that it finds none and the gauge stays at 0.
+    if matches!(extwrites::sees_all_sessions(&probe).await, Ok(false)) {
+        eprintln!(
+            "vitral: external writes watchdog: this role is neither a superuser nor a member of \
+             pg_read_all_stats, so it cannot see the other roles' sessions: a writer that holds \
+             the exclusive scope lock for long will not be found, and ext_wide_lock_long_holds \
+             stays at 0. Run: GRANT pg_read_all_stats TO <the engine's role>"
+        );
+    }
     let mut dog = Watchdog {
         pool,
         probe,
@@ -90,6 +113,7 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
         cfg: cfg.clone(),
         owed: false,
         exposed: Vec::new(),
+        long_holders: Vec::new(),
         unowned: Vec::new(),
         installed: None,
         other: None,
@@ -169,6 +193,9 @@ struct Watchdog {
     owed: bool,
     /// The holders of `CREATE` last reported, so a standing exposure is logged once.
     exposed: Vec<String>,
+    /// The backends and prepared transactions last reported for holding the exclusive scope lock
+    /// too long ([`extwrites::WideHolder::key`]), so one hold is logged once.
+    long_holders: Vec<String>,
     /// The ownership and privilege problems last reported, so a standing one is logged once.
     unowned: Vec<String>,
     /// When this configuration's fingerprint was last seen recorded (microseconds since the
@@ -185,10 +212,9 @@ impl Watchdog {
         metrics::bump(Counter::ExtWatchdogChecks, 1);
         let schema_failed = self.check_schema().await;
         let capture_failed = self.check_capture().await;
-        // After the repair, which puts back the revokes and the `SECURITY DEFINER` settings it
-        // owns: what is left is what a reinstall cannot fix.
         let owners_failed = self.check_owners().await;
-        if self.streak.note(schema_failed || capture_failed || owners_failed) {
+        let wide_failed = self.check_wide_lock().await;
+        if self.streak.note(schema_failed || capture_failed || owners_failed || wide_failed) {
             metrics::bump(Counter::ExtWatchdogFailures, 1);
             eprintln!(
                 "vitral: external writes watchdog: the checks could not run for \
@@ -263,6 +289,52 @@ impl Watchdog {
                 eprintln!(
                     "vitral: external writes watchdog: could not check who owns the capture \
                      objects: {err}"
+                );
+                true
+            }
+        }
+    }
+
+    /// Reads how many table-wide flushes the limit held back and whether a writer holds the
+    /// exclusive scope lock for long. Only reports: nothing is cancelled or terminated (a writer
+    /// role's `idle_in_transaction_session_timeout` and `statement_timeout` are the fix).
+    /// `true` if the check could not run.
+    async fn check_wide_lock(&mut self) -> bool {
+        match extwrites::wide_throttled(&self.probe).await {
+            Ok(n) => metrics::set(Counter::ExtWideThrottled, n),
+            Err(err) => {
+                metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
+                eprintln!(
+                    "vitral: external writes watchdog: could not read the wide-lock counter: {err}"
+                );
+                return true;
+            }
+        }
+        match extwrites::wide_lock_holders(&self.probe, WIDE_LOCK_LONG_SECS).await {
+            Ok(holders) => {
+                metrics::set(Counter::ExtWideLockLongHolds, holders.len() as u64);
+                for holder in holders.iter().filter(|h| !self.long_holders.contains(&h.key())) {
+                    let fix = if holder.gid.is_some() {
+                        "COMMIT PREPARED or ROLLBACK PREPARED it (pg_prepared_xacts)"
+                    } else {
+                        "Set idle_in_transaction_session_timeout and statement_timeout on the \
+                         writer roles"
+                    };
+                    eprintln!(
+                        "vitral: external writes watchdog: {} has held the exclusive scope lock \
+                         for a transaction of {:.0} s: every engine commit waits for it. Not \
+                         cancelled. {fix}",
+                        holder.describe(),
+                        holder.xact_secs
+                    );
+                }
+                self.long_holders = holders.iter().map(|h| h.key()).collect();
+                false
+            }
+            Err(err) => {
+                metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
+                eprintln!(
+                    "vitral: external writes watchdog: could not check who holds the scope lock: {err}"
                 );
                 true
             }

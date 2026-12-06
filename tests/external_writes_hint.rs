@@ -23,8 +23,10 @@ fn dir() -> std::path::PathBuf {
     harness::fixtures_dir().join("external")
 }
 
-async fn start_with(cfg: Config) -> TestServer {
+async fn start_with(mut cfg: Config) -> TestServer {
     init();
+    // The limit on how often table-wide commits take the scope lock has its own tests.
+    cfg.wide_lock_min_ms = 0;
     TestServer::start_ext(&dir(), cfg).await.unwrap()
 }
 

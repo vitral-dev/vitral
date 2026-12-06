@@ -21,6 +21,8 @@ async fn start_with(cfg: Config) -> TestServer {
 async fn start_delay(secs: u64) -> TestServer {
     let mut cfg = Config::parse("notes").unwrap();
     cfg.global_min_secs = secs;
+    // Only the delivery spacing is under test: the limit on the scope lock would add its own wait.
+    cfg.wide_lock_min_ms = 0;
     start_with(cfg).await
 }
 

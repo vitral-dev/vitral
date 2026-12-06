@@ -17,9 +17,11 @@ pub(crate) fn dir() -> PathBuf {
 
 pub(crate) async fn start(spec: &str) -> TestServer {
     // These tests count re-runs after several table-wide writes in a row, so the delivery spacing
-    // is off here; `external_writes_delay.rs` covers it.
+    // is off here, and so is the limit on how often the scope lock is taken (it would only slow
+    // these tests down); `external_writes_delay.rs` and `external_writes_wide_lock.rs` cover them.
     let mut cfg = Config::parse(spec).unwrap();
     cfg.global_min_secs = 0;
+    cfg.wide_lock_min_ms = 0;
     TestServer::start_ext(&dir(), cfg).await.unwrap()
 }
 
@@ -1245,7 +1247,10 @@ async fn create_granted_after_the_install_refuses_the_start_and_keeps_the_trigge
 async fn a_transient_error_in_the_key_check_fails_the_start_and_keeps_the_triggers() {
     let server = start("orders").await;
     let pool = server.pool();
-    let on = Config::parse("orders").unwrap();
+    // The configuration `start` installed: the same install text, so the fingerprint matches and
+    // only the check after it runs.
+    let mut on = Config::parse("orders").unwrap();
+    on.wide_lock_min_ms = 0;
     assert_eq!(triggers(pool).await, 5);
     sqlx::raw_sql("ALTER FUNCTION vitral_tenant_key(text) RENAME TO vitral_tenant_key_away")
         .execute(pool)
