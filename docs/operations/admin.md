@@ -1,6 +1,6 @@
-# Admin API: keys, data-browser keys, export, and development deploy
+# Admin API: keys, data-browser keys, export, external writes, and development deploy
 
-`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/deploy`, `/admin/codegen`, `/admin/functions` and `/admin/components` are the development hot reload (see [Development deploy](#development-deploy) and [Components](#components)).
+`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/external-write` is the [experimental](external-writes.md) way to announce writes made directly in Postgres. `/admin/deploy`, `/admin/codegen`, `/admin/functions` and `/admin/components` are the development hot reload (see [Development deploy](#development-deploy) and [Components](#components)).
 
 ## Auth
 
@@ -37,7 +37,7 @@ curl -sS -X DELETE -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
 
 ## Data-browser keys
 
-A `vak_` key is not a server key. It lives in `admin_keys`, not `api_keys`, so it never passes `POST /api/query` or `POST /api/mutation`, and a `vtk_` never passes `/admin/data/*`. The text is `vak_` plus 32 bytes from the system RNG, in hex. The table stores the SHA-256 and a short prefix (the `vak_` mark plus the first 8 hex characters). Scopes are exactly one of `data:read`, `data:write`, or `auth:admin` (one per key; a console that needs both holds two keys). `data:read` and `data:write` may call the document read routes; only `data:write` writes, and only with `VITRAL_DATA_BROWSER_WRITES` on. `auth:admin` may call `/admin/auth/*` and the redacted Data Browser view (`_auth.users`, `_auth.sessions`), and never writes documents. None of them may call `/admin/env`, `/admin/logs`, `/admin/keys`, `/admin/admin-keys`, `/admin/sql-readers`, `/admin/export`, `/admin/deploy`, `/admin/codegen`, `/admin/functions` or `/admin/components`. A database created before the `auth:admin` scope has a check that admits only the two data scopes; the engine widens `admin_keys_scopes_ok` at startup (it drops and re-adds that named check only when its definition does not mention `auth:admin`). The routes call `adminkeys::list`, `adminkeys::create` and `adminkeys::revoke`, the same functions the CLI uses. Only the admin token can call them.
+A `vak_` key is not a server key. It lives in `admin_keys`, not `api_keys`, so it never passes `POST /api/query` or `POST /api/mutation`, and a `vtk_` never passes `/admin/data/*`. The text is `vak_` plus 32 bytes from the system RNG, in hex. The table stores the SHA-256 and a short prefix (the `vak_` mark plus the first 8 hex characters). Scopes are exactly one of `data:read`, `data:write`, or `auth:admin` (one per key; a console that needs both holds two keys). `data:read` and `data:write` may call the document read routes; only `data:write` writes, and only with `VITRAL_DATA_BROWSER_WRITES` on. `auth:admin` may call `/admin/auth/*` and the redacted Data Browser view (`_auth.users`, `_auth.sessions`), and never writes documents. None of them may call `/admin/env`, `/admin/logs`, `/admin/keys`, `/admin/admin-keys`, `/admin/sql-readers`, `/admin/export`, `/admin/external-write`, `/admin/deploy`, `/admin/codegen`, `/admin/functions` or `/admin/components`. A database created before the `auth:admin` scope has a check that admits only the two data scopes; the engine widens `admin_keys_scopes_ok` at startup (it drops and re-adds that named check only when its definition does not mention `auth:admin`). The routes call `adminkeys::list`, `adminkeys::create` and `adminkeys::revoke`, the same functions the CLI uses. Only the admin token can call them.
 
 | route | what it does |
 |---|---|
@@ -76,6 +76,27 @@ curl -sS -o export.zip -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
 ```
 
 There is no route for jobs: jobs that are overdue when a deployment is reactivated run as usual.
+
+## External writes (experimental)
+
+`POST /admin/external-write` tells the engine that rows of a document table changed in a way it did
+not see (a write made with the triggers disabled, a restore, a migration), so live queries re-run
+and the index, search and vector entries are rebuilt. Same auth as the rest of this page (admin token
+only, 401 otherwise; a `vak_` is not accepted). It needs `VITRAL_EXTERNAL_WRITES` on: with it off the
+route answers **409**.
+
+| route | what it does |
+|---|---|
+| `POST /admin/external-write` | Body `{"table": "...", "tenantId"?: "...", "ids"?: ["..."], "rebuild"?: true}` (up to 1 MiB). 200 `{"commit": <id>, "scope": "rows" \| "tenant" \| "table"}`. 400 for an invalid body (a reserved `table`, more than 1000 `ids`, `ids` with `tenantId: "*"`), 409 with the feature off, 413, 503 if the commit lost a deadlock three times |
+
+`tenantId` is a tenant or `*` (the default: every tenant of the table); `ids` needs a tenant;
+`rebuild` is on unless `false`. The request, the scopes and when to use it are in
+[external-writes.md](external-writes.md#telling-the-engine-about-a-change-it-did-not-see).
+
+```bash
+curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
+  -d '{"table":"orders","tenantId":"acme"}' https://<deployment>/admin/external-write
+```
 
 ## Development deploy
 

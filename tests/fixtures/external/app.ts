@@ -5,6 +5,20 @@ index("orders", "by_tenant_status", ["tenantId", "status"]);
 index("items", "by_tenant_kind", ["tenantId", "kind"]);
 searchIndex("items", "title");
 
+// An index over a dotted field (tests/external_writes_hint.rs).
+index("tagged", "by_tenant_meta_kind", ["tenantId", "meta.kind"]);
+
+query("taggedByKind", {
+  access: { public: "fixture: external writes (external_writes_hint.rs)" },
+  args: { tenantId: v.string(), kind: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("tagged")
+      .withIndex("by_tenant_meta_kind", (q) => q.eq("tenantId", args.tenantId).eq("meta.kind", args.kind))
+      .list();
+  },
+});
+
 mutation("putItem", {
   access: { public: "fixture: external writes (external_writes_reconcile.rs)" },
   args: { id: v.string(), tenantId: v.string(), kind: v.string(), title: v.string() },

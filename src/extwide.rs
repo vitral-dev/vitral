@@ -21,6 +21,19 @@ use crate::anno::{self, Change};
 /// Commit rows written by the capture (`commits.origin`).
 pub const ORIGIN_EXT: &str = "ext";
 
+/// Commit rows written by `POST /admin/external-write` (`exthint.rs`) that ask for the derived
+/// entries to be rebuilt too.
+pub const ORIGIN_HINT: &str = "ext-hint";
+
+/// The same, from a request with `rebuild: false`: subscribers re-run and nothing is rebuilt.
+pub const ORIGIN_NOTIFY: &str = "ext-notify";
+
+/// Does a commit with this origin stand for a write the engine did not see? Its table-wide
+/// changes are delivered with the delay.
+fn is_external(origin: &str) -> bool {
+    matches!(origin, ORIGIN_EXT | ORIGIN_HINT | ORIGIN_NOTIFY)
+}
+
 /// Entries of `last` kept before the ones older than the delay are dropped.
 const LAST_KEEP: usize = 1024;
 
@@ -64,7 +77,7 @@ impl WideGate {
     pub fn split(&mut self, now: Instant, rows: Vec<Row>) -> Split {
         let mut out = Split::default();
         for (num, origin, changes) in rows {
-            if origin != ORIGIN_EXT {
+            if !is_external(&origin) {
                 out.now.push((num, changes));
                 continue;
             }
@@ -157,6 +170,20 @@ mod tests {
 
     fn nums(split: &Split) -> Vec<i64> {
         split.now.iter().map(|(n, _)| *n).collect()
+    }
+
+    #[test]
+    fn hints_are_spaced_like_raw_writes() {
+        let t0 = Instant::now();
+        let mut gate = WideGate::new(10);
+        let row = |num, origin: &str| (num, origin.to_string(), vec![wide("orders")]);
+        assert_eq!(nums(&gate.split(t0, vec![row(1, ORIGIN_HINT)])), vec![1]);
+        let next = gate.split(
+            t0,
+            vec![row(2, ORIGIN_NOTIFY), row(3, ORIGIN_EXT), row(4, ORIGIN_HINT)],
+        );
+        assert!(next.now.is_empty());
+        assert_eq!((next.wide, next.delayed), (3, 3));
     }
 
     #[test]

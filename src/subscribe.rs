@@ -205,6 +205,8 @@ pub struct Engine {
     deploys: crate::deploy::Tracker,
     /// Cap on a client's concurrent action calls, so jobs and crons keep isolates and workers.
     client_actions: crate::action_slots::ClientSlots,
+    /// `VITRAL_EXTERNAL_WRITES` is on for this engine.
+    ext_enabled: bool,
 }
 
 impl Engine {
@@ -457,6 +459,7 @@ impl Engine {
             worker,
             deploys,
             client_actions,
+            ext_enabled: ext.enabled(),
         });
         crate::sequence::spawn(
             engine.pool.clone(),
@@ -826,6 +829,11 @@ impl Engine {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Is the writes-made-directly-in-Postgres feature on (`VITRAL_EXTERNAL_WRITES`)?
+    pub fn ext_enabled(&self) -> bool {
+        self.ext_enabled
     }
 
     /// Export flag for `/admin/export`: whoever flips it from `false` to `true` holds it.

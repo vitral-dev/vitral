@@ -826,6 +826,39 @@ pub async fn write_commit(
     Ok(Some(id))
 }
 
+/// `write_commit` for a commit that does not come from a mutation: its `origin`, and `wide` for a
+/// change to every tenant of a table. A wide commit takes the exclusive scope lock and lists no
+/// tenants, exactly as the capture's COMMIT-time step writes one (`extwrites.rs`); any other takes
+/// the locks of the tenants it names. Returns the `id`, or `None` if there were no changes.
+pub async fn write_commit_as(
+    tx: &mut Transaction<'_, Postgres>,
+    changes: &[Change],
+    origin: &str,
+    wide: bool,
+) -> Result<Option<i64>, StepErr> {
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let tenants = if wide { Vec::new() } else { commit_tenants(changes) };
+    let scope = if wide {
+        Scope::All
+    } else {
+        Scope::Tenants(tenants.clone())
+    };
+    lock_scope(tx, &scope).await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO commits (changed, tenants, wide, origin) VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(Json(anno::slim(changes)))
+    .bind(tenants)
+    .bind(wide)
+    .bind(origin)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(step_sql)?;
+    Ok(Some(id))
+}
+
 /// The INSERT of the unnumbered commit, with the values inlined in the text so it can be sent
 /// together with the COMMIT in a single round trip (`raw_sql` takes no parameters). Literals only
 /// double the single quote: the schema requires `standard_conforming_strings` (the default since
