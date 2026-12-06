@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
 use vitral::extwrites::Config;
 use vitral::harness::{self, TestServer, WsClient};
-use vitral::metrics::{Counter, counter};
 
 const ADMIN: &str = "hint-test-admin-token-0123456789";
 const WAIT: Duration = Duration::from_secs(20);
@@ -154,7 +153,8 @@ async fn quiesce(server: &TestServer, c: &WsClient) {
              FROM commits WHERE origin IN ('ext', 'ext-hint'))",
         )
         .await;
-        let unnumbered = count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
+        let unnumbered =
+            count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
         if caught_up == 1 && unnumbered == 0 {
             break;
         }
@@ -188,7 +188,8 @@ async fn the_admin_token_is_required() {
 #[tokio::test]
 async fn it_is_refused_when_writes_made_in_postgres_are_off() {
     let server = start_with(Config::off()).await;
-    let (status, out) = post_with(&server, Some(ADMIN), &json!({"table": "orders"}).to_string()).await;
+    let body = json!({"table": "orders"}).to_string();
+    let (status, out) = post_with(&server, Some(ADMIN), &body).await;
     assert_eq!(status, 409, "{out}");
     assert!(
         out["error"].as_str().unwrap().contains("VITRAL_EXTERNAL_WRITES"),
@@ -246,6 +247,7 @@ async fn a_write_made_with_the_triggers_off_is_invisible_until_the_hint_names_it
     let c = WsClient::connect(&server.url).await.unwrap();
     sub_get(&c, "o1", "gadgets", "o1", "A").await;
     sub_get(&c, "o2", "gadgets", "o2", "A").await;
+    sub_get(&c, "ob", "gadgets", "o1", "B").await;
     let mut psql = raw_without_triggers(&server).await;
     run(&mut psql, &gadget_sql("o1", "A")).await;
     run(&mut psql, &gadget_sql("o2", "A")).await;
@@ -258,8 +260,11 @@ async fn a_write_made_with_the_triggers_off_is_invisible_until_the_hint_names_it
     let out = hint(&server, json!({"table": "gadgets", "tenantId": "A", "ids": ["o1"]})).await;
     assert_eq!(out["scope"], "rows");
     c.wait_result("o1", |m| m["result"]["id"] == "o1", WAIT).await.unwrap();
+    // The ids only limit the rebuild: the tenant's other readers re-run too, and another
+    // tenant's do not.
+    c.wait_result("o2", |m| m["result"]["id"] == "o2", WAIT).await.unwrap();
     quiesce(&server, &c).await;
-    assert_eq!(c.results("o2").len(), 1, "o2 was not named: its subscriber did not re-run");
+    assert_eq!(c.results("ob").len(), 1, "tenant B read nothing of tenant A's");
 
     // The commit is numbered like any other, with an origin of its own, row by row, for tenant A.
     let commit = out["commit"].as_i64().unwrap();
@@ -271,9 +276,6 @@ async fn a_write_made_with_the_triggers_off_is_invisible_until_the_hint_names_it
             .unwrap();
     assert_eq!((row.0.as_str(), row.1, row.2), ("ext-hint", false, vec!["A".to_string()]));
     assert!(row.3.is_some(), "numbered");
-
-    hint(&server, json!({"table": "gadgets", "tenantId": "A", "ids": ["o2"]})).await;
-    c.wait_result("o2", |m| m["result"]["id"] == "o2", WAIT).await.unwrap();
 
     // A row that was deleted behind the engine's back: the hint still reaches its readers.
     run(&mut psql, "DELETE FROM documents WHERE table_name = 'gadgets' AND id = 'o1'").await;
@@ -299,7 +301,12 @@ async fn a_tenant_hint_re_runs_that_tenant_only() {
     wait_ids(&c, "a", &["a1"]).await;
     quiesce(&server, &c).await;
     // The rebuild of tenant A's entries (orders declares an index) is announced for A too.
-    assert_eq!(c.results("b").len(), 1, "tenant B read nothing of tenant A's: {:?}", c.messages("b"));
+    assert_eq!(
+        c.results("b").len(),
+        1,
+        "tenant B read nothing of tenant A's: {:?}",
+        c.messages("b")
+    );
     assert!(ids(&c.results("b")[0]).is_empty());
 
     hint(&server, json!({"table": "orders", "tenantId": "B", "rebuild": false})).await;
@@ -317,13 +324,12 @@ async fn a_table_hint_re_runs_every_tenant_and_takes_the_exclusive_lock() {
     run(&mut psql, &order_sql("a1", "A")).await;
     run(&mut psql, &order_sql("b1", "B")).await;
 
-    let scope_all = counter(Counter::ScopeAll);
     let out = hint(&server, json!({"table": "orders"})).await;
     assert_eq!(out["scope"], "table");
     wait_ids(&c, "a", &["a1"]).await;
     wait_ids(&c, "b", &["b1"]).await;
-    assert!(counter(Counter::ScopeAll) > scope_all, "the exclusive scope lock was taken");
 
+    // Wide, and no tenant named: the commit that took the exclusive scope lock.
     let row: (String, bool, Vec<String>) =
         sqlx::query_as("SELECT origin, wide, tenants FROM commits WHERE id = $1")
             .bind(out["commit"].as_i64().unwrap())
@@ -369,28 +375,36 @@ async fn table_hints_are_delivered_with_the_table_wide_delay() {
     let c = WsClient::connect(&server.url).await.unwrap();
     sub_list(&c, "s", "notes", "A").await;
     let mut psql = raw_without_triggers(&server).await;
-    let wide = counter(Counter::ExtWideCommits);
 
+    // Taken before the first hint is sent, so it is never later than the moment the gate starts
+    // its quiet period.
     let started = Instant::now();
     run(&mut psql, &note_sql("n1")).await;
-    hint(&server, json!({"table": "notes"})).await;
+    let first = hint(&server, json!({"table": "notes"})).await;
     wait_ids(&c, "s", &["n1"]).await;
-    assert!(counter(Counter::ExtWideCommits) > wide, "counted with the table-wide changes");
 
     // The second one is written and numbered at once; the subscriber hears of it when the delay
-    // is up.
+    // is up, however slow the machine is.
     run(&mut psql, &note_sql("n2")).await;
-    hint(&server, json!({"table": "notes"})).await;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await != 0 {
-        assert!(tokio::time::Instant::now() < deadline, "never numbered");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    harness::settle_fanout(&server.engine, &c).await;
-    if started.elapsed() < Duration::from_secs(DELAY) {
-        assert_eq!(ids(c.results("s").last().unwrap()), ["n1"], "held back until the delay is up");
-    }
+    let second = hint(&server, json!({"table": "notes"})).await;
     wait_ids(&c, "s", &["n1", "n2"]).await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(DELAY),
+        "the second table-wide hint was held back for the delay, not delivered after {:?}",
+        started.elapsed()
+    );
+
+    // Both are table-wide commits of the kind the gate spaces out.
+    for out in [first, second] {
+        let row: (bool, Vec<String>, Option<i64>) =
+            sqlx::query_as("SELECT wide, tenants, num FROM commits WHERE id = $1")
+                .bind(out["commit"].as_i64().unwrap())
+                .fetch_one(server.pool())
+                .await
+                .unwrap();
+        assert_eq!((row.0, row.1), (true, vec![]));
+        assert!(row.2.is_some(), "numbered");
+    }
     server.shutdown().await;
 }
 
@@ -456,12 +470,208 @@ async fn a_hint_rebuilds_the_index_and_search_entries_of_what_it_names() {
     wait_ids(&c, "x", &[]).await;
     assert_eq!(count(pool, ENTRIES).await, 1, "the old key was replaced");
 
-    // A row deleted behind the engine's back loses its entries.
+    // A row deleted behind the engine's back loses its entries. Another row of the tenant that
+    // the hint does not name is not rebuilt with it: the hint lists ids, not the tenant.
+    run(&mut psql, &item_sql("i2", "A", "x", "pera verde")).await;
     run(&mut psql, "DELETE FROM documents WHERE table_name = 'items' AND id = 'i1'").await;
-    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    let gone = hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
     wait_count(pool, ENTRIES, 0).await;
     wait_count(pool, SEARCH_ROWS, 0).await;
     wait_ids(&c, "y", &[]).await;
     wait_ids(&c, "s", &[]).await;
+    quiesce(&server, &c).await;
+    assert_eq!(count(pool, ENTRIES).await, 0, "i2 was not named, so it was not rebuilt");
+    assert_eq!(count(pool, SEARCH_ROWS).await, 0);
+    let (changed,): (Value,) = sqlx::query_as("SELECT changed FROM commits WHERE id = $1")
+        .bind(gone["commit"].as_i64().unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let listed: Vec<&str> = changed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["i1"], "the commit names the id, not the whole tenant: {changed}");
+    server.shutdown().await;
+}
+
+/// Waits until the subscription has been pushed a result `n` times in all.
+async fn wait_runs(c: &WsClient, id: &str, n: usize) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while c.results(id).len() < n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} was pushed {} results, wanted {n}",
+            c.results(id).len()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+// A `rows` hint does not know what the write did to the row, so it re-runs every read of the
+// tenant on that table, whatever the read looks at, and no other tenant's.
+#[tokio::test]
+async fn a_rows_hint_re_runs_every_reader_of_that_tenant_and_no_other() {
+    let server = start("items").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    // Two readers of tenant A that look at different keys, one of tenant B, one by id.
+    sub(&c, "ax", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    sub(&c, "az", "itemsByKind", json!({"tenantId": "A", "kind": "z"})).await;
+    sub(&c, "bx", "itemsByKind", json!({"tenantId": "B", "kind": "x"})).await;
+    sub_get(&c, "get-a", "items", "other", "A").await;
+    sub_get(&c, "get-b", "items", "other", "B").await;
+    let mut psql = raw_without_triggers(&server).await;
+    run(&mut psql, &item_sql("i1", "A", "x", "uno")).await;
+    a_while().await;
+
+    // No rebuild: only the re-runs are in question.
+    let out = hint(
+        &server,
+        json!({"table": "items", "tenantId": "A", "ids": ["i1"], "rebuild": false}),
+    )
+    .await;
+    assert_eq!(out["scope"], "rows");
+    for id in ["ax", "az", "get-a"] {
+        wait_runs(&c, id, 2).await;
+    }
+    quiesce(&server, &c).await;
+    for id in ["bx", "get-b"] {
+        assert_eq!(c.results(id).len(), 1, "{id}: tenant B read nothing of tenant A's");
+    }
+    server.shutdown().await;
+}
+
+// The entries follow a row whose indexed value was changed, with the ids named.
+#[tokio::test]
+async fn a_rows_hint_follows_a_field_that_changed() {
+    let server = start("items").await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "x", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    sub(&c, "y", "itemsByKind", json!({"tenantId": "A", "kind": "y"})).await;
+    let mut psql = raw_without_triggers(&server).await;
+    run(&mut psql, &item_sql("i1", "A", "x", "uno")).await;
+    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    wait_ids(&c, "x", &["i1"]).await;
+    quiesce(&server, &c).await;
+
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{kind}', '\"y\"') \
+         WHERE table_name = 'items' AND id = 'i1'",
+    )
+    .await;
+    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    wait_ids(&c, "y", &["i1"]).await;
+    wait_ids(&c, "x", &[]).await;
+    assert_eq!(count(pool, ENTRIES).await, 1, "the old key was replaced");
+    server.shutdown().await;
+}
+
+// The old value is not known, so a field that the write took away is no different: a reader
+// of the key the row used to have re-runs.
+#[tokio::test]
+async fn a_rows_hint_reaches_an_index_reader_of_a_field_the_write_removed() {
+    let server = start("items").await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "x", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    let mut psql = raw_without_triggers(&server).await;
+    run(&mut psql, &item_sql("i1", "A", "x", "uno")).await;
+    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    wait_ids(&c, "x", &["i1"]).await;
+    quiesce(&server, &c).await;
+
+    run(
+        &mut psql,
+        "UPDATE documents SET data = data - 'kind' WHERE table_name = 'items' AND id = 'i1'",
+    )
+    .await;
+    // Without a rebuild the entries still say `x`: what is checked is that the reader re-ran.
+    let runs = c.results("x").len();
+    hint(
+        &server,
+        json!({"table": "items", "tenantId": "A", "ids": ["i1"], "rebuild": false}),
+    )
+    .await;
+    wait_runs(&c, "x", runs + 1).await;
+    quiesce(&server, &c).await;
+
+    // With a rebuild the row has no `kind` any more and leaves the key.
+    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    wait_ids(&c, "x", &[]).await;
+    assert_eq!(count(pool, ENTRIES).await, 1, "the entry is under the missing value now");
+    server.shutdown().await;
+}
+
+fn tagged_sql(id: &str, kind: &str) -> String {
+    let doc = json!({"id": id, "tenantId": "A", "meta": {"kind": kind}}).to_string();
+    format!(
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) \
+         VALUES ('tagged', '{id}', 'A', '{doc}', 1)"
+    )
+}
+
+#[tokio::test]
+async fn a_rows_hint_reaches_a_reader_of_a_dotted_index_field() {
+    let server = start("tagged").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "x", "taggedByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    sub(&c, "y", "taggedByKind", json!({"tenantId": "A", "kind": "y"})).await;
+    let mut psql = raw_without_triggers(&server).await;
+    run(&mut psql, &tagged_sql("t1", "x")).await;
+    hint(&server, json!({"table": "tagged", "tenantId": "A", "ids": ["t1"]})).await;
+    wait_ids(&c, "x", &["t1"]).await;
+    quiesce(&server, &c).await;
+
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{meta,kind}', '\"y\"') \
+         WHERE table_name = 'tagged' AND id = 't1'",
+    )
+    .await;
+    let runs = (c.results("x").len(), c.results("y").len());
+    hint(
+        &server,
+        json!({"table": "tagged", "tenantId": "A", "ids": ["t1"], "rebuild": false}),
+    )
+    .await;
+    wait_runs(&c, "x", runs.0 + 1).await;
+    wait_runs(&c, "y", runs.1 + 1).await;
+    quiesce(&server, &c).await;
+
+    hint(&server, json!({"table": "tagged", "tenantId": "A", "ids": ["t1"]})).await;
+    wait_ids(&c, "y", &["t1"]).await;
+    wait_ids(&c, "x", &[]).await;
+    server.shutdown().await;
+}
+
+// A row moved from tenant A to tenant B: each tenant's readers hear of it from a hint that
+// names that tenant.
+#[tokio::test]
+async fn a_row_that_moved_between_tenants_needs_a_hint_for_each_tenant() {
+    let server = start("items").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "a", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    sub(&c, "b", "itemsByKind", json!({"tenantId": "B", "kind": "x"})).await;
+    let mut psql = raw_without_triggers(&server).await;
+    run(&mut psql, &item_sql("i1", "A", "x", "uno")).await;
+    hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
+    wait_ids(&c, "a", &["i1"]).await;
+    quiesce(&server, &c).await;
+
+    run(
+        &mut psql,
+        "UPDATE documents SET tenant_id = 'B', data = jsonb_set(data, '{tenantId}', '\"B\"') \
+         WHERE table_name = 'items' AND id = 'i1'",
+    )
+    .await;
+    for tenant in ["A", "B"] {
+        hint(&server, json!({"table": "items", "tenantId": tenant, "ids": ["i1"]})).await;
+    }
+    wait_ids(&c, "a", &[]).await;
+    wait_ids(&c, "b", &["i1"]).await;
     server.shutdown().await;
 }

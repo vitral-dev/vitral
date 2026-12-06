@@ -252,6 +252,14 @@ fn coarse_tenant(change: &Change) -> Option<&str> {
     unknown.then_some(change.tenant_id.as_str())
 }
 
+/// A coarse change that also names one document: `before` is the marker, `after` is empty and
+/// `id` is the document. Subscribers and the commit validation treat it like any coarse change
+/// of its tenant (the `id` plays no part); the external-writes reconciler rebuilds only that
+/// document. Written by `POST /admin/external-write` (`exthint.rs`) for a hint with `ids`.
+pub fn is_row_hint(change: &Change) -> bool {
+    change.before.as_ref().is_some_and(is_unknown) && change.after.is_none()
+}
+
 /// A change to every table: `table: "*"` AND the coarse marker. The triggers always write both;
 /// without the marker a table named `*` is an ordinary table.
 fn is_global(change: &Change) -> bool {
@@ -688,7 +696,7 @@ mod change_index_parity_tests {
 
 #[cfg(test)]
 mod coarse_tests {
-    use super::{overlaps, Change, ChangeIndex, Read};
+    use super::{Change, ChangeIndex, Read, is_row_hint, overlaps, slim};
     use serde_json::{json, Value};
 
     fn coarse(table: &str, tenant: &str) -> Change {
@@ -796,6 +804,28 @@ mod coarse_tests {
         assert!(hits(&own, &plain));
         // With the marker it is global again.
         assert!(hits(&point(Some("A")), &coarse("*", "*")));
+    }
+
+    #[test]
+    fn a_row_hint_is_a_coarse_change_of_its_tenant() {
+        let hint = |tenant: &str| Change {
+            table: "orders".into(),
+            id: "o1".into(),
+            tenant_id: tenant.into(),
+            before: Some(json!({"$unknown": true})),
+            after: None,
+        };
+        let a = hint("A");
+        assert!(is_row_hint(&a) && !is_row_hint(&coarse("orders", "A")));
+        // Every read kind of its tenant, whatever the id; nothing of another tenant.
+        for read in [point(Some("A")), index(Some("A")), equality(Some("A")), collection("A")] {
+            assert!(hits(&read, &a), "{read:?}");
+        }
+        for read in [point(Some("B")), index(Some("B")), equality(Some("B")), collection("B")] {
+            assert!(!hits(&read, &a), "{read:?}");
+        }
+        // `slim` keeps it as it is.
+        assert_eq!(slim(std::slice::from_ref(&a)), vec![a]);
     }
 
     #[test]

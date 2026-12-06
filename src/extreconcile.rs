@@ -7,7 +7,8 @@
 //! /admin/external-write` (`exthint.rs`) writes the same kind of commit, with `origin =
 //! 'ext-hint'`, for a write the triggers did not see; it is handled exactly like an `ext` commit:
 //!
-//! - It walks the numbered `ext` and `ext-hint` commits after a persisted cursor (`ext_reconcile_state`) and uses
+//! - It walks the numbered `ext` and `ext-hint` commits after a persisted cursor
+//!   (`ext_reconcile_state`) and uses
 //!   them only as a list of `(table, id)`: `commits.changed` is slimmed (values over 128 bytes
 //!   become `{"$omitted": true}`, which covers every vector and most searchable text), so the
 //!   derived entries are always rebuilt from the **current** row, never from the commit.
@@ -372,7 +373,9 @@ impl Worker {
                     work.global = true;
                 } else if !has_derived(&registry, &change.table) {
                     continue;
-                } else if coarse {
+                } else if coarse && !anno::is_row_hint(&change) {
+                    // (A hint that names ids is coarse for subscribers but lists documents: it
+                    // takes the branch below, so only those documents are rebuilt.)
                     work.tables
                         .entry(change.table)
                         .or_default()

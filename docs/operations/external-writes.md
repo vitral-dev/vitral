@@ -283,7 +283,7 @@ The scope is what the request names:
 
 | request | `scope` | what re-runs | lock |
 |---|---|---|---|
-| `ids` and a tenant | `rows` | Subscriptions that read one of those rows, or the table through a `where`, an index or a search, for that tenant. | The tenant's, as for a raw write. |
+| `ids` and a tenant | `rows` | The same as for a tenant: every subscription that read the table for that tenant. The ids only limit the rebuild. | The tenant's, as for a raw write. |
 | a tenant, no `ids` | `tenant` | Every subscription that read the table for that tenant (and every read that did not record a tenant). | The tenant's. |
 | `*` or no tenant | `table` | Every subscription that read the table, for every tenant. | The exclusive scope lock, like a table-wide raw write. |
 
@@ -294,13 +294,24 @@ rules, and the hint itself is never sent to a client. The response is `{"commit"
 "scope": "rows" | "tenant" | "table"}`; the commit has its number within about a second. The log
 gets one line with the table and the scope (never ids or contents).
 
-A hint cannot know what a row looked like before the write, so a `rows` hint treats every field of
-the row as changed. An id with no row (it was deleted) cannot be described that way: it is
-announced as a change to the whole (table, tenant), which re-runs more.
+A hint cannot know what a row looked like before the write (a value changed, a field removed, the
+row moved or deleted), so it cannot tell which subscribers are affected. A `rows` hint therefore
+re-runs the tenant's subscribers of the table, exactly like a `tenant` hint, and only limits the
+rebuild to the ids you list. Subscribers of other tenants are not re-run. Use a `rows` hint to save
+the rebuild, not to save re-runs.
+
+Hints are per tenant. If the write moved a row from one tenant to another (it changed `tenant_id`),
+send a hint for **both** tenants: the old tenant's subscribers have to hear that the row left, and
+a hint only reaches the tenant it names. The rebuild finds each id whichever tenant the row is in
+now, so the same list can go in both requests. `*` covers both at once.
+
+A row whose `tenantId` is the empty string cannot be named by a tenant (an empty `tenantId` is
+refused). Use `*` for it, as the triggers do for such rows.
 
 With `rebuild` on, a table that declares an `index`, a `searchIndex` or a `vectorIndex` has its
-derived entries rebuilt from the current rows for exactly that scope: those ids, that tenant or the
-whole table. It is the same work, under the same rules, as for an `ext` commit (see [Indexes,
+derived entries rebuilt from the current rows for exactly that scope: those ids (an id with no row
+loses its entries, and nothing else is rebuilt), that tenant or the whole table. It is the same
+work, under the same rules, as for an `ext` commit (see [Indexes,
 search and vectors](#indexes-search-and-vectors)): a row that no longer exists loses its entries,
 quarantined documents are tried again, and the subscribers re-run once more when it is done. A
 table that declares none has nothing to rebuild. With `rebuild: false` only the re-run happens;
@@ -358,7 +369,8 @@ When to use it:
   and the rebuild, an index, search or vector read returns the old entries. A write that is not
   captured (a table outside the allowlist, or one made after `ALTER TABLE ... DISABLE TRIGGER`) is
   not rebuilt until you [announce it](#telling-the-engine-about-a-change-it-did-not-see). The
-  rebuild does not re-check the engine's other rules (schema validation, quotas, `access`): the row stays as written.
+  rebuild does not re-check the engine's other rules (schema validation, quotas, `access`): the
+  row stays as written.
 - Not captured: `ALTER TABLE ... DISABLE TRIGGER`, a superuser dropping the triggers, a migration
   that recreates `documents` (the next start reinstalls), rows applied by logical replication
   (it fires row triggers only), `files`, `auth_sessions` and the other engine tables. For the

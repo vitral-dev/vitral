@@ -799,8 +799,12 @@ pub async fn external_write(
     }
     let bytes = match crate::http_api::read_limited(&headers, body).await {
         Ok(bytes) => bytes,
-        Err(crate::http_api::ReadFail::TooLarge) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
-        Err(crate::http_api::ReadFail::Bad) => return fail(StatusCode::BAD_REQUEST, "invalid body"),
+        Err(crate::http_api::ReadFail::TooLarge) => {
+            return fail(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+        }
+        Err(crate::http_api::ReadFail::Bad) => {
+            return fail(StatusCode::BAD_REQUEST, "invalid body");
+        }
     };
     let request = match crate::exthint::parse(&bytes) {
         Ok(request) => request,
@@ -814,9 +818,12 @@ pub async fn external_write(
                 crate::envvars::logged(&request.table),
                 written.reach.as_str()
             );
-            Json(json!({ "commit": written.commit, "scope": written.reach.as_str() })).into_response()
+            let body = json!({ "commit": written.commit, "scope": written.reach.as_str() });
+            Json(body).into_response()
         }
-        Err(crate::exthint::Failure::Busy) => fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again"),
+        Err(crate::exthint::Failure::Busy) => {
+            fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again")
+        }
         Err(crate::exthint::Failure::Internal(err)) => {
             eprintln!("admin external-write: {err}");
             fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

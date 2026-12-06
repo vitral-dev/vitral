@@ -6,11 +6,11 @@
 //! The request becomes one `commits` row, written through [`crate::mutate::write_commit_as`]
 //! (the locks and the numbering of any other commit) with an origin of its own:
 //!
-//! - `ids` (and a tenant): one row-level change per id. A hint does not know what a row was
-//!   before, so the change lists the fields the row has now as trimmed values, which every read
-//!   of that table and tenant that looks at one of them counts as touched. An id with no row
-//!   (it was deleted) cannot be described like that and is announced as a coarse change to the
-//!   (table, tenant).
+//! - `ids` (and a tenant): one change per id. A hint does not know what the write did to a row
+//!   (changed a value, removed a field, moved it, deleted it), so for subscribers and for commit
+//!   validation each one is a coarse change to the (table, tenant), exactly like the next case.
+//!   The id is only for the reconciler, which rebuilds those documents and not the whole tenant
+//!   (an id with no row has its entries removed).
 //! - a tenant, no `ids`: a coarse change to the (table, tenant).
 //! - tenant `*`: a table-wide change, which takes the exclusive scope lock and is delivered like
 //!   the table-wide changes of raw writes (`extwide.rs`).
@@ -18,10 +18,10 @@
 //! With `rebuild` the origin is `ext-hint` and the reconciler (`extreconcile.rs`) handles the
 //! commit like an `ext` one; without it the origin is `ext-notify` and nothing is rebuilt.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use sqlx::PgPool;
 
 use crate::anno::{self, Change};
@@ -106,7 +106,8 @@ pub fn parse(bytes: &[u8]) -> Result<Request, String> {
     // `*` as a table is the capture's marker for "every table" (a `TRUNCATE`): never a hint.
     if !text_ok(&body.table, MAX_TABLE) || body.table == anno::GLOBAL {
         return Err(format!(
-            "table: a document table name of 1 to {MAX_TABLE} characters, without control characters"
+            "table: a document table name of 1 to {MAX_TABLE} characters, \
+             without control characters"
         ));
     }
     if crate::auth_area::is_reserved_document_table(&body.table) {
@@ -172,59 +173,30 @@ fn coarse(table: &str, tenant: &str) -> Change {
     }
 }
 
-/// The row as a change can describe it when the old row is not known: `id` and `tenantId` as
-/// they are, every other field as a trimmed value (which any read of that field counts as hit).
-fn unknown_fields(id: &str, tenant: &str, data: &Value) -> Value {
-    let mut doc = Map::new();
-    if let Some(fields) = data.as_object() {
-        for key in fields.keys() {
-            doc.insert(key.clone(), json!({"$omitted": true}));
-        }
+/// A coarse change of the (table, tenant) that also names one document (`anno::is_row_hint`).
+/// Whatever the write did to the row (changed a value, removed a field, moved it, deleted it),
+/// readers of the tenant cannot tell from the commit, so they all re-run; the reconciler only
+/// rebuilds this id.
+fn row_hint(table: &str, tenant: &str, id: &str) -> Change {
+    Change {
+        table: table.to_string(),
+        id: id.to_string(),
+        tenant_id: tenant.to_string(),
+        before: Some(json!({"$unknown": true})),
+        after: None,
     }
-    doc.insert("id".into(), Value::String(id.to_string()));
-    doc.insert("tenantId".into(), Value::String(tenant.to_string()));
-    Value::Object(doc)
 }
 
-async fn changes_for(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    req: &Request,
-) -> Result<Vec<Change>, String> {
-    if req.reach() != Reach::Rows {
-        return Ok(vec![coarse(&req.table, &req.tenant)]);
+/// What the commit lists: one change per id, or one for the (table, tenant). Never empty.
+fn changes_for(req: &Request) -> Vec<Change> {
+    if req.reach() == Reach::Rows {
+        req.ids
+            .iter()
+            .map(|id| row_hint(&req.table, &req.tenant, id))
+            .collect()
+    } else {
+        vec![coarse(&req.table, &req.tenant)]
     }
-    let rows: Vec<(String, Value)> = sqlx::query_as(
-        "SELECT id, data FROM documents \
-         WHERE table_name = $1 AND tenant_id = $2 AND id = ANY($3)",
-    )
-    .bind(&req.table)
-    .bind(&req.tenant)
-    .bind(&req.ids)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|err| err.to_string())?;
-    let found: HashMap<String, Value> = rows.into_iter().collect();
-    let mut changes = Vec::new();
-    let mut missing = false;
-    for id in &req.ids {
-        match found.get(id) {
-            Some(data) => {
-                let doc = unknown_fields(id, &req.tenant, data);
-                changes.push(Change {
-                    table: req.table.clone(),
-                    id: id.clone(),
-                    tenant_id: req.tenant.clone(),
-                    before: Some(doc.clone()),
-                    after: Some(doc),
-                });
-            }
-            None => missing = true,
-        }
-    }
-    if missing {
-        changes.push(coarse(&req.table, &req.tenant));
-    }
-    Ok(changes)
 }
 
 /// Writes the commit and asks the sequencer to number it.
@@ -234,12 +206,12 @@ pub async fn announce(
     req: &Request,
 ) -> Result<Written, Failure> {
     let wide = req.reach() == Reach::Table;
-    for _ in 0..ATTEMPTS {
+    let changes = changes_for(req);
+    for attempt in 1..=ATTEMPTS {
         let mut tx = pool
             .begin()
             .await
             .map_err(|err| Failure::Internal(err.to_string()))?;
-        let changes = changes_for(&mut tx, req).await.map_err(Failure::Internal)?;
         match crate::mutate::write_commit_as(&mut tx, &changes, req.origin(), wide).await {
             Ok(Some(commit)) => {
                 tx.commit()
@@ -248,10 +220,14 @@ pub async fn announce(
                 kick.sequence_soon();
                 return Ok(Written { commit, reach: req.reach() });
             }
+            // `changes_for` never returns an empty list.
             Ok(None) => return Err(Failure::Internal("no change to write".into())),
             Err(StepErr::Internal(err)) => return Err(Failure::Internal(err)),
             // A deadlock or a serialization failure: the transaction rolls back with `tx`.
-            Err(StepErr::Retry | StepErr::Conflict) => {}
+            Err(StepErr::Retry | StepErr::Conflict) => {
+                drop(tx);
+                crate::mutate::conflict_sleep(attempt).await;
+            }
         }
     }
     Err(Failure::Busy)
@@ -259,6 +235,8 @@ pub async fn announce(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     fn ok(body: Value) -> Request {
@@ -328,11 +306,20 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_unknown_history_lists_its_fields_as_trimmed() {
-        let doc = unknown_fields("a", "T", &json!({"id": "a", "tenantId": "T", "kind": "x", "n": 1}));
-        assert_eq!(
-            doc,
-            json!({"id": "a", "tenantId": "T", "kind": {"$omitted": true}, "n": {"$omitted": true}})
-        );
+    fn each_id_is_a_coarse_change_of_the_tenant_that_names_its_document() {
+        let req = ok(json!({"table": "t", "tenantId": "A", "ids": ["b", "a"]}));
+        let changes = changes_for(&req);
+        assert_eq!(changes.len(), 2);
+        for (change, id) in changes.iter().zip(["a", "b"]) {
+            assert_eq!((change.table.as_str(), change.id.as_str()), ("t", id));
+            assert_eq!(change.tenant_id, "A");
+            assert!(anno::is_row_hint(change));
+            assert!(!anno::is_table_wide(change));
+        }
+        let tenant = changes_for(&ok(json!({"table": "t", "tenantId": "A"})));
+        assert_eq!(tenant.len(), 1);
+        assert!(!anno::is_row_hint(&tenant[0]));
+        let table = changes_for(&ok(json!({"table": "t"})));
+        assert!(anno::is_table_wide(&table[0]));
     }
 }

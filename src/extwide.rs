@@ -178,7 +178,10 @@ mod tests {
         let mut gate = WideGate::new(10);
         let row = |num, origin: &str| (num, origin.to_string(), vec![wide("orders")]);
         assert_eq!(nums(&gate.split(t0, vec![row(1, ORIGIN_HINT)])), vec![1]);
-        let next = gate.split(t0, vec![row(2, ORIGIN_NOTIFY), row(3, ORIGIN_EXT), row(4, ORIGIN_HINT)]);
+        let next = gate.split(
+            t0,
+            vec![row(2, ORIGIN_NOTIFY), row(3, ORIGIN_EXT), row(4, ORIGIN_HINT)],
+        );
         assert!(next.now.is_empty());
         assert_eq!((next.wide, next.delayed), (3, 3));
     }
