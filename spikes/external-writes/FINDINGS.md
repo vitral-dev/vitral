@@ -187,10 +187,12 @@ tick plus the re-run.
    - Not measured under load; the 20-hour gap rule and the 100-document batch size are untuned.
    - Needs an engine process: a write made while no engine runs is picked up at the next start (up
      to 24 hours of commit history; older triggers a full rebuild), not before.
-2. ~~No debounce, no engine-side delay for table-wide or global changes, no flood alert. A writer
-   that commits table-wide changes in a loop re-runs every subscriber of the table each time and,
-   because each such COMMIT takes the exclusive scope lock, repeatedly stops all engine commits.~~
+2. ~~No debounce, no engine-side delay for table-wide or global changes, no flood alert.~~
    **Done**: table-wide changes are spaced on the delivery side, with the `ext_wide_flood` alert.
+   **Still open**: each table-wide raw COMMIT takes the exclusive scope lock and stops all engine
+   commits while it is held, and nothing limits how often a writer does this; the spacing only
+   affects delivery. Tables with an index, a search index or a vector index get no relief from the
+   spacing, because the reconciler's own coarse change re-runs their subscribers.
 3. ~~No admin endpoint~~ (**done**: `POST /admin/external-write`) and no SQL function to announce
    "this table changed" (useful after `DISABLE TRIGGER` imports). The SQL function is still open.
 4. ~~No watchdog: a dropped or disabled trigger is only repaired by the next start, and boot checks
@@ -238,8 +240,8 @@ tick plus the re-run.
 - What does the transition-table collection cost an **engine** bulk write (a large import through
   the engine's own pool), where the trigger returns at once but Postgres has already collected the
   tuples? The single-row figure is within noise; a bulk write still pays for collecting the changed
-  rows (see step 5 of the recommended next steps). A row-level trigger with a `WHEN` on `application_name` might skip the
-  collection, and would also see logical-replication apply. Not compared; the statement-level
+  rows (see step 5 of the recommended next steps). A row-level trigger with a `WHEN` on
+  `application_name` might skip the collection, and would also see logical-replication apply. Not compared; the statement-level
   trigger stays.
 - How many `Point`/`Index` reads of the reference scenes are recorded without a tenant? That share
   is what a coarse change over-invalidates.
@@ -276,8 +278,8 @@ tick plus the re-run.
    loads, cost little. Single-row engine mutations are not slowed measurably unless the external
    writer is saturating the database. A bulk engine write still pays for the changed rows that
    Postgres collects before the trigger can see that the session is the engine's; that cost is not
-   quantified and stays open (first open question above). The guidance for writers is to batch (see "Cost for the writer" in the ops guide).
-   The statement-level trigger stays.
+   quantified and stays open (first open question above). The guidance for writers is to batch (see
+   "Cost for the writer" in the ops guide). The statement-level trigger stays.
 6. Before the label goes past beta:
    - a SQL hint function, so a writer can announce a change from inside its own transaction;
    - measurements on managed Postgres vendors, where roles, `ENABLE ALWAYS` triggers and the
