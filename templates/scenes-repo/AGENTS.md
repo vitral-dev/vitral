@@ -26,30 +26,30 @@ essentials, in case you cannot load skills:
 - No `Date` or `Math.random` anywhere in a scene file (actions included). A mutation has `ctx.now()`
   and `ctx.newId()` (pass times to actions as arguments); a query has no clock. The network only
   through `ctx.fetch` in an action.
-- One flat namespace: prefix the function names and top-level helpers of each file with its own
-  prefix, and do not import between files in `scenes/`.
+- One flat namespace: prefix the function names, table names and top-level helpers of each file with its
+  own prefix (tables are global to the deployment too), and do not import between files in `scenes/`.
 - `scenes/members.ts` is a copy of the engine's members scene (the `members` table behind
   `access: "member"`). Do not edit it. For a B2B app with invitations the engine's `scenes/orgs/orgs.ts`
   replaces it (they cannot load together), and so does installing `@vitral-dev/members/component`
   (delete the copy); never hand-write an invitation flow that writes to `members`. `scenes/hello.ts`
   is an example to replace.
-- For a CRM (companies, contacts, deals by stage, notes, tasks with a due time), copy from the Vitral
-  repository's `templates/crm` ([source](https://github.com/vitral-dev/vitral/tree/main/templates/crm)): its
-  `scenes/crm.ts` goes next to `scenes/members.ts`. It follows these rules and is tested; adapt it, do not
-  rewrite it.
-- For bookings (services, weekly opening hours, appointments without double booking, a list of appointments
-  to remind), copy from the Vitral repository's `templates/booking`
-  ([source](https://github.com/vitral-dev/vitral/tree/main/templates/booking)): its `scenes/booking.ts`
-  goes next to `scenes/members.ts`. It follows these rules and is tested; adapt it, do not rewrite it. Read
-  its README on how an end customer books.
+- For a CRM (companies, contacts, deals by stage, notes, tasks with a due time) or bookings (services, weekly
+  opening hours, appointments without double booking, a list of appointments to remind), the Vitral
+  repository has tested templates: [`templates/crm`](https://github.com/vitral-dev/vitral/tree/main/templates/crm)
+  and [`templates/booking`](https://github.com/vitral-dev/vitral/tree/main/templates/booking). **They are not in
+  this repository.** Copy `scenes/crm.ts` or `scenes/booking.ts` from there next to `scenes/members.ts` and adapt
+  it; if you cannot fetch them, write the scenes yourself under these rules and tell the developer. The
+  skill says how end customers book (they are not members) and how to build a live "who is due" list.
 
 ## Commands
 
 Use `npx -y @vitral-dev/cli@0.1.0 <command>` (never `npx vitral`, a different package): `deploy`, `dev`,
 `codegen`, `status`, `functions`, `run`, `logs`, `tables`, `data`. They talk to a development engine
 (`VITRAL_URL`, `VITRAL_ADMIN_TOKEN`, and `VITRAL_KEY` for `run`, all from the environment). If an MCP
-client is configured (`.mcp.json`, `.cursor/mcp.json`) the same tools are MCP tools. The skill says
-how to start a local engine.
+client is configured (`.mcp.json`, `.cursor/mcp.json`) the same tools are MCP tools; run `status` first and
+check that its engine line is your URL, the admin token is accepted and the deployed line is your last deploy (the MCP files default to port 8787). The engine binary is not the
+CLI: it starts the engine and runs `keys` and the access check. The skill says how to start a local engine, with
+or without Docker, and has a cheat sheet of the scene API.
 
 ## Front end
 

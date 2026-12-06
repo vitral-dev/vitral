@@ -42,7 +42,8 @@ Production sign-in is your auth provider's (see below).
    `members`, and only a project-wide server key creates the first one. The key stays in your shell: it
    never goes into this app. A guest token's identity is `http://localhost/vitral-dev-guest|<sub>`; `--sub`
    keeps it the same between tokens. Key names are unique, so this one is called `web-dev`; if `VITRAL_KEY`
-   already holds a project-wide key, skip the first line.
+   already holds a project-wide key, skip the first line. Without Docker, run the engine binary instead:
+   `DATABASE_URL=… <path-to-vitral-checkout>/target/release/vitral keys create web-dev` (the key is printed once, so capture it as shown).
 
    ```sh
    export VITRAL_KEY=$(docker exec vitral-engine vitral keys create web-dev)   # a project-wide key

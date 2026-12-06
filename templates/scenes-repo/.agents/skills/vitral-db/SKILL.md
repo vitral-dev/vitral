@@ -49,8 +49,11 @@ and `generated/dataModel.d.ts`.
    argument or compare stored fields. The network goes only through `ctx.fetch` in an action.
 6. **One flat namespace.** Function names are global to the deployment and the production loader
    concatenates every file into one scope. Give each file its own prefix for its function names and
-   file-level helpers (in a bookings file: `bookingsList`, `BOOKINGS_MAX`). Do not `import` between scene
-   files: the dev CLI would accept it, a production engine would not load it.
+   file-level helpers (in a bookings file: `bookingsList`, `BOOKINGS_MAX`). **Tables are global too**: two
+   files that use the table `bookings` read and write the same rows, and a second `defineTable` of a name
+   replaces the first one's schema. Prefix table names as well (`bookings_slots`); index names are per
+   table. Do not `import` between scene files: the dev CLI would accept it, a production engine would not
+   load it.
 7. Secrets and API keys are read from `process.env`, never written in a scene. The engine gets them
    from `VITRAL_ENV_<NAME>` container variables, or from `vitral env set <NAME>` when the engine has
    a `VITRAL_MASTER_KEY`; the developer sets them.
@@ -65,17 +68,19 @@ is created. For a B2B app with invitations the engine has `scenes/orgs/orgs.ts`,
 `@vitral-dev/members/component` also means deleting this copy. Do not hand-write an invitation flow
 that writes to `members`; ask the developer to switch to the orgs scene.
 
-The Vitral repository has a tested example of a multi-tenant B2B app you can copy from instead of
-starting blank: [`templates/crm`](https://github.com/vitral-dev/vitral/tree/main/templates/crm)
-(companies, contacts, deals by stage, notes, tasks that a scheduled internal mutation marks overdue).
-Your repo may not contain it: copy its `scenes/crm.ts` next to `scenes/members.ts`, read its README for what
-it does not cover, and keep the `crm` prefix on what you add.
+The Vitral repository has two tested examples you can copy from instead of starting blank. **They are not in
+this repository**: open them at their public URLs and copy the scene file next to `scenes/members.ts`.
+If you cannot fetch them, write the scenes yourself under the rules above and tell the developer you did.
 
-For a booking app (services, weekly opening hours, appointments that cannot overlap, a list of
-appointments to remind) there is
-[`templates/booking`](https://github.com/vitral-dev/vitral/tree/main/templates/booking). Copy its
-`scenes/booking.ts` next to `scenes/members.ts`, read its README (how an end customer books, time
-zones, what it does not cover), and keep the `res` prefix on what you add.
+- [`templates/crm`](https://github.com/vitral-dev/vitral/tree/main/templates/crm): companies, contacts,
+  deals by stage, notes, tasks that a scheduled internal mutation marks overdue. Its `scenes/crm.ts` uses
+  the `crm` prefix (`crmTaskSweep`, table `crm_tasks`); keep it on what you add.
+- [`templates/booking`](https://github.com/vitral-dev/vitral/tree/main/templates/booking): services, weekly
+  opening hours, appointments that cannot overlap, a list of appointments to remind. Its `scenes/booking.ts`
+  names start with `res` (`resBook`, table `res_appointments`): keep `res` on what you add to it, and use
+  your own file's name as the prefix in a file you write from scratch. Its README covers how an end customer
+  books and time zones: all times are UTC milliseconds, and a team's local time is one fixed UTC offset in
+  its settings, because a scene has no `Date` or `Intl`.
 
 ## Choose `tenantId` first
 
@@ -104,11 +109,79 @@ A tenant is a partition and an isolation boundary, not access control by itself:
 `tenantId`, so `access` is what protects it. Do not create a database or table per tenant.
 For a B2B app, ask the developer which object is the tenant before writing tables.
 
+## End customers (people with no `members` row)
+
+A customer of the business is not a member, so `"member"` functions refuse them. The real options
+([access doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/access.md)):
+
+- **`access: "server"`** (the default choice): only a server key passes it, the project-wide key or one
+  scoped to the function's `tenantId` (`keys create NAME --tenant T`). The business's own backend, behind
+  its booking page, holds the key, checks the customer and calls the function; a browser never sees the key.
+  The neighbor test covers it. A key scoped to a tenant also passes every `"member"` function of that
+  tenant: one key per tenant, on the server only. `httpAction` cannot use `"server"`.
+- **`{ public: "reason" }` or `{ custom: "reason" }`**, only when the browser must call the engine itself,
+  and only on narrow functions (free slots, book one) that return nothing of another customer. `public` lets
+  any caller name any tenant, so the handler is the only guard (it still needs a credential: see Login). A
+  `custom` function with `tenantId` that never calls `requireMember` needs a `// vitral:public — reason`
+  comment or the CLI lint warns. The tenant review reports `wide-access` and the neighbor test reports
+  `LEAK`: the developer decides, and passes `--allow name` to `node scripts/neighbor-test.mjs` and to its command in
+  the `neighbor` job of `.github/workflows/check.yml`. Do not add it yourself.
+
+With neither a backend nor a reason to open a function, keep it staff-only: staff enter the booking.
+
+## Scene API cheat sheet
+
+Copied from `scenes/vitral.d.ts` in the engine repository (`query`, `mutation`, `action` and the
+`internal*` forms take `(name, { args, access?, returns?, handler })`; `args` is a plain map of validators):
+
+```ts
+defineTable("bookings_items", { title: v.string(), note: v.optional(v.string()) }, { strict?: boolean, protected?: boolean });
+index("bookings_items", "by_tenant_start", ["tenantId", "startsAt"]);   // also searchIndex, vectorIndex
+query(name, { args: { tenantId: v.string() }, access: "member", handler: async (ctx, args) => ... });
+mutation(name, ...)  // ctx.now(), ctx.newId(), ctx.scheduler; internalQuery, internalMutation, internalAction: no access
+action(name, ...)    // ctx.fetch(url, init), ctx.runMutation(name, args), ctx.auth (no db, no requireMember)
+// v.string() number() boolean() int64() any() null() id(table) literal(x) optional(x) array(x) union(a, b) record(x)
+await ctx.db.get(table, id, { tenantId })               // Doc | null; another tenant's row is null
+await ctx.db.query(table).where({ tenantId, status: "booked" }).list()
+await ctx.db.query(table).withIndex("by_tenant_start", (q) => q.eq("tenantId", t).gte("startsAt", a).lt("startsAt", b))
+  .order("asc").take(50).list()         // also .filter, .first(), .unique(), .collect(), .paginate({ numItems, cursor })
+await ctx.db.insert(table, { id: ctx.newId(), tenantId: args.tenantId, ...fields })   // mutations only; returns null
+await ctx.db.patch(table, id, fields, { tenantId: args.tenantId })    // never changes tenantId
+await ctx.db.delete(table, id, { tenantId: args.tenantId })
+await ctx.scheduler.runAt(timestampMs, "internalFnName", args, { idempotencyKey })   // mutations only
+await ctx.auth.getUserIdentity()   // { tokenIdentifier, subject, issuer, email?, ... } or null (server key, job)
+ctx.auth.kind                      // "user" | "server" | "anonymous" | "system"
+ctx.auth.serverKey()               // { tenantId: string | null } or null
+await ctx.auth.requireMember(args.tenantId, { role: ["admin"] })      // query and mutation only; role optional
+```
+
+An index range is `eq` on a prefix of the index fields in order, then `gt`, `gte`, `lt` or `lte` on the next
+field. `defineTable` is optional: a table without it takes any fields and has no generated type, so declare
+it. With it, every insert and patch is validated and an undeclared field is rejected unless `strict: false`.
+`id` and `tenantId` are implicit: do not list them in `defineTable` (it refuses), but pass both on `insert`.
+
+## Reminders and a live "who is due" list
+
+A query has no clock, so a `now` argument gives a snapshot only: the list does not re-run when time passes,
+and the client's clock decides what is due. For a live list, schedule the change instead. The mutation that
+creates the booking stores `remindAt` and `reminderDue: false` and calls
+`ctx.scheduler.runAt(remindAt, "bookingsMarkDue", { tenantId, bookingId })`. That `internalMutation` sets
+`reminderDue: true` (after checking the booking is still active, since a cancel does not unschedule it). The
+staff query reads `.where({ tenantId, reminderDue: true })`, so a subscribed list updates when the job runs;
+marking a reminder sent sets the flag back to `false`.
+
+[`templates/booking`](https://github.com/vitral-dev/vitral/tree/main/templates/booking) is the worked example:
+it runs one sweep per team (`resReminderSweep`) instead of one job per appointment. Sending the message is
+not provided by the template: staff see the list and mark it sent. To send one, an action calls your
+provider with `ctx.fetch`, scheduled by a mutation (rule 4), with the API key in `process.env` (rule 7).
+
 ## The local loop
 
 `vitral` below is the developer CLI: always `npx -y @vitral-dev/cli@0.1.0 <command>`. Never `npx vitral` (a
-different, unrelated package) and never the engine binary, which has commands of the same name.
-Needs Node 22 or newer.
+different, unrelated package). The CLI is for `deploy`, `dev`, `codegen`, `status`, `functions`, `run`,
+`logs` and the other commands listed below. The engine binary (the `vitral` inside the Docker image, or one
+built from source) has commands of the same names: use it only to start the engine, for `keys` and for
+`access check`. Needs Node 22 or newer.
 
 **1. A development engine.** It must run with `VITRAL_SCENES_SOURCE=push` and an admin token of 16 or
 more characters. If none is running, ask the developer to start one (Docker, Postgres 17 with pgvector):
@@ -124,6 +197,24 @@ docker run -d --name vitral-engine --network vitral-dev -p 127.0.0.1:8787:8787 \
   ghcr.io/vitral-dev/vitral:0.1.0
 export VITRAL_URL=http://127.0.0.1:8787
 ```
+
+If port 8787 is taken, publish another one (`-p 127.0.0.1:18787:8787`) and export
+`VITRAL_URL=http://127.0.0.1:18787`. Then run `status` and check that its engine line is your URL,
+the admin token is accepted, and the deployed sha and the function count are those of your last `deploy`.
+
+**Without Docker**, with an engine binary built from the Vitral repository (`cargo build --release`, which
+writes `target/release/vitral` there) and a Postgres 17 with pgvector of your own. It takes no arguments. Run it
+from the Vitral checkout, or set `FILE_ROOT` to a folder outside your scenes repo: uploaded files default to
+`./data/files` under the current directory.
+
+```sh
+# VITRAL_ADMIN_TOKEN exported as above
+DATABASE_URL=postgres://… VITRAL_BIND=127.0.0.1 PORT=18787 VITRAL_SCENES_SOURCE=push \
+  VITRAL_ACCESS=enforce <path-to-vitral-checkout>/target/release/vitral
+```
+
+`VITRAL_BIND` is a host only (`127.0.0.1`, no port); the port is `PORT` (default 8787). Export
+`VITRAL_URL` with the port you chose.
 
 Push mode is development only. For production the scene files are mounted at `/app/scenes` and the
 engine restarts; that is the owner's job.
@@ -150,14 +241,21 @@ npx -y @vitral-dev/cli@0.1.0 logs --function bookingsList --json
 
 `run` calls a public query or mutation (not an action: call the mutation that schedules it) and needs
 a server key in `VITRAL_KEY`. The developer creates it with the engine's own CLI inside the container
-(`docker exec vitral-engine vitral keys create dev`) and exports it. A project-wide key also creates the first
-admin of a tenant through `memberAdd`. A mutation changes data: say what you will run first.
+(`docker exec vitral-engine vitral keys create dev`), or without Docker with the binary and the engine's
+database (`DATABASE_URL=… <path-to-vitral-checkout>/target/release/vitral keys create dev`). The key is printed once and cannot be read
+again: capture it straight into the environment (`export VITRAL_KEY=$(… keys create dev)`; the key is the
+only thing on stdout). A project-wide key also creates the first admin of a tenant through `memberAdd`. A
+mutation changes data: say what you will run first. A failed `run` is an HTTP 400 with the handler's own
+message (`HTTP 400: that time is taken`); `logs` shows the same text at `level: error`.
 The CLI also has `tables`, `data`, `query` (read rows), `metrics`, `env` and `keys list`; see
 `npx -y @vitral-dev/cli@0.1.0 --help`.
 
 If an MCP client is set up (`.mcp.json` or `.cursor/mcp.json`, started with `vitral mcp start`), the
 same tools are MCP tools (`status`, `functions`, `run`, `logs`, `data`, `env_list`, …) with the same
-arguments and the same safety rules. Prefer them when present.
+arguments and the same safety rules. Prefer them when present. `.mcp.json` follows `VITRAL_URL` (default
+`http://127.0.0.1:8787`); `.cursor/mcp.json` keeps the literal 8787 URL (it uses `${env:NAME}` for the
+token only). If your engine is on another port, edit that file, and call `status` first to confirm that its
+engine line is your URL and the deployed sha is your last deploy.
 
 ## The front end
 
