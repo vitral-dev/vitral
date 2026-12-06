@@ -74,6 +74,9 @@ const WATCHDOG_SECS: u64 = 60;
 const WIDE_LOCK_MIN_MS: u64 = 1_000;
 /// The largest `VITRAL_EXT_WIDE_LOCK_MIN_MS`: a larger value is clamped to it at start-up.
 const WIDE_LOCK_MIN_MS_MAX: u64 = 60_000;
+/// Seconds a session other than the engine's may hold the scope lock, in one transaction, before
+/// the watchdog reports it.
+const WIDE_LOCK_LONG_SECS: u64 = 30;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,10 @@ pub struct Config {
     /// first waits, without any scope lock, until this many milliseconds have passed since the
     /// previous one took it. Part of the install text. 0 turns the limit off.
     pub wide_lock_min_ms: u64,
+    /// The watchdog reports a session other than the engine's that holds the scope lock in a
+    /// transaction older than this many seconds (`ext_wide_lock_long_holds`). Not part of the
+    /// install, and not read from the environment: 30.
+    pub wide_lock_long_secs: u64,
 }
 
 impl Config {
@@ -114,6 +121,7 @@ impl Config {
             global_min_secs: GLOBAL_MIN_SECS,
             watchdog_secs: WATCHDOG_SECS,
             wide_lock_min_ms: WIDE_LOCK_MIN_MS,
+            wide_lock_long_secs: WIDE_LOCK_LONG_SECS,
         }
     }
 
@@ -536,6 +544,8 @@ begin
     --     takes ACCESS EXCLUSIVE). Sleeping with it held would stop every engine read and write of
     --     `documents` for the whole wait.
     if @WIDE_MIN_MS@ > 0 then
+      -- `pg_locks` is a view over `pg_lock_status()`, which locks every lock partition and walks each
+      -- backend's fast-path slots: deliberate, and cheap at the rate table-wide flushes run at.
       select exists (
                select 1 from pg_locks l
                 where l.pid = pg_backend_pid() and l.granted
@@ -799,10 +809,12 @@ const SNAPSHOT_SQL: &str = r#"
 select set_config('vitral.ext_existing', coalesce((
   select string_agg(oid::text, ',') from (
     select c.oid from pg_class c
-     where c.relnamespace = current_schema()::regnamespace and c.relname like 'ext\_%'
+     where c.relnamespace = (select oid from pg_namespace where nspname = current_schema())
+       and c.relname like 'ext\_%'
     union all
     select p.oid from pg_proc p
-     where p.pronamespace = current_schema()::regnamespace and p.proname like 'vitral\_%') x), ''), true);
+     where p.pronamespace = (select oid from pg_namespace where nspname = current_schema())
+       and p.proname like 'vitral\_%') x), ''), true);
 "#;
 
 /// Removes every privilege of anybody but the owner on what the install has just created: the
@@ -831,7 +843,8 @@ begin
            quote_ident(n.nspname) || '.' || quote_ident(c.relname) as ident,
            coalesce(c.relacl, acldefault((case when c.relkind = 'S' then 's' else 'r' end)::"char", c.relowner)) as acl
       from pg_class c join pg_namespace n on n.oid = c.relnamespace
-     where c.relnamespace = current_schema()::regnamespace and c.relkind in ('r', 'S')
+     where c.relnamespace = (select oid from pg_namespace where nspname = current_schema())
+       and c.relkind in ('r', 'S')
        and (c.relname = any (array[@STATE_TABLES@]::text[]) or (c.relkind = 'S' and c.relname like 'ext\_%'))
        and c.oid::text <> all (existing)
   loop
@@ -846,7 +859,8 @@ begin
            quote_ident(n.nspname) || '.' || quote_ident(p.proname) || '(' || oidvectortypes(p.proargtypes) || ')' as ident,
            coalesce(p.proacl, acldefault('f', p.proowner)) as acl
       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where p.pronamespace = current_schema()::regnamespace and p.proname like 'vitral\_%'
+     where p.pronamespace = (select oid from pg_namespace where nspname = current_schema())
+       and p.proname like 'vitral\_%'
        and p.oid::text <> all (existing)
   loop
     for g in select distinct a.grantee from aclexplode(r.acl) a where a.grantee <> r.proowner loop
@@ -1023,13 +1037,26 @@ pub async fn ensure_with(
             problem_list(&problems)
         ));
     }
-    install_checked(pool, cfg, &schema, rust_key, false).await?;
+    install_checked(pool, cfg, &schema, rust_key, false, false).await?;
     // After the install too: it puts back the revokes and the `SECURITY DEFINER` settings it owns,
     // so what is left is what it cannot fix. An install that finds the fingerprint it wants runs no
     // DDL, and so does not repair any of this: a restore without privileges, or a function altered
     // since, is caught here.
-    let facts = owner_facts(pool, &schema).await?;
-    let problems = judge(&schema, &facts, Check::Full);
+    let mut facts = owner_facts(pool, &schema).await?;
+    let mut problems = judge(&schema, &facts, Check::Full);
+    // When all that is left is what the install itself puts right, on functions this role owns,
+    // run it in full, whatever the fingerprint says, and look again.
+    if !problems.is_empty() && install_puts_right(&schema, &facts) {
+        eprintln!(
+            "vitral: external writes: {} privilege or setting problem(s) on the capture functions, \
+             all of them ones the install puts right (a restore without privileges, say); \
+             reinstalling",
+            problems.len()
+        );
+        install_checked(pool, cfg, &schema, rust_key, false, true).await?;
+        facts = owner_facts(pool, &schema).await?;
+        problems = judge(&schema, &facts, Check::Full);
+    }
     if !problems.is_empty() {
         return Err(format!(
             "external writes: the capture objects are not owned or protected as the capture \
@@ -1067,13 +1094,16 @@ pub async fn ensure_with(
 /// lock, then the tenant-key check. The watchdog repairs with it too (`extwatchdog.rs`). `true`
 /// when this call ran the DDL, `false` when the capture was already installed and healthy (another
 /// process got there first). `fail_probe` makes the check after the install fail as a dropped
-/// connection would (see [`FAIL_NEXT_PROBE`]).
+/// connection would (see [`FAIL_NEXT_PROBE`]). `force` runs the DDL even when the recorded
+/// fingerprint is the one wanted and the triggers are in place: what a restore without privileges
+/// left wrong (`PUBLIC` may execute the functions) is not something the fingerprint knows.
 async fn install_checked(
     pool: &PgPool,
     cfg: &Config,
     schema: &str,
     rust_key: fn(&str) -> i32,
     fail_probe: bool,
+    force: bool,
 ) -> Result<bool, String> {
     let (pre, rest) = install_parts(schema, cfg);
     let print = fingerprint(&format!("{pre}{rest}"));
@@ -1082,6 +1112,7 @@ async fn install_checked(
         pre,
         rest,
         print,
+        force,
     };
     let ran = match run_locked(pool, &job, rust_key).await {
         Ok(ran) => ran,
@@ -1147,7 +1178,7 @@ pub async fn repair(pool: &PgPool, cfg: &Config) -> Result<bool, String> {
     use std::sync::atomic::Ordering;
     let schema = current_schema(pool).await?;
     let fail_probe = FAIL_NEXT_PROBE.swap(false, Ordering::SeqCst);
-    install_checked(pool, cfg, &schema, crate::mutate::tenant_key, fail_probe).await
+    install_checked(pool, cfg, &schema, crate::mutate::tenant_key, fail_probe, false).await
 }
 
 /// The table each trigger of the capture sits on.
@@ -1278,7 +1309,8 @@ pub async fn wide_throttled(pool: &PgPool) -> Result<u64, String> {
 }
 
 /// A session other than the engine's, or a prepared transaction, that holds the exclusive scope
-/// lock.
+/// lock, or the shared one while a request for the exclusive one waits (the waiting request keeps
+/// every later shared request, so every engine commit, queued behind it).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WideHolder {
     /// The backend, or `None` for a prepared transaction (it has no backend).
@@ -1291,14 +1323,30 @@ pub struct WideHolder {
     pub role: String,
     /// Seconds since its transaction started (for a prepared one, since it was prepared).
     pub xact_secs: f64,
+    /// When that was, in microseconds since the epoch (the database's clock).
+    pub started_micros: i64,
+    /// It holds the shared lock, not the exclusive one.
+    pub shared: bool,
 }
 
 impl WideHolder {
-    /// What tells two holders apart from one round to the next.
+    /// What tells two holds apart from one round to the next: the backend (or the prepared
+    /// transaction) and the start of its transaction, so a later long transaction of the same
+    /// backend is a new hold.
     pub fn key(&self) -> String {
         match (&self.gid, self.pid) {
-            (Some(gid), _) => format!("prepared:{gid}"),
-            (None, pid) => format!("pid:{}", pid.unwrap_or(0)),
+            (Some(gid), _) => format!("prepared:{gid}@{}", self.started_micros),
+            (None, pid) => format!("pid:{}@{}", pid.unwrap_or(0), self.started_micros),
+        }
+    }
+
+    /// What the holder holds, for a log line.
+    pub fn held(&self) -> &'static str {
+        if self.shared {
+            "the shared scope lock while a request for the exclusive one waits: every engine \
+             commit queues behind that request"
+        } else {
+            "the exclusive scope lock: every engine commit waits for it"
         }
     }
 
@@ -1318,33 +1366,44 @@ impl WideHolder {
 
 /// The sessions that do not carry the engine's `application_name`, and the prepared transactions,
 /// that hold the exclusive scope lock (58234, 0) in a transaction that began more than `over_secs`
-/// ago. A catalog read: `pg_locks` lists every backend, but `pg_stat_activity` hides the other
-/// roles' sessions from a role that is neither a superuser nor a member of `pg_read_all_stats`, and
-/// such a session has no start time here, so it is not reported (see [`sees_all_sessions`]). The
-/// lock of a prepared transaction has no `pid`; it is found through `pg_prepared_xacts`, whose
-/// transaction id is the local part of the lock's `virtualtransaction` (`-1/<xid>`).
+/// ago, or hold the shared one while a request for the exclusive one is waiting: Postgres queues
+/// every later shared request, so every engine commit, behind that waiting request. (A shared hold
+/// nobody is waiting for is how row-level writers work, whatever its age.) A catalog read:
+/// `pg_locks` lists every backend, but `pg_stat_activity` hides the other roles' sessions from a
+/// role that is neither a superuser nor a member of `pg_read_all_stats`, and such a session has no
+/// start time here, so it is not reported (see [`sees_all_sessions`]). The lock of a prepared
+/// transaction has no `pid`; it is found through `pg_prepared_xacts`, whose transaction id is the
+/// local part of the lock's `virtualtransaction` (`-1/<xid>`).
 pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<WideHolder>, String> {
-    // (pid, gid of a prepared transaction, application_name, role, age in seconds)
-    type HolderRow = (Option<i32>, Option<String>, String, String, f64);
+    // (pid, gid of a prepared transaction, application_name, role, age in seconds, start of the
+    // transaction in microseconds since the epoch, holds the shared lock only)
+    type HolderRow = (Option<i32>, Option<String>, String, String, f64, i64, bool);
     let rows: Vec<HolderRow> = sqlx::query_as(
-        "SELECT a.pid, NULL::text, a.application_name::text, COALESCE(a.usename::text, ''), \
-                EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 AS age \
-         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-         WHERE l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock' \
-           AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
-           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-           AND a.xact_start IS NOT NULL AND a.application_name NOT LIKE $1 \
+        "WITH held AS ( \
+           SELECT l.pid, l.virtualtransaction AS vxid, bool_and(l.mode = 'ShareLock') AS shared \
+           FROM pg_locks l \
+           WHERE l.locktype = 'advisory' AND l.granted \
+             AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
+             AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND (l.mode = 'ExclusiveLock' \
+                  OR (l.mode = 'ShareLock' AND EXISTS ( \
+                        SELECT 1 FROM pg_locks w \
+                        WHERE w.locktype = 'advisory' AND NOT w.granted AND w.mode = 'ExclusiveLock' \
+                          AND w.classid = 58234 AND w.objid = 0 AND w.objsubid = 2 \
+                          AND w.database = l.database))) \
+           GROUP BY l.pid, l.virtualtransaction) \
+         SELECT a.pid, NULL::text, a.application_name::text, COALESCE(a.usename::text, ''), \
+                EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 AS age, \
+                (EXTRACT(EPOCH FROM a.xact_start) * 1000000)::bigint, h.shared \
+         FROM held h JOIN pg_stat_activity a ON a.pid = h.pid \
+         WHERE a.xact_start IS NOT NULL AND a.application_name NOT LIKE $1 \
            AND clock_timestamp() - a.xact_start > make_interval(secs => $2) \
          UNION ALL \
          SELECT NULL::int, p.gid::text, '', COALESCE(p.owner::text, ''), \
-                EXTRACT(EPOCH FROM clock_timestamp() - p.prepared)::float8 \
-         FROM pg_locks l JOIN pg_prepared_xacts p \
-           ON l.virtualtransaction = '-1/' || p.transaction::text \
-         WHERE l.pid IS NULL AND l.locktype = 'advisory' AND l.granted \
-           AND l.mode = 'ExclusiveLock' \
-           AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
-           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-           AND clock_timestamp() - p.prepared > make_interval(secs => $2) \
+                EXTRACT(EPOCH FROM clock_timestamp() - p.prepared)::float8, \
+                (EXTRACT(EPOCH FROM p.prepared) * 1000000)::bigint, h.shared \
+         FROM held h JOIN pg_prepared_xacts p ON h.vxid = '-1/' || p.transaction::text \
+         WHERE h.pid IS NULL AND clock_timestamp() - p.prepared > make_interval(secs => $2) \
          ORDER BY age DESC",
     )
     .bind(format!("{ENGINE_APP}%"))
@@ -1354,13 +1413,17 @@ pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<Wide
     .map_err(|err| format!("{err} in: external writes"))?;
     Ok(rows
         .into_iter()
-        .map(|(pid, gid, application_name, role, xact_secs)| WideHolder {
-            pid,
-            gid,
-            application_name,
-            role,
-            xact_secs,
-        })
+        .map(
+            |(pid, gid, application_name, role, xact_secs, started_micros, shared)| WideHolder {
+                pid,
+                gid,
+                application_name,
+                role,
+                xact_secs,
+                started_micros,
+                shared,
+            },
+        )
         .collect())
 }
 
@@ -1509,9 +1572,11 @@ const STATE_TABLES: [&str; 4] = [
     "ext_reconcile_skipped",
 ];
 
-/// The tables the check looks at besides those: `documents` (the capture triggers sit on it) and
-/// `commits` (the flush writes it as the owner).
-const OTHER_CHECKED_TABLES: [&str; 2] = ["documents", "commits"];
+/// The tables the check looks at besides those: `documents` (the capture triggers sit on it),
+/// `commits` (the flush writes it as the owner) and `schema_state` (the install writes its
+/// fingerprint there as the owner: whoever deletes the row makes every watchdog reinstall and
+/// announce a change, and a trigger on it runs as the engine).
+const OTHER_CHECKED_TABLES: [&str; 3] = ["documents", "commits", "schema_state"];
 
 /// What a role other than the owner must not hold on those tables: it could write them, or add a
 /// trigger that runs as whoever writes next (the owner, inside the capture functions). `MAINTAIN`
@@ -1522,11 +1587,19 @@ const WRITE_PRIVILEGES: [&str; 7] = [
     "INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER", "MAINTAIN", "REFERENCES",
 ];
 
+/// What the facts carry besides [`WRITE_PRIVILEGES`]: `USAGE`, which only the sequences of the
+/// limit on table-wide flushes close.
+const USAGE_PRIVILEGE: &str = "USAGE";
+
 /// The privileges that matter on a table (or sequence) of the check. `documents` is written by the
 /// operator's writers, so only `TRIGGER` on it is closed. On a sequence only `UPDATE` is: `setval`
-/// can move it to its maximum, and every write that takes a number from it then fails.
+/// can move it to its maximum, and every write that takes a number from it then fails. The two
+/// sequences of the limit on table-wide flushes close `USAGE` too: `nextval` on one inflates the
+/// count of commits that waited and moves the time of the last by a millisecond.
 fn closed_privileges(table: &TableFact) -> &'static [&'static str] {
-    if table.sequence {
+    if is_wide_state(table) {
+        &["UPDATE", USAGE_PRIVILEGE]
+    } else if table.sequence {
         &["UPDATE"]
     } else if table.name == "documents" {
         &["TRIGGER"]
@@ -1618,10 +1691,12 @@ struct OwnerFacts {
     /// The roles trusted with the capture objects, besides this one: the schema's owner and its
     /// members (see [`create_holders`]). They may own an object and hold privileges on it.
     trusted: Vec<String>,
-    /// The roles this role is a member of, transitively. This role can act as them.
+    /// The roles this role is a member of, transitively, through memberships it can use (on
+    /// PostgreSQL 16+, with `INHERIT` or `SET`; an ADMIN-only one does not count). This role can act
+    /// as them.
     up: Vec<String>,
-    /// Those of them whose members are all trusted: they may own an object, but hold no privilege
-    /// on it (any other member would hold it too).
+    /// Those of them that cannot log in and whose members are all trusted: they may own an object,
+    /// but hold no privilege on it (any other member would hold it too).
     vouched: Vec<String>,
     /// The members of `pg_write_all_data` (PostgreSQL 14+) and `pg_maintain` (17+) that are not
     /// superusers and may connect to this database: they can write or lock every table without a
@@ -1645,7 +1720,13 @@ struct OwnerFacts {
 ///
 /// The roles this role is a member of (`up`) are not trusted with a privilege: every other member
 /// of such a role would hold it too. They may own an object only when each of their members is
-/// trusted (`vouched`).
+/// trusted and the role itself cannot log in (`vouched`): anybody who logs in as it can replace
+/// what it owns.
+///
+/// On PostgreSQL 16+ a membership counts for `up` only if it lets this role use the other one
+/// (`@USABLE@`): an ADMIN-only row, which a `CREATEROLE` role gets for every role it creates, grants
+/// no use of it. The other recursions keep every row: a role that can administer another can make
+/// itself a full member.
 const OWNER_FACTS_SQL: &str = r#"
 WITH RECURSIVE
 sch AS (SELECT nspowner FROM pg_namespace WHERE nspname = $1),
@@ -1653,7 +1734,7 @@ me(oid) AS (SELECT oid FROM pg_roles WHERE rolname = current_user),
 up(oid) AS (
   SELECT oid FROM me
   UNION
-  SELECT m.roleid FROM pg_auth_members m JOIN up ON m.member = up.oid),
+  SELECT m.roleid FROM pg_auth_members m JOIN up ON m.member = up.oid @USABLE@),
 base(oid) AS (
   SELECT nspowner FROM sch
   UNION
@@ -1671,6 +1752,7 @@ members(grp, mem) AS (
 vouched AS (
   SELECT u.oid FROM up u
    WHERE u.oid NOT IN (SELECT oid FROM me)
+     AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid = u.oid AND r.rolcanlogin)
      AND NOT EXISTS (SELECT 1 FROM members g
                       WHERE g.grp = u.oid
                         AND g.mem NOT IN (SELECT oid FROM down)
@@ -1770,15 +1852,17 @@ fn squash(text: &str) -> String {
 /// each, with the statement that fixes it. Empty: they are as the install leaves them.
 ///
 /// - Every capture function, the staging tables, `documents` (the triggers on it belong to its
-///   owner), `commits` (the flush writes it as the owner) and the sequences of the limit on
-///   table-wide flushes (`WIDE_SEQUENCES`) belong to a trusted role, or to a role
-///   this one is a member of whose members are all trusted. A missing object is not this check's
-///   business: the triggers and the fingerprint tell if the install is incomplete.
+///   owner), `commits` (the flush writes it as the owner), `schema_state` (the install writes its
+///   fingerprint as the owner) and the sequences of the limit on table-wide flushes
+///   (`WIDE_SEQUENCES`) belong to a trusted role, or to a role this one is a member of that cannot
+///   log in and whose members are all trusted. A missing object is not this check's business: the
+///   triggers and the fingerprint tell if the install is incomplete.
 /// - Nobody but the owner and the trusted roles may `EXECUTE` a capture function, except the roles
-///   the operator granted `vitral_ext_hint` to; nobody but them may write a staging table or
-///   `commits` (on the whole table or on a column), hold `TRIGGER` on those or on `documents`, or
-///   `UPDATE` a sequence of those tables or of the limit. A role this one is a member of is not trusted with a
-///   privilege: its other members would hold it too.
+///   the operator granted `vitral_ext_hint` to; nobody but them may write a staging table,
+///   `commits` or `schema_state` (on the whole table or on a column), hold `TRIGGER` on those or on
+///   `documents`, `UPDATE` a sequence of those tables, or `UPDATE` or use (`USAGE`) one of the
+///   limit. A role this one is a member of is not trusted with a privilege: its other members would
+///   hold it too.
 /// - A superuser can do anything: a grant to one is not looked at, and an engine that is a
 ///   superuser itself accepts any superuser as an owner.
 /// - A trigger on `documents`, `commits` or a staging table (or a partition of one) that is not the
@@ -1804,6 +1888,7 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
             let why = match t.name.as_str() {
                 "documents" => "the capture triggers on it belong to its owner",
                 "commits" => "the capture writes it as its owner",
+                "schema_state" => "the install writes its fingerprint as its owner",
                 _ if t.sequence => "its owner can set it, and so the limit on table-wide commits",
                 _ => "only its owner can change it",
             };
@@ -1818,11 +1903,15 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
                 t.ident
             ));
         }
+        if check == Check::Owners {
+            continue;
+        }
         let closed = closed_privileges(t);
         let (kind, why) = match t.name.as_str() {
             _ if is_wide_state(t) => (
                 "sequence",
-                "setval on it lets a role defeat or break the limit on table-wide commits",
+                "a role that can setval or nextval it can defeat, break or distort the limit on \
+                 table-wide commits",
             ),
             _ if t.sequence => (
                 "sequence",
@@ -1833,6 +1922,11 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
                 "a trigger it adds runs as whoever writes next, the capture's owner included",
             ),
             "commits" => ("table", "which only the engine and the capture may write"),
+            "schema_state" => (
+                "table",
+                "which holds the install fingerprint: deleting it makes every process reinstall \
+                 and announce a change, and a trigger on it runs as the engine",
+            ),
             _ => ("table", "which only the capture may write"),
         };
         let mut grantees: Vec<Option<&str>> = t
@@ -1897,6 +1991,9 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
                 f.ident
             ));
         }
+        if check == Check::Owners {
+            continue;
+        }
         let mut callers: Vec<Option<&str>> = f
             .execute
             .iter()
@@ -1938,6 +2035,9 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
             }
         }
     }
+    if check == Check::Owners {
+        return out;
+    }
     for tr in &facts.triggers {
         if may_own(&tr.owner) || is_super(&tr.owner) {
             continue;
@@ -1969,6 +2069,9 @@ enum Check {
     BeforeInstall,
     /// Everything, after the install, and for the watchdog.
     Full,
+    /// Only who owns the functions and tables: what a `must be owner` error from an install is
+    /// about.
+    Owners,
 }
 
 /// Members of `pg_write_all_data` and `pg_maintain` other than this role and the trusted roles
@@ -2037,12 +2140,44 @@ fn foreign_owners(facts: &OwnerFacts) -> Vec<String> {
     functions.chain(tables).collect()
 }
 
+/// Whether an install run in full would put right everything [`judge`] found in `facts` (after an
+/// install that ran no DDL, because the fingerprint matched): what is left is only what the install
+/// puts back itself (`PUBLIC` may execute a function, a function lost `SECURITY DEFINER` or its
+/// `search_path`), and this role can act as the owner of every function it would replace. That is a
+/// restore without privileges (`pg_restore --no-privileges`, as `vitral backup restore` runs it).
+/// An owner this role cannot act as would make the install fail with `must be owner`, so then the
+/// start is refused with the list instead.
+fn install_puts_right(schema: &str, facts: &OwnerFacts) -> bool {
+    let mine = |role: &str| {
+        facts.superuser || role == facts.me || facts.up.iter().any(|r| r == role)
+    };
+    judge(schema, facts, Check::BeforeInstall).is_empty()
+        && facts.functions.iter().all(|f| mine(&f.owner))
+}
+
 /// What the catalogs say about the capture objects of `schema` (see [`OWNER_FACTS_SQL`]).
 async fn owner_facts(pool: &PgPool, schema: &str) -> Result<OwnerFacts, String> {
-    let json: String = sqlx::query_scalar(OWNER_FACTS_SQL)
+    // `set_option` and `inherit_option` of `pg_auth_members` exist from PostgreSQL 16.
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(pool)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    let usable = if version >= 160_000 {
+        "AND (m.set_option OR m.inherit_option)"
+    } else {
+        ""
+    };
+    let json: String = sqlx::query_scalar(&OWNER_FACTS_SQL.replace("@USABLE@", usable))
         .bind(schema.to_string())
         .bind(FUNCTIONS.map(String::from).to_vec())
-        .bind(WRITE_PRIVILEGES.map(String::from).to_vec())
+        .bind(
+            WRITE_PRIVILEGES
+                .iter()
+                .copied()
+                .chain([USAGE_PRIVILEGE])
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
         .bind(
             STATE_TABLES
                 .iter()
@@ -2058,20 +2193,36 @@ async fn owner_facts(pool: &PgPool, schema: &str) -> Result<OwnerFacts, String> 
         .map_err(|err| format!("{err} in: external writes (ownership check)"))
 }
 
-/// Who owns the capture objects in `schema` and who may use them: what is wrong with it, one line
-/// each, with the statement that fixes it (see `judge`), then the roles that reach every table
-/// (`broad_roles`), which start-up only warns about. Catalog reads only.
-async fn capture_ownership(pool: &PgPool, schema: &str) -> Result<Vec<String>, String> {
+/// What the watchdog reads about who owns the capture objects and who may use them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ownership {
+    /// What is wrong with the owners and privileges, one line each with the statement that fixes
+    /// it (see `judge`): what start-up refuses for.
+    pub problems: Vec<String>,
+    /// The roles that reach every table through a predefined role (see `broad_roles`): what
+    /// start-up only warns about. Kept apart, so that a deployment that accepts them still sees
+    /// `problems` come back to empty.
+    pub warnings: Vec<String>,
+}
+
+/// Who owns the capture objects in `schema` and who may use them. Catalog reads only.
+async fn capture_ownership(pool: &PgPool, schema: &str) -> Result<Ownership, String> {
     let facts = owner_facts(pool, schema).await?;
-    let mut found = judge(schema, &facts, Check::Full);
-    found.extend(broad_roles(&facts));
-    Ok(found)
+    Ok(Ownership {
+        problems: judge(schema, &facts, Check::Full),
+        warnings: broad_roles(&facts),
+    })
 }
 
 /// [`capture_ownership`] for the schema of `pool`: the check the watchdog repeats.
-pub async fn ownership_problems(pool: &PgPool) -> Result<Vec<String>, String> {
+pub async fn ownership(pool: &PgPool) -> Result<Ownership, String> {
     let schema = current_schema(pool).await?;
     capture_ownership(pool, &schema).await
+}
+
+/// The problems of [`ownership`] alone, without the roles start-up only warns about.
+pub async fn ownership_problems(pool: &PgPool) -> Result<Vec<String>, String> {
+    Ok(ownership(pool).await?.problems)
 }
 
 /// The problems as a list under a heading, one per line.
@@ -2084,8 +2235,8 @@ pub fn problem_list(problems: &[String]) -> String {
 
 /// An install, a repair or a removal that Postgres refused with 42501 (`must be owner of
 /// function ...`, `permission denied for schema ...`): says who owns what, which Postgres does not.
-/// It lists every object this role does not own and cannot act as the owner of, besides the
-/// problems the start-up check refuses.
+/// It lists the objects this role does not own: those the start-up check refuses for, and those it
+/// accepts but cannot act as the owner of. Nothing else (a grant, say) is why the install was denied.
 async fn explain_denied(pool: &PgPool, schema: &str, msg: String) -> String {
     let schema_hint = if msg.contains("permission denied for schema") {
         format!(
@@ -2097,7 +2248,7 @@ async fn explain_denied(pool: &PgPool, schema: &str, msg: String) -> String {
         String::new()
     };
     if let Ok(facts) = owner_facts(pool, schema).await {
-        let mut found = judge(schema, &facts, Check::Full);
+        let mut found = judge(schema, &facts, Check::Owners);
         found.extend(foreign_owners(&facts));
         if !found.is_empty() {
             return format!(
@@ -2109,8 +2260,9 @@ async fn explain_denied(pool: &PgPool, schema: &str, msg: String) -> String {
     }
     format!(
         "{msg}{schema_hint}. This role can only change the capture objects it owns: check who owns \
-         the `vitral_*` functions and the tables `documents`, `commits`, `ext_pending`, \
-         `ext_mark`, `ext_reconcile_state` and `ext_reconcile_skipped` (`\\df+`, `\\dt+`), and \
+         the `vitral_*` functions and the tables `documents`, `commits`, `schema_state`, \
+         `ext_pending`, `ext_mark`, `ext_reconcile_state` and `ext_reconcile_skipped` (`\\df+`, \
+         `\\dt+`), and \
          `ALTER ... OWNER TO` this role for the ones that belong to another"
     )
 }
@@ -2134,6 +2286,8 @@ enum Job {
         pre: String,
         rest: String,
         print: String,
+        /// Run the DDL even if the recorded fingerprint is the wanted one and the capture healthy.
+        force: bool,
     },
     Remove,
 }
@@ -2181,7 +2335,8 @@ async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Resu
                 pre,
                 rest,
                 print,
-            } => install_once(&mut conn, schema, pre, rest, print, rust_key).await,
+                force,
+            } => install_once(&mut conn, schema, pre, rest, print, *force, rust_key).await,
             Job::Remove => remove_once(&mut conn)
                 .await
                 .map(|()| true)
@@ -2226,6 +2381,7 @@ async fn install_once(
     pre: &str,
     rest: &str,
     print: &str,
+    force: bool,
     rust_key: fn(&str) -> i32,
 ) -> Result<bool, JobError> {
     let mut tx = conn.begin().await?;
@@ -2242,7 +2398,7 @@ async fn install_once(
     let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty()
         && hint_function_problems(&mut *tx, schema).await?.is_empty()
         && wide_state_problems(&mut *tx, schema).await?.is_empty();
-    if current.as_deref() == Some(print) && healthy {
+    if !force && current.as_deref() == Some(print) && healthy {
         tx.commit().await?;
         return Ok(false);
     }
@@ -2488,6 +2644,43 @@ mod tests {
         assert!(!rest.contains('@'), "every placeholder is replaced");
         let strip = rest.find("revoke all on %s %s from %s").unwrap();
         assert!(strip > rest.find("alter table ext_mark enable always trigger").unwrap());
+        // The schema is looked up by name, not by casting `current_schema()` (which would parse a
+        // name that needs quoting as an identifier).
+        assert!(!format!("{pre}{rest}").contains("::regnamespace"));
+    }
+
+    #[test]
+    fn a_long_hold_of_the_scope_lock_is_thirty_seconds_unless_a_test_says_otherwise() {
+        assert_eq!(Config::off().wide_lock_long_secs, 30);
+        assert_eq!(Config::parse("orders").unwrap().wide_lock_long_secs, 30);
+        // Not part of the install: it changes nothing the database holds.
+        let mut cfg = Config::parse("orders").unwrap();
+        let before = fingerprint(&install_sql("s1", &cfg));
+        cfg.wide_lock_long_secs = 0;
+        assert_eq!(before, fingerprint(&install_sql("s1", &cfg)));
+    }
+
+    #[test]
+    fn a_hold_of_a_later_transaction_of_the_same_backend_is_a_hold_of_its_own() {
+        let hold = |started_micros| WideHolder {
+            pid: Some(77),
+            gid: None,
+            application_name: "psql".into(),
+            role: "loader".into(),
+            xact_secs: 31.0,
+            started_micros,
+            shared: false,
+        };
+        assert_eq!(hold(5).key(), hold(5).key());
+        assert_ne!(hold(5).key(), hold(6).key());
+        let prepared = |started_micros| WideHolder {
+            pid: None,
+            gid: Some("g1".into()),
+            started_micros,
+            ..hold(0)
+        };
+        assert_ne!(prepared(5).key(), prepared(6).key(), "a gid used again is a new hold");
+        assert_ne!(prepared(5).key(), hold(5).key());
     }
 
     fn function(name: &str, owner: &str) -> FunctionFact {
@@ -2519,8 +2712,9 @@ mod tests {
     }
 
     /// The install as the engine role `eng` leaves it, in a schema owned by `boss`. The tables are
-    /// the four staging tables (0 to 3), `documents` (4), `commits` (5), the sequence of
-    /// `ext_pending` (6) and the two sequences of the limit on table-wide flushes (7 and 8).
+    /// the four staging tables (0 to 3), `documents` (4), `commits` (5), `schema_state` (6), the
+    /// sequence of `ext_pending` (7) and the two sequences of the limit on table-wide flushes (8
+    /// and 9).
     fn healthy() -> OwnerFacts {
         let mut tables: Vec<TableFact> = STATE_TABLES
             .iter()
@@ -2713,9 +2907,10 @@ mod tests {
     #[test]
     fn update_on_the_sequence_of_a_staging_table_is_reported_and_usage_is_not() {
         let mut facts = healthy();
-        facts.tables[6].grants = vec![
+        facts.tables[7].grants = vec![
             (role("writer"), "UPDATE".into()),
             (role("reader"), "SELECT".into()),
+            (role("reader"), "USAGE".into()),
             (role("boss"), "UPDATE".into()),
         ];
         let found = judge("s", &facts, Check::Full);
@@ -2727,32 +2922,92 @@ mod tests {
             found[0]
         );
         // The owner of a sequence follows its table: it is not looked at.
-        facts.tables[6].grants.clear();
-        facts.tables[6].owner = "stranger".into();
+        facts.tables[7].grants.clear();
+        facts.tables[7].owner = "stranger".into();
         assert!(judge("s", &facts, Check::Full).is_empty());
     }
 
+    /// The row that holds the install fingerprint is closed like `commits`: a role that deletes it
+    /// makes every process reinstall and announce a change, and a trigger on it runs as the engine.
+    #[test]
+    fn schema_state_is_closed_to_writes_and_owned_by_a_trusted_role() {
+        assert!(OTHER_CHECKED_TABLES.contains(&"schema_state"));
+        let mut facts = healthy();
+        assert_eq!(facts.tables[6].name, "schema_state");
+        facts.tables[6].grants = vec![
+            (role("writer"), "DELETE".into()),
+            (role("writer"), "TRIGGER".into()),
+            (role("reader"), "SELECT".into()),
+            (role("boss"), "DELETE".into()),
+        ];
+        facts.tables[6].columns = vec![(role("writer"), "UPDATE".into(), "hash".into())];
+        let found = judge("s", &facts, Check::Full);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with("\"writer\" has DELETE, TRIGGER on table \"s\".schema_state")
+                && found[0].contains("install fingerprint")
+                && found[0].contains("REVOKE DELETE, TRIGGER ON TABLE \"s\".schema_state FROM \"writer\""),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].contains("REVOKE UPDATE (\"hash\") ON TABLE \"s\".schema_state FROM \"writer\""),
+            "{}",
+            found[1]
+        );
+        assert_eq!(judge("s", &facts, Check::BeforeInstall).len(), 2, "the install cannot fix it");
+
+        facts.tables[6].grants.clear();
+        facts.tables[6].columns.clear();
+        facts.tables[6].owner = "stranger".into();
+        let found = judge("s", &facts, Check::Full);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("table \"s\".schema_state is owned by \"stranger\"")
+                && found[0].contains("ALTER TABLE \"s\".schema_state OWNER TO \"eng\""),
+            "{}",
+            found[0]
+        );
+    }
+
     /// The sequences of the limit on table-wide flushes are checked like the staging tables: a role
-    /// with `UPDATE` can `setval` them, and an owner who is not trusted can do what it likes.
+    /// with `UPDATE` can `setval` them, one with `USAGE` can `nextval` them, and an owner who is not
+    /// trusted can do what it likes.
     #[test]
     fn the_sequences_of_the_wide_flush_limit_are_checked_for_grants_and_owner() {
         assert_eq!(WIDE_SEQUENCES.len(), 2);
-        for (at, name) in [(7, "ext_wide_last"), (8, "ext_wide_throttled")] {
+        for (at, name) in [(8, "ext_wide_last"), (9, "ext_wide_throttled")] {
             let mut facts = healthy();
             assert_eq!(facts.tables[at].name, name);
             facts.tables[at].grants = vec![
                 (role("writer"), "UPDATE".into()),
                 (role("reader"), "SELECT".into()),
                 (role("boss"), "UPDATE".into()),
+                (role("counter"), "USAGE".into()),
+                (role("both"), "USAGE".into()),
+                (role("both"), "UPDATE".into()),
             ];
             let found = judge("s", &facts, Check::Full);
-            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found.len(), 3, "{found:?}");
             assert!(
-                found[0].starts_with(&format!("\"writer\" has UPDATE on sequence \"s\".{name}"))
-                    && found[0].contains("defeat or break the limit")
-                    && found[0].contains(&format!("REVOKE UPDATE ON SEQUENCE \"s\".{name} FROM \"writer\"")),
+                found[0].starts_with(&format!("\"both\" has UPDATE, USAGE on sequence \"s\".{name}"))
+                    && found[0].contains(&format!("REVOKE UPDATE, USAGE ON SEQUENCE \"s\".{name} FROM \"both\"")),
                 "{}",
                 found[0]
+            );
+            assert!(
+                found[1].starts_with(&format!("\"counter\" has USAGE on sequence \"s\".{name}"))
+                    && found[1].contains("distort the limit")
+                    && found[1].contains(&format!("REVOKE USAGE ON SEQUENCE \"s\".{name} FROM \"counter\"")),
+                "{}",
+                found[1]
+            );
+            assert!(
+                found[2].starts_with(&format!("\"writer\" has UPDATE on sequence \"s\".{name}"))
+                    && found[2].contains("defeat, break or distort the limit")
+                    && found[2].contains(&format!("REVOKE UPDATE ON SEQUENCE \"s\".{name} FROM \"writer\"")),
+                "{}",
+                found[2]
             );
 
             // Unlike the sequence of a column, its owner is looked at: it follows no table.
@@ -2776,7 +3031,7 @@ mod tests {
     #[test]
     fn a_wide_sequence_owned_by_the_schema_owner_is_listed_as_not_replaceable() {
         let mut facts = healthy();
-        facts.tables[7].owner = "boss".into();
+        facts.tables[8].owner = "boss".into();
         assert!(judge("s", &facts, Check::Full).is_empty());
         let lines = foreign_owners(&facts);
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -2935,6 +3190,67 @@ mod tests {
         assert_eq!(foreign_owners(&facts).len(), 2);
         facts.superuser = true;
         assert!(foreign_owners(&facts).is_empty());
+    }
+
+    /// What a failed install is about: who owns what. A grant, a trigger or a setting is not.
+    #[test]
+    fn the_check_for_a_denied_install_lists_owners_only() {
+        let mut facts = healthy();
+        facts.functions[0].owner = "stranger".into();
+        facts.tables[5].owner = "stranger".into();
+        facts.functions[1].execute = vec![None, role("loader")];
+        facts.functions[2].definer = false;
+        facts.tables[0].grants = vec![(role("loader"), "INSERT".into())];
+        facts.triggers = vec![TriggerFact {
+            name: "audit".into(),
+            table: "\"s\".documents".into(),
+            function: "\"s\".audit()".into(),
+            owner: "stranger".into(),
+        }];
+        assert!(judge("s", &facts, Check::Full).len() > 5);
+        let found = judge("s", &facts, Check::Owners);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("table \"s\".commits is owned by \"stranger\""), "{}", found[0]);
+        assert!(
+            found[1].starts_with("function \"s\".vitral_tenant_key() is owned by \"stranger\""),
+            "{}",
+            found[1]
+        );
+    }
+
+    /// A restore without privileges leaves `PUBLIC` able to execute the functions (and a function
+    /// altered since may have lost its settings): the install puts that back, so the start runs it
+    /// in full instead of refusing. Not when anything else is wrong, nor when it could not replace
+    /// a function it does not own.
+    #[test]
+    fn an_install_is_run_again_only_for_what_it_puts_right_on_functions_this_role_can_replace() {
+        let mut facts = healthy();
+        for f in &mut facts.functions {
+            f.execute = vec![None];
+        }
+        let flush = facts.functions.iter().position(|f| f.name == "vitral_ext_flush").unwrap();
+        facts.functions[flush].definer = false;
+        facts.functions[flush].path = None;
+        assert_eq!(judge("s", &facts, Check::Full).len(), FUNCTIONS.len() + 1);
+        assert!(install_puts_right("s", &facts));
+
+        // A function of a role this one is a member of can be replaced; the schema's owner's cannot.
+        facts.functions[0].owner = "group".into();
+        facts.vouched = vec!["group".into()];
+        assert!(install_puts_right("s", &facts));
+        facts.functions[1].owner = "boss".into();
+        assert!(!install_puts_right("s", &facts), "accepted as an owner, but not replaceable");
+        facts.superuser = true;
+        assert!(install_puts_right("s", &facts), "a superuser can replace anything");
+        facts.superuser = false;
+        facts.functions[1].owner = "eng".into();
+
+        // A grant the install cannot take away, or an owner it cannot change.
+        facts.tables[0].grants = vec![(role("loader"), "INSERT".into())];
+        assert!(!install_puts_right("s", &facts));
+        facts.tables[0].grants.clear();
+        facts.tables[5].owner = "stranger".into();
+        assert!(!install_puts_right("s", &facts));
     }
 
     #[test]

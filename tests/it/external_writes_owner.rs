@@ -424,28 +424,26 @@ async fn an_extra_grant_is_reported_and_the_hint_grant_is_not() {
         ),
     )
     .await;
-    // Nothing is left for the install to do (the fingerprint is the right one), so it does not run
-    // and `PUBLIC` is found after it.
-    let err = ensure(pool, &on).await.unwrap_err();
-    for want in [
-        "capture triggers stay installed".to_string(),
-        format!("PUBLIC can EXECUTE function \"{schema}\".vitral_ext_stage("),
-        format!("REVOKE EXECUTE ON FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC"),
-    ] {
-        assert!(err.contains(&want), "missing {want:?} in: {err}");
-    }
-    assert_eq!(problems(pool).await.len(), 1);
-
+    // Only `PUBLIC` is left, which the install closes itself, on functions this role owns. The
+    // fingerprint is the right one, so a start would run no DDL: it runs the install in full.
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains(&format!("PUBLIC can EXECUTE function \"{schema}\".vitral_ext_stage("))
+            && found[0].contains(&format!(
+                "REVOKE EXECUTE ON FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC"
+            )),
+        "{found:?}"
+    );
     // PUBLIC on the hint function is not the operator's grant to a role.
     exec(pool, &format!("GRANT EXECUTE ON FUNCTION {HINT} TO PUBLIC")).await;
     assert_eq!(problems(pool).await.len(), 2);
-
-    exec(
-        pool,
-        &format!("REVOKE EXECUTE ON FUNCTION {STAGE} FROM PUBLIC; REVOKE EXECUTE ON FUNCTION {HINT} FROM PUBLIC"),
-    )
-    .await;
     ensure(pool, &on).await.unwrap();
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    // The grant of the hint function to the loader is kept.
+    assert!(
+        has_privilege(pool, &format!("SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')", loader.role)).await
+    );
     server.shutdown().await;
 }
 
@@ -569,7 +567,8 @@ async fn column_privileges_are_reported() {
 /// The writers' DML on `documents` is not looked at, but `TRIGGER` on it is (a trigger runs as
 /// whoever writes next, the capture's owner among them), and so is any write on `commits` and
 /// `UPDATE` on the sequences of the capture's tables (`setval` stops every write that takes a
-/// number from them). `USAGE` on a sequence changes nothing.
+/// number from them). `USAGE` on those sequences changes nothing; on the two of the limit on
+/// table-wide commits it does (`nextval` inflates the count of commits that waited).
 #[tokio::test]
 async fn trigger_on_documents_writes_on_commits_and_update_on_sequences_are_reported() {
     let server = start("orders").await;
@@ -604,8 +603,18 @@ async fn trigger_on_documents_writes_on_commits_and_update_on_sequences_are_repo
     )
     .await;
     let found = problems(pool).await;
-    assert_eq!(found.len(), 1, "USAGE on the sequences is not reported: {found:?}");
+    // `USAGE` on the sequences of the staging tables and of `commits` is not reported; on the two
+    // of the limit on table-wide commits it is (`nextval` moves them).
+    assert_eq!(found.len(), 3, "{found:?}");
     assert!(found[0].contains(&format!("{w} has INSERT, TRIGGER on table \"{schema}\".commits")), "{found:?}");
+    for name in ["ext_wide_last", "ext_wide_throttled"] {
+        assert!(
+            found.iter().any(|p| p.contains(&format!("{w} has USAGE on sequence \"{schema}\".{name}"))),
+            "{name}: {found:?}"
+        );
+    }
+    exec(pool, &format!("REVOKE USAGE ON SEQUENCE ext_wide_last, ext_wide_throttled FROM {w}")).await;
+    assert_eq!(problems(pool).await.len(), 1);
 
     exec(pool, &format!("GRANT ALL ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO {w}")).await;
     let err = ensure(pool, &on).await.unwrap_err();
@@ -639,14 +648,9 @@ async fn the_sequences_of_the_wide_commit_limit_are_checked_for_grants_and_owner
     let w = format!("\"{}\"", writer.role);
     assert_eq!(problems(pool).await, Vec::<String>::new());
 
-    // Reading them, and `USAGE` (`nextval`), are not reported; `UPDATE` is.
-    exec(
-        pool,
-        &format!(
-            "GRANT SELECT, USAGE ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}"
-        ),
-    )
-    .await;
+    // Reading them is not reported; `UPDATE` (`setval`) and `USAGE` (`nextval`, which inflates the
+    // count of commits that waited and moves the time of the last by a millisecond) are.
+    exec(pool, &format!("GRANT SELECT ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}")).await;
     assert_eq!(problems(pool).await, Vec::<String>::new());
     exec(pool, &format!("GRANT UPDATE ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}")).await;
     let err = ensure(pool, &on).await.unwrap_err();
@@ -667,6 +671,33 @@ async fn the_sequences_of_the_wide_commit_limit_are_checked_for_grants_and_owner
     .await);
     assert_eq!(problems(pool).await, Vec::<String>::new());
 
+    exec(pool, &format!("GRANT USAGE ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}")).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    for name in ["ext_wide_last", "ext_wide_throttled"] {
+        assert!(
+            err.contains(&format!("{w} has USAGE on sequence \"{schema}\".{name}"))
+                && err.contains(&format!("REVOKE USAGE ON SEQUENCE \"{schema}\".{name} FROM {w}")),
+            "{name}: {err}"
+        );
+    }
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    fix(pool, &found).await;
+    assert!(!has_privilege(
+        pool,
+        &format!("SELECT has_sequence_privilege('{}', 'ext_wide_throttled', 'USAGE')", writer.role)
+    )
+    .await);
+    assert!(
+        has_privilege(
+            pool,
+            &format!("SELECT has_sequence_privilege('{}', 'ext_wide_throttled', 'SELECT')", writer.role)
+        )
+        .await,
+        "reading stays"
+    );
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
     // A stranger that owns one is refused, and the statement it names works.
     exec(pool, &format!("ALTER SEQUENCE ext_wide_throttled OWNER TO {w}")).await;
     let err = ensure(pool, &on).await.unwrap_err();
@@ -685,14 +716,18 @@ async fn the_sequences_of_the_wide_commit_limit_are_checked_for_grants_and_owner
     server.shutdown().await;
 }
 
-/// After a restore with `--no-privileges` every function has no ACL at all (`proacl` is NULL), which
-/// is `EXECUTE` for PUBLIC: the start is refused, and the documented way out (remove the
-/// fingerprint, so that the install runs in full) puts the revokes back.
+/// After a restore with `--no-privileges` (what `vitral backup restore` runs) every function has no
+/// ACL at all (`proacl` is NULL), which is `EXECUTE` for PUBLIC, and the fingerprint is the right
+/// one, so a plain install runs no DDL. The start finds only what the install itself puts right,
+/// on functions this role owns, and runs it in full instead of refusing.
 #[tokio::test]
-async fn a_restore_without_privileges_is_refused_until_the_fingerprint_is_removed() {
+async fn a_restore_without_privileges_is_put_right_by_the_start() {
     let server = start("orders").await;
     let pool = server.pool();
     let on = cfg("orders");
+    let mut roles = Roles::default();
+    let loader = roles.low(&server, "loader", true, false).await;
+    exec(pool, &format!("GRANT EXECUTE ON FUNCTION {HINT} TO \"{}\"", loader.role)).await;
     exec(
         pool,
         "UPDATE pg_proc SET proacl = NULL WHERE proname LIKE 'vitral\\_%' \
@@ -708,17 +743,53 @@ async fn a_restore_without_privileges_is_refused_until_the_fingerprint_is_remove
         .await,
         0
     );
-
-    let err = ensure(pool, &on).await.unwrap_err();
-    assert!(err.contains("refusing to start") && err.contains("PUBLIC can EXECUTE function"), "{err}");
-    // The fingerprint was the right one, so the install did not run: the triggers were there
-    // already, and the message says so.
-    assert!(err.contains("capture triggers stay installed"), "{err}");
     assert_eq!(problems(pool).await.len(), 13, "every capture function");
 
-    exec(pool, "DELETE FROM schema_state WHERE name = 'ext_capture'").await;
     ensure(pool, &on).await.unwrap();
     assert_eq!(problems(pool).await, Vec::<String>::new());
+    assert_eq!(count(pool, "SELECT count(*) FROM schema_state WHERE name = 'ext_capture'").await, 1);
+    assert_eq!(installed(pool).await, (5, 13, true));
+    // The restore took the hint grant with it: that one is the operator's to give again.
+    assert!(!has_privilege(pool, &format!("SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')", loader.role)).await);
+    server.shutdown().await;
+}
+
+/// The self-heal is for what an install fixes, on functions this role can replace. A function the
+/// schema's owner owns cannot be replaced by an engine role that is not a member of it: the start
+/// is refused with the list, as before, and leaves the install alone.
+#[tokio::test]
+async fn a_restore_without_privileges_is_still_refused_when_the_install_could_not_replace_a_function() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let mut roles = Roles::default();
+    let (eng, as_eng) = engine_role(&server, &mut roles).await;
+    let boss: String = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(nspowner)::text FROM pg_namespace WHERE nspname = current_schema()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_ne!(boss, eng);
+    exec(pool, &format!("ALTER FUNCTION {STAGE} OWNER TO \"{boss}\"")).await;
+    exec(
+        pool,
+        "UPDATE pg_proc SET proacl = NULL WHERE proname LIKE 'vitral\\_%' \
+         AND pronamespace = current_schema()::regnamespace",
+    )
+    .await;
+
+    let err = ensure(&as_eng, &cfg("orders")).await.unwrap_err();
+    for want in [
+        "refusing to start".to_string(),
+        "capture triggers stay installed".to_string(),
+        format!("PUBLIC can EXECUTE function \"{schema}\".vitral_ext_stage("),
+        format!("REVOKE EXECUTE ON FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC"),
+    ] {
+        assert!(err.contains(&want), "missing {want:?} in: {err}");
+    }
+    assert_eq!(problems(&as_eng).await.len(), 13, "nothing was changed");
+    as_eng.close().await;
     server.shutdown().await;
 }
 
@@ -749,8 +820,9 @@ async fn the_hint_grant_survives_a_reinstall_and_a_reinstall_closes_the_rest() {
 }
 
 /// A capture function that is `SECURITY INVOKER`, or whose `search_path` was changed, is reported
-/// with the `ALTER FUNCTION` that sets it right. An install that runs (a changed allowlist) does
-/// that itself.
+/// with the `ALTER FUNCTION` that sets it right. The install replaces the function with its own
+/// settings, so the start runs it in full for that (the fingerprint is the right one, so it would
+/// run no DDL otherwise) as it does for a function of this role that `PUBLIC` may execute.
 #[tokio::test]
 async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_reported() {
     let server = start("orders").await;
@@ -765,7 +837,9 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
         ),
     )
     .await;
-    let err = ensure(pool, &on).await.unwrap_err();
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    let all = found.join("\n");
     for want in [
         format!("function \"{schema}\".vitral_ext_flush() must be SECURITY DEFINER"),
         "it is SECURITY INVOKER".to_string(),
@@ -773,9 +847,8 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
         "search_path = public".to_string(),
         format!("ALTER FUNCTION \"{schema}\".vitral_ext_flush() SECURITY DEFINER SET search_path = pg_catalog, \"{schema}\", pg_temp"),
     ] {
-        assert!(err.contains(&want), "missing {want:?} in: {err}");
+        assert!(all.contains(&want), "missing {want:?} in: {all}");
     }
-    assert_eq!(problems(pool).await.len(), 2);
     // The statement it names works.
     exec(
         pool,
@@ -785,7 +858,12 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
     )
     .await;
     assert_eq!(problems(pool).await.len(), 1);
-    // And so does an install that runs: it replaces the function with its own settings.
+    // The start puts the other one right without a statement from the operator.
+    ensure(pool, &on).await.unwrap();
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
+    // So does an install that runs for another reason (a changed allowlist).
+    exec(pool, "ALTER FUNCTION vitral_ext_flush() SECURITY INVOKER").await;
     ensure(pool, &cfg("orders,notes")).await.unwrap();
     assert_eq!(problems(pool).await, Vec::<String>::new());
     server.shutdown().await;
@@ -893,9 +971,13 @@ async fn an_accepted_owner_the_engine_cannot_act_as_is_named_when_an_install_is_
     .await;
     ensure(&as_eng, &cfg("orders")).await.unwrap();
 
+    // The error is about who owns what: a grant that has nothing to do with the denial is left out.
+    exec(pool, &format!("GRANT EXECUTE ON FUNCTION {STAGE} TO PUBLIC")).await;
     let err = ensure(&as_eng, &cfg("orders,notes"))
         .await
         .unwrap_err();
+    assert!(!err.contains("can EXECUTE"), "{err}");
+    exec(pool, &format!("REVOKE EXECUTE ON FUNCTION {STAGE} FROM PUBLIC")).await;
     for want in [
         "must be owner of".to_string(),
         "found:".to_string(),
@@ -1145,5 +1227,128 @@ async fn references_on_a_staging_table_is_reported() {
     assert!(found[0].contains("has REFERENCES on table"), "{found:?}");
     fix(pool, &found).await;
     assert_eq!(problems(pool).await, Vec::<String>::new());
+    server.shutdown().await;
+}
+
+/// `schema_state` holds the install fingerprint: a role that can delete the row makes every process
+/// reinstall and announce a change, and `TRIGGER` on it runs code as the engine. A default
+/// `GRANT ALL ON TABLES` hands out both, so it is closed like `commits`, and its owner is looked at.
+#[tokio::test]
+async fn the_table_of_the_install_fingerprint_is_closed_and_owned_like_commits() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let on = cfg("orders");
+    let mut roles = Roles::default();
+    let writer = roles.low(&server, "writer", true, true).await;
+    let w = format!("\"{}\"", writer.role);
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
+    // Reading it is nobody's business.
+    exec(pool, &format!("GRANT SELECT ON schema_state TO {w}")).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    exec(pool, &format!("GRANT ALL ON schema_state TO {w}")).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    assert!(
+        err.contains(&format!("{w} has INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER"))
+            && err.contains(&format!("on table \"{schema}\".schema_state"))
+            && err.contains("nothing was installed or changed"),
+        "{err}"
+    );
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    fix(pool, &found).await;
+    for privilege in ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER"] {
+        assert!(
+            !has_privilege(pool, &format!("SELECT has_table_privilege('{}', 'schema_state', '{privilege}')", writer.role))
+                .await,
+            "{privilege}"
+        );
+    }
+    assert!(has_privilege(pool, &format!("SELECT has_table_privilege('{}', 'schema_state', 'SELECT')", writer.role)).await);
+    // A grant on single columns is a write too.
+    exec(pool, &format!("GRANT UPDATE (hash) ON schema_state TO {w}")).await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains(&format!("{w} has UPDATE (\"hash\") on table \"{schema}\".schema_state")), "{found:?}");
+    fix(pool, &found).await;
+
+    // Another owner could write it, and add a trigger to it.
+    exec(pool, &format!("ALTER TABLE schema_state OWNER TO {w}")).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    assert!(
+        err.contains(&format!("table \"{schema}\".schema_state is owned by {w}"))
+            && err.contains(&format!("ALTER TABLE \"{schema}\".schema_state OWNER TO")),
+        "{err}"
+    );
+    fix(pool, &problems(pool).await).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    ensure(pool, &on).await.unwrap();
+    server.shutdown().await;
+}
+
+/// A role this one is a member of may own an object only when it cannot log in: anybody who logs in
+/// as it can replace what it owns. The docs reason about its members; the role itself counts too.
+#[tokio::test]
+async fn a_role_the_engine_belongs_to_that_can_log_in_may_not_own_an_object() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let engine = me(pool).await;
+    let mut roles = Roles::default();
+    let group = roles.low(&server, "group", false, false).await;
+    let g = format!("\"{}\"", group.role);
+    exec(pool, &format!("GRANT {g} TO \"{engine}\"; ALTER FUNCTION {HINT} OWNER TO {g}")).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new(), "a group nobody logs in as");
+
+    exec(pool, &format!("ALTER ROLE {g} LOGIN")).await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("vitral_ext_hint") && found[0].contains(&format!("owned by {g}")),
+        "{found:?}"
+    );
+    exec(pool, &format!("ALTER ROLE {g} NOLOGIN")).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    exec(pool, &format!("ALTER FUNCTION {HINT} OWNER TO \"{engine}\"")).await;
+    server.shutdown().await;
+}
+
+/// On PostgreSQL 16+ a membership counts only if it lets the role use the other one. An ADMIN-only
+/// row (what a `CREATEROLE` role gets for every role it creates) does not: the role it administers
+/// is a stranger, not a group this role can act as.
+#[tokio::test]
+async fn an_admin_only_membership_does_not_make_a_role_an_acceptable_owner() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    if version < 160_000 {
+        eprintln!("skipped: PostgreSQL {version} has no INHERIT or SET option on a membership");
+        server.shutdown().await;
+        return;
+    }
+    let engine = me(pool).await;
+    let mut roles = Roles::default();
+    let group = roles.low(&server, "writers", false, false).await;
+    let g = format!("\"{}\"", group.role);
+    exec(pool, &format!("ALTER FUNCTION {HINT} OWNER TO {g}")).await;
+
+    // The role the engine created, which it administers and cannot use.
+    exec(pool, &format!("GRANT {g} TO \"{engine}\" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")).await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("vitral_ext_hint") && found[0].contains(&format!("owned by {g}")),
+        "{found:?}"
+    );
+
+    // Any option that lets it use the role does.
+    for options in ["ADMIN FALSE, INHERIT TRUE, SET FALSE", "ADMIN FALSE, INHERIT FALSE, SET TRUE"] {
+        exec(pool, &format!("REVOKE {g} FROM \"{engine}\"; GRANT {g} TO \"{engine}\" WITH {options}")).await;
+        assert_eq!(problems(pool).await, Vec::<String>::new(), "{options}");
+    }
+    exec(pool, &format!("ALTER FUNCTION {HINT} OWNER TO \"{engine}\"")).await;
     server.shutdown().await;
 }

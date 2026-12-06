@@ -49,14 +49,15 @@ jobs:
             sudo rm -rf "$p" || true
           done
           df -h
-      # Postgres 17 + pgvector, as in docker-compose.yml (max_connections=300 cannot
-      # be passed to a service container, hence docker run).
+      # Postgres 17 + pgvector, as in docker-compose.yml (max_connections=300 and
+      # max_prepared_transactions=10 cannot be passed to a service container, hence docker run).
+      # The tests of external writes prepare a transaction, which needs the second.
       - name: Postgres 17 + pgvector
         run: |
           docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true  # only a leftover with this same name
           docker run -d --name "$PG_CONTAINER" --shm-size=1g -p 127.0.0.1::5432 \
             -e POSTGRES_USER=vitral -e POSTGRES_PASSWORD=vitral -e POSTGRES_DB=vitral \
-            pgvector/pgvector:pg17 postgres -c max_connections=300
+            pgvector/pgvector:pg17 postgres -c max_connections=300 -c max_prepared_transactions=10
           PG_ADDR=$(docker port "$PG_CONTAINER" 5432/tcp | head -n1)
           PG_PORT=${PG_ADDR##*:}
           [ -n "$PG_PORT" ] || { echo "could not read the port of $PG_CONTAINER"; docker logs "$PG_CONTAINER"; exit 1; }

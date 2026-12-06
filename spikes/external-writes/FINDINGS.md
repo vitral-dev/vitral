@@ -105,7 +105,13 @@ holds only these notes: the code is in the engine.
   survives an upgrade; a trigger of a stranger's function on `documents` or a table that inherits
   from it is named; a member of `pg_write_all_data` only warns, and counts only when it can
   connect; the watchdog counts the problems in `ext_owner_problems` and neither reinstalls nor
-  stops.
+  stops, and counts such members in `ext_owner_warnings`, which no alert reads. `schema_state`
+  (the install fingerprint) is closed and owned like `commits`; a role the engine belongs to owns
+  an object only if it cannot log in, and on PostgreSQL 16+ a membership counts only with `INHERIT`
+  or `SET`; `USAGE` on the two sequences of the limit on table-wide commits is named. A restore
+  without privileges (`PUBLIC` may execute the functions, with the fingerprint matching) is put
+  right by the start itself, which runs the install in full, when the engine's role owns the
+  functions and nothing else is wrong.
 - `vitral_tenant_key` equals `mutate::tenant_key` on 800+ strings (multi-byte, 64+ bytes, keys of
   both signs). SQL-built `changed` decodes with `db::changes_from` and equals `anno::slim` on the
   test document.
@@ -207,11 +213,16 @@ tick plus the re-run.
    (`VITRAL_EXT_WIDE_LOCK_MIN_MS`, default 1000). The flush takes a gate of its own first, sleeps
    out the rest of the interval without any scope lock, then takes the scope lock; engine commits
    never take the gate. The state is two sequences; the watchdog reports the count of waits and a
-   writer that holds the lock for long.
+   writer that holds the lock for long (the exclusive one, or the shared one while a request for
+   the exclusive one waits behind it).
    **Still open**: how *long* the lock is held is not limited (a writer that stays in its
    transaction after the flush, with `SET CONSTRAINTS ALL IMMEDIATE` or `PREPARE TRANSACTION`,
    keeps it; the watchdog only logs it, and the writer role's timeouts are the fix). A
-   transaction that already holds the scope lock from an earlier flush skips the wait. Neither the
+   transaction that already holds the scope lock from an earlier flush skips the wait, and so does
+   one that holds a lock on `documents` that blocks the engine's writes (`TRUNCATE`, `ALTER TABLE
+   documents DISABLE TRIGGER` before a table-wide `vitral_ext_hint`, `LOCK TABLE documents IN SHARE
+   MODE`): sleeping with that lock held would stop every engine read and write of `documents`, so
+   such a COMMIT is not limited at all. Neither the
    admin route nor an engine mutation over a whole table goes through the gate. Tables with an
    index, a search index or a vector index get no relief from the delivery spacing, because the
    reconciler's own coarse change re-runs their subscribers. Not measured under concurrent load.
@@ -231,7 +242,8 @@ tick plus the re-run.
    trigger on those tables runs a function of an untrusted owner, and that the functions that run
    as their owner are still `SECURITY DEFINER` with the pinned `search_path`. A member of
    `pg_write_all_data` or `pg_maintain` that can connect is warned about at start-up and counted by
-   the watchdog, never refused. Start-up refuses, naming the object, its owner and the statement
+   the watchdog in a gauge of its own (`ext_owner_warnings`), never refused and never in
+   `ext_owner_problems`. Start-up refuses, naming the object, its owner and the statement
    to run, before the install for what the install cannot change and after it for the rest, also
    when the fingerprint matches and no DDL runs; the watchdog logs it, counts it in the
    `ext_owner_problems` gauge (the `ext_owner_problems` alert) and does not reinstall. The install
