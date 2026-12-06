@@ -1,0 +1,54 @@
+:root {
+  color-scheme: light dark;
+  --muted: #666;
+  --line: #ccc;
+  --accent: #2563eb;
+  --problem: #b42318;
+  --surface: #f6f6f6;
+  font-family: system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --muted: #aaa;
+    --line: #444;
+    --accent: #6ea0ff;
+    --problem: #ff8a80;
+    --surface: #1d1d1d;
+  }
+}
+body { margin: 0; }
+main { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; }
+.muted { color: var(--muted); }
+.layout { display: grid; grid-template-columns: minmax(16rem, 22rem) 1fr; gap: 1.5rem; align-items: start; }
+@media (max-width: 48rem) { .layout { grid-template-columns: 1fr; } }
+textarea { display: block; width: 100%; box-sizing: border-box; margin: 0.25rem 0 0.5rem; font: inherit; }
+.samples { padding-left: 1rem; }
+.samples button { text-align: left; margin-bottom: 0.25rem; }
+pre { overflow: auto; max-height: 20rem; padding: 0.5rem; background: var(--surface); font-size: 0.8rem; }
+.screen { border: 1px solid var(--line); border-radius: 6px; padding: 1rem; }
+.screen h2 { margin-top: 0; }
+.screen-body { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-start; }
+.screen-body > * { min-width: 0; }
+.screen-body > h3, .screen-body > p, .screen-body > .live-frame { flex: 1 1 100%; margin: 0; }
+.screen-body > .live-frame:has(.stat) { flex: 0 1 auto; }
+.live-frame { position: relative; padding-top: 1.25rem; }
+.live-badge { position: absolute; top: 0; right: 0; font-size: 0.7rem; color: var(--muted); }
+.live-badge[data-flash="true"] { color: var(--accent); font-weight: 600; }
+.skeleton { height: 4rem; border-radius: 4px; background: var(--surface); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.5; } }
+table { border-collapse: collapse; width: 100%; }
+caption { text-align: left; color: var(--muted); font-size: 0.85rem; padding-bottom: 0.25rem; }
+th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(--line); }
+td.num { text-align: right; }
+.stat-value { font-size: 2rem; font-weight: 600; }
+.stat-label { color: var(--muted); }
+figure { margin: 0; }
+figcaption { color: var(--muted); font-size: 0.85rem; }
+.chart { width: 100%; max-width: 36rem; height: auto; }
+.chart-grid { stroke: var(--line); }
+.chart-axis { fill: var(--muted); font-size: 11px; }
+.chart-mark { fill: var(--accent); }
+.chart-line { stroke: var(--accent); stroke-width: 2; }
+.filter { margin: 0; padding: 0; border: 0; }
+.segmented button[aria-pressed="true"] { background: var(--accent); color: white; }
+.problem { color: var(--problem); }

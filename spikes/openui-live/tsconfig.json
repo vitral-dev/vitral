@@ -1,0 +1,35 @@
+{
+  // `@vitral-dev/client` is not on npm yet. This spike imports the engine repository's own
+  // client/vitral.ts and client/react.tsx (no copy): keep these `paths` in step with the aliases in
+  // vite.config.ts. Those files import "react", and from client/ there is no node_modules, so "react"
+  // is mapped to this folder's.
+  //
+  // src/catalog.ts, src/schemas.ts and src/prompt.ts also run under Node 22 without a build (the proxy
+  // and `npm run prompt` import them): they import with the `.ts` extension, and `verbatimModuleSyntax`
+  // keeps type-only imports explicit, which is what Node's type stripping needs.
+  "compilerOptions": {
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "node", "bun"],
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    // server/llm-proxy.mjs is plain JavaScript: read for its types, not checked.
+    "allowJs": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "paths": {
+      "@vitral-dev/client": ["../../client/vitral.ts"],
+      "@vitral-dev/client/react": ["../../client/react.tsx"],
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"]
+    }
+  },
+  "include": ["src", "scripts", "test", "server", "vite.config.ts"]
+}

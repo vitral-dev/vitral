@@ -1,0 +1,66 @@
+name: OpenUI live spike
+
+# spikes/openui-live is a prototype: a model writes a screen in OpenUI Lang and every table and chart
+# in it is bound to a live Vitral query. It imports client/vitral.ts and client/react.tsx (no copy) and
+# its tests read templates/crm/scenes/crm.ts, so a change to any of those runs it. The tests and the
+# build use fixture mode: no engine, no model, no network and no secret. `bun test` also starts
+# server/llm-proxy.mjs under Node 22 (with a stub model service on 127.0.0.1) and loads src/prompt.ts
+# without a build, which needs Node's type stripping (22.18 or later; setup-node takes the latest 22).
+#
+# GitHub-hosted ubuntu-latest only. Do not add self-hosted runners or pull_request_target (see ci.yml).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - spikes/openui-live/**
+      - client/vitral.ts
+      - client/react.tsx
+      - templates/crm/scenes/crm.ts
+      - .github/workflows/openui-live.yml
+  pull_request:
+    paths:
+      - spikes/openui-live/**
+      - client/vitral.ts
+      - client/react.tsx
+      - templates/crm/scenes/crm.ts
+      - .github/workflows/openui-live.yml
+  workflow_dispatch:
+
+concurrency:
+  group: openui-live-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: spikes/openui-live
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # The version bun.lock was written with; a newer Bun may read the lockfile differently.
+          bun-version: 1.4.4
+      - name: Install the dependencies (locked)
+        env:
+          # Bun does not run @openuidev/lang-core's install script (it reports the install to its maker);
+          # this keeps it off if that ever changes.
+          OPENUI_TELEMETRY_DISABLED: "1"
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Tests (catalog against the CRM template, prompt snapshot, components, fixture end to end, proxy)
+        run: bun test
+      - name: Build
+        run: bun run vite build
