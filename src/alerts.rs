@@ -310,6 +310,17 @@ pub fn default_rules() -> Vec<Rule> {
             "roles",
             "roles that can CREATE in the engine's schema (docs/operations/external-writes.md)",
         ),
+        rule(
+            "ext_owner_problems",
+            Critical,
+            0.0,
+            0.0,
+            60.0,
+            0.0,
+            Above,
+            "problems",
+            "capture objects owned by another role, or callable or writable by one (docs/operations/external-writes.md)",
+        ),
     ]
 }
 
@@ -341,6 +352,8 @@ pub struct Sample {
     /// roles that can CREATE in the schema now (`ext_schema_create_exposed`).
     pub ext_broken: u64,
     pub ext_exposed: u64,
+    /// Problems with who owns the capture objects and who may use them (`ext_owner_problems`).
+    pub ext_owner: u64,
     pub cron_overdue_secs: Option<f64>,
     pub db_bytes: Option<f64>,
     pub disk_free: Option<f64>,
@@ -592,6 +605,7 @@ impl Evaluator {
             true,
         ));
         obs.push(("ext_schema_exposed", g(), Some(now.ext_exposed as f64), 0.0, true));
+        obs.push(("ext_owner_problems", g(), Some(now.ext_owner as f64), 0.0, true));
         obs.push((
             "cron_stalled",
             g(),
@@ -1259,6 +1273,7 @@ impl Probe {
             ext_broken: metrics::counter(Counter::ExtWatchdogRepairs)
                 + metrics::counter(Counter::ExtWatchdogFailures),
             ext_exposed: metrics::counter(Counter::ExtSchemaCreateExposed),
+            ext_owner: metrics::counter(Counter::ExtOwnerProblems),
             // With no worker in this process the crons are not its own: another process runs them.
             cron_overdue_secs: if self.worker {
                 db.map(|r| r.2.unwrap_or(0.0))
@@ -1707,6 +1722,24 @@ mod tests {
             }
         }
         assert_eq!(resolved, Some(6), "60 s after the last holder is gone");
+    }
+
+    #[test]
+    fn capture_objects_with_a_wrong_owner_or_grant_fire_while_there_is_one() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        e.eval(base(0.0));
+        assert!(firing(&e.eval(Sample { ext_owner: 0, ..base(15.0) }), "ext_owner_problems").is_none());
+        let ev = e.eval(Sample { ext_owner: 3, ..base(30.0) });
+        let f = firing(&ev, "ext_owner_problems").expect("fires");
+        assert_eq!((f.severity, f.value), (Severity::Critical, 3.0));
+        let mut resolved = None;
+        for i in 3..12 {
+            let ev = e.eval(Sample { ext_owner: 0, ..base(i as f64 * 15.0) });
+            if ev.iter().any(|x| x.rule == "ext_owner_problems" && x.status == "resolved") {
+                resolved.get_or_insert(i);
+            }
+        }
+        assert_eq!(resolved, Some(7), "60 s after the last problem is gone");
     }
 
     #[test]

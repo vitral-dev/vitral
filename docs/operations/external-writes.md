@@ -122,16 +122,124 @@ And the schema's owner is trusted **together with the members of the owner role*
 the owner of `public` is `pg_database_owner`, whose member is the database owner), because they can
 create objects there anyway.
 
+**Who owns the capture objects.** The functions run as their owner, so who owns them, and who may
+call them or write the staging tables, matters as much as their text. At start-up, with the feature
+on, the engine reads the catalogs twice. The first read is before the install and looks at what the
+install cannot change: who owns an object that exists, which privileges another role holds on it,
+and the triggers on the tables the capture writes. The second is after the install (also when the
+install found its fingerprint already recorded and ran no DDL) and looks at everything. The engine
+**refuses to start** unless all of these hold:
+
+- Every `vitral_*` function the install creates (`vitral_ext_hint` and `vitral_ext_stage_as`
+  included), the tables `ext_pending`, `ext_mark`, `ext_reconcile_state` and
+  `ext_reconcile_skipped`, `documents` (the capture triggers belong to its owner) and `commits`
+  (the flush writes it as the owner) are owned by a trusted role: the engine's role, the schema's
+  owner, or a member of the schema's owner (so, on a schema owned by `pg_database_owner`, the
+  database owner). A role the engine's role is a member of may own one too, but only if every
+  member of that role is trusted as well: any other member can act as the owner and replace the
+  function. When the engine's role is a superuser, any other superuser may own one as well: it can
+  already do anything. An object that does not exist is not reported here: the triggers and the
+  fingerprint cover an incomplete install. The same goes for a table that inherits from
+  `documents` or `commits`, or is a partition of one: it has an owner and privileges of its own.
+- No role other than the owner and the trusted roles holds any of these privileges, and `PUBLIC`
+  holds none:
+  - `EXECUTE` on a capture function. The exception is `EXECUTE` on `vitral_ext_hint` for the roles
+    you granted it to (never `PUBLIC`).
+  - `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `TRIGGER`, `REFERENCES` or `MAINTAIN` (PostgreSQL 17)
+    on the four staging tables and on `commits`, and `INSERT`, `UPDATE` or `REFERENCES` on single
+    columns of them. A foreign key to one of them would make the flush's deletes fail.
+  - `TRIGGER` on `documents`: a trigger runs as whoever writes next, the capture's owner included.
+  - `UPDATE` on the sequences those tables own (`ext_pending_seq_seq`, the two of `commits`):
+    `setval` to the maximum makes every write that takes a number from them fail.
+
+  A role that the engine's role is a member of is not trusted with a privilege: every other member
+  of it holds the privilege too. So a grant to such a role is reported, which matters most on
+  hosted platforms, where the admin role is often a member of the API roles and default privileges
+  grant those roles everything. A grant to a superuser is not looked at: it can do anything
+  anyway. `SELECT`, `USAGE` on a sequence and the DML grants on `documents` (your writers need
+  them) are not looked at either.
+- Every trigger on `documents`, `commits` or a staging table (or on a table that inherits from one
+  of them) that is not the capture's runs a function owned by a trusted role or by a superuser.
+  Whoever owns that function can replace its body, and it runs as whoever writes the table next,
+  the capture's owner included. An audit trigger of your own is fine when the engine's role owns
+  its function. A trigger that is disabled is not looked at.
+- The functions that run as their owner (`vitral_ext_stage`, `vitral_ext_stage_as`,
+  `vitral_ext_hint`, `vitral_ext_flush` and the four `vitral_ext_capture_*`) are still `SECURITY
+  DEFINER` and still pin `search_path = pg_catalog, <schema>, pg_temp`.
+
+A start refused by the first read has installed nothing and changed nothing. One refused by the
+second, which is what a restore without privileges or an altered function looks like (the
+fingerprint matches, so no DDL ran), leaves the capture triggers installed, and they keep staging
+changes that no engine drains: fix the list, or unset `VITRAL_EXTERNAL_WRITES` and start, which
+removes them.
+
+The error names each object, who owns it or who holds the privilege, and the statement to run:
+`ALTER FUNCTION ... OWNER TO`, `ALTER TABLE ... OWNER TO`, `REVOKE ...`, `DROP TRIGGER ...` (or
+`ALTER FUNCTION ... OWNER TO` for the trigger's function), or `ALTER FUNCTION ... SECURITY DEFINER
+SET search_path = ...`. The objects are left in place. An install that runs (a changed allowlist
+or version) puts back the revokes on `PUBLIC` and the `SECURITY DEFINER` settings itself; it
+cannot change an owner or revoke from another role. When Postgres refuses an install or a repair
+(SQLSTATE `42501`, `must be owner of function ...` or `permission denied for function ...`), the
+error adds who owns what, and for `permission denied for schema ...` that the engine's role needs
+`USAGE` and `CREATE` on the schema. A database restored by another role with `pg_restore
+--no-owner`, or by `vitral backup restore` (which also drops the revokes), is caught here even
+though its fingerprint matches (see [Backups](backups.md#what-a-restore-does-to-them)). The
+[watchdog](#the-watchdog) repeats the check while the engine runs, and only reports. The check
+reads the catalogs only: it takes no lock on `documents`. It does not read the bodies of the
+functions. A superuser can do anything and is outside it, as everywhere else on this page.
+
+**A role that writes every table is warned about, not refused.** A member of `pg_write_all_data`
+(PostgreSQL 14+) or `pg_maintain` (PostgreSQL 17+) writes or locks every table without a grant,
+the capture's own included. It gains no way to run code as the engine's role, but it can lose,
+forge or delay deliveries and write `commits`. The membership is cluster-wide, and often belongs to
+another application on the same cluster or to a role the platform manages, so it does not stop the
+start: the engine logs a warning that names each member and the `REVOKE` that removes it, and the
+[watchdog](#the-watchdog) logs and counts the same (`ext_owner_problems`). Superusers, the roles
+the check trusts, and roles that cannot connect to this database (no `CONNECT`) are left out.
+Members that you cannot change (a platform's admin role, say) are yours to accept, with the
+warning and the alert in place.
+
+**Default privileges.** `ALTER DEFAULT PRIVILEGES ... GRANT ... ON TABLES` (or `FUNCTIONS`,
+`SEQUENCES`) for the engine's role, or for a role the platform created it with, grants on every
+object that role creates. The install removes every privilege of any role but the owner on the
+staging tables, their sequences and the functions it creates in that run (it looks at what exists
+before it starts), in the same transaction, so such defaults cannot make the first start refuse,
+nor an upgrade that has to drop and create a function. What exists already keeps its grants: the
+`EXECUTE` on `vitral_ext_hint` that you granted, or a `SELECT` on a staging table that you gave a
+monitoring role. Defaults still matter for objects the install does not create, `documents` and
+`commits` among them (a default `GRANT ALL ON TABLES` gives a writer role `TRIGGER` on `documents`),
+and for a capture installed by an older version: there, fix the defaults first (`\ddp` in `psql`
+shows them; `ALTER DEFAULT PRIVILEGES FOR ROLE <engine role> [IN SCHEMA <schema>] REVOKE ALL ON
+TABLES FROM <role>`, and the same for `SEQUENCES` and `FUNCTIONS`), then run the `REVOKE`
+statements the error lists.
+
+**An owner the engine's role cannot act as.** The schema's owner (or a member of it) is accepted as
+the owner of the objects, but that does not let the engine's role maintain them: only the owner, a
+member of it or a superuser can replace a function or alter a table. When the engine's role is
+none of those, the start goes on with a warning in the log that lists each such object, and the
+capture works. That is the case for a database restored by a role that is the schema's owner or a
+member of it: `public` on PostgreSQL 14 and older is owned by `postgres`, and so is a database
+that a superuser owns. On PostgreSQL 15+ with the usual `CREATE DATABASE app OWNER app`, `public`
+belongs to `pg_database_owner` and the trusted roles are `app` and its members: a superuser such as
+`postgres` that restored with `--no-owner` is in neither set, and the start is **refused**, with
+the `ALTER ... OWNER TO` list. Where the start does go on, every later install with another
+allowlist, every upgrade that replaces a function and every watchdog repair then fails with
+SQLSTATE `42501` until you run the `ALTER ... OWNER TO <engine role>` the warning names; the error
+of that install lists the same objects. The `SECURITY DEFINER` functions also run as that owner,
+which after such a restore is often a superuser. A superuser engine gets no warning.
+
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
 The staging tables, the two `commits` columns, the `ext_reconcile_state` table and the two
 `ext_wide_*` sequences stay. Turning it
 back on after more than 20 hours off therefore rebuilds the derived entries of every table (see
 *Restarts* below), because the table remembers when the last pass ended. If the objects are owned by a role other
 than the engine's (for example after `pg_restore --no-owner` run by another role) and the engine
-may not drop them, the engine logs a warning and **starts anyway**: the leftover triggers keep
-capturing until someone drops the `vitral_*` triggers and functions as their owner (or restores
-the ownership), and the engine retries at every start. With the feature on, the same situation
-means the install cannot replace the functions and the engine refuses to start.
+may not drop them, the engine logs a warning that says who owns what and **starts anyway**: the
+leftover triggers keep capturing until someone drops the `vitral_*` triggers and functions as their
+owner (or restores the ownership), and the engine retries at every start. The ownership check above
+does not run with the feature off. With the feature on, the same situation means the install cannot
+replace the functions: the engine refuses to start, and the error names the objects and the
+`ALTER ... OWNER TO` that fixes them.
 
 **Order of rollout.** Upgrade every engine first, then enable. Disable first, then downgrade. An
 older engine does not know the new kinds of change record and would re-run too little.
@@ -380,6 +488,9 @@ the catalogs, on a connection of its own, and checks that:
   produces, that it is not a different process's (see
   [Processes with different settings](#processes-with-different-settings));
 - no role other than the engine's (and the schema's owner) can `CREATE` in the engine's schema;
+- the capture objects are owned by a trusted role, nobody else can call the functions or write the
+  staging tables, and the functions that run as their owner still do (the check start-up makes, in
+  [Privileges](#turn-it-on)).
 - the sequences `ext_wide_last` and `ext_wide_throttled` exist: one that was dropped is logged and
   the capture is reinstalled like a missing hint function (nothing is announced), because a
   table-wide COMMIT fails without them;
@@ -432,6 +543,23 @@ in `ext_schema_create_exposed`: a gauge with the number of such roles as of the 
 when none). The engine does not stop, and it does not revoke anything. A repair made in the same
 round reinstalls the `SECURITY DEFINER` functions all the same (see above): fix the privilege, or
 the functions stay exposed.
+
+**An object another role owns or can use** (a function, staging table, `documents` or `commits`
+with a foreign owner; an extra `EXECUTE`, write, column or `TRIGGER` grant, including one to a role
+the engine's role is a member of; `UPDATE` on a sequence; a trigger of another role's function on
+`documents` or `commits`; a member of `pg_write_all_data` or `pg_maintain` that can connect to the
+database, which start-up only warns about; a function that is no longer `SECURITY DEFINER` or has
+another `search_path`) is logged as an error that lists each problem with the statement that fixes it, and
+counted in `ext_owner_problems`: a gauge with the number of problems as of the last round (`0` when
+there are none). It is logged again only when the list changes, and once more when it is empty
+again. The watchdog **does not reinstall** for it: a repair cannot change an owner, and a role that
+does not own the objects cannot replace them. The engine does not stop and does not change owners
+or privileges, so the capture keeps working while you fix it, but a function that runs as another
+role is only as trustworthy as that role. A repair made in the same round for a missing trigger
+runs first, and puts back the revokes and the `SECURITY DEFINER` settings if the engine's role
+owns the functions; the check then reads what is left. The grant of `vitral_ext_hint` to a role is
+not a problem. With the checks off (`VITRAL_EXT_WATCHDOG_SECS=0`) a change is not seen until the
+next start.
 
 **A long hold of the exclusive scope lock** is logged once for each backend (its pid, role,
 `application_name` and the age of its transaction) and counted in `ext_wide_lock_long_holds`, a
@@ -498,6 +626,9 @@ further round, while it lasts).
   found.
 - `ext_schema_create_exposed`: the gauge above. `POST /metrics` resets the counters but leaves it
   alone until the next round.
+- `ext_owner_problems`: the gauge of the ownership and privilege problems above. Left alone by
+  `POST /metrics` too. A check that could not run is counted in `ext_watchdog_check_errors`, not
+  here.
 - `ext_wide_throttled`: a gauge, the database's count of table-wide commits that had to wait for
   `VITRAL_EXT_WIDE_LOCK_MIN_MS` since the install (the sequence resets with a reinstall that
   recreates it). Rewritten at each round, so it needs the watchdog on; `POST /metrics` leaves it
@@ -507,9 +638,10 @@ further round, while it lasts).
 - `ext_commits`: external commits the drain has seen: raw writes, and announcements from the admin
   route and the watchdog; the reconciler's own commits are not counted.
 
-The `ext_capture_broken` and `ext_schema_exposed` [alerts](alerts.md) are critical: the first fires
-on a repair or a failure in the window, the second while a role can `CREATE`. A short database
-stall does not fire the first.
+The `ext_capture_broken`, `ext_schema_exposed` and `ext_owner_problems` [alerts](alerts.md) are
+critical: the first fires on a repair or a failure in the window, the second while a role can
+`CREATE`, the third while an object has a wrong owner or grant. A short database stall does not
+fire the first.
 
 ## Telling the engine about a change it did not see
 
@@ -825,7 +957,46 @@ for `vitral: external writes reconcile:` lines in the log.
 
 ### Alerts
 
-One [alert](alerts.md) belongs to this feature.
+Besides the watchdog's `ext_capture_broken` and `ext_schema_exposed` (see [the
+watchdog](#the-watchdog)), two [alerts](alerts.md) belong to this feature.
+
+**`ext_owner_problems`** (critical): some capture object has an owner or a grant it should not have,
+or a function lost its `SECURITY DEFINER` settings. The log line of the watchdog (`vitral: external
+writes watchdog: the capture objects are not owned or protected ...`) lists each problem with the
+statement that fixes it; run them as the object's owner or a superuser. To look yourself, in the
+engine's schema:
+
+```sql
+-- who owns what: every row should show the engine's role (or an owner the check accepts: the
+-- schema's owner, a member of it, a role the engine's role belongs to)
+SELECT p.proname AS object, pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS definer, p.proacl::text AS acl
+FROM pg_proc p
+WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'vitral\_%'
+UNION ALL
+SELECT c.relname, pg_get_userbyid(c.relowner), NULL, c.relacl::text
+FROM pg_class c
+WHERE c.relnamespace = current_schema()::regnamespace
+  AND (c.relname IN ('documents', 'commits', 'ext_pending', 'ext_mark', 'ext_reconcile_state', 'ext_reconcile_skipped')
+       -- the sequences of those tables: ext_pending_seq_seq, commits_num_seq, commits_id_seq
+       OR (c.relkind = 'S' AND (c.relname LIKE 'ext\_%' OR c.relname LIKE 'commits\_%')))
+ORDER BY 1;
+-- triggers other than the capture's on the tables it writes: the owner of each function
+SELECT c.relname AS "table", t.tgname AS trigger, p.oid::regprocedure AS function, pg_get_userbyid(p.proowner) AS owner
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_proc p ON p.oid = t.tgfoid
+WHERE c.relnamespace = current_schema()::regnamespace
+  AND c.relname IN ('documents', 'commits', 'ext_pending', 'ext_mark', 'ext_reconcile_state', 'ext_reconcile_skipped')
+  AND NOT t.tgisinternal AND p.proname NOT LIKE 'vitral\_ext\_%';
+```
+
+In an ACL, an entry with no role before the `=` is `PUBLIC`. A function should show only the owner
+(`owner=X/owner`), plus the roles you granted `vitral_ext_hint` to. After a restore with `--no-privileges` the ACL is
+empty (`NULL`) for every function, which means `PUBLIC` can execute it: see
+[Backups](backups.md#what-a-restore-does-to-them). Deleting the fingerprint (`DELETE FROM
+schema_state WHERE name = 'ext_capture'`) and restarting makes the install run in full as the
+engine's role, which puts back the revokes and the `SECURITY DEFINER` settings; it cannot change an
+owner.
 
 **`ext_wide_flood`** (warning): more than 30 table-wide changes per minute for two minutes. Every
 one takes the exclusive scope lock, which stops all engine commits while it is held, and conflicts
@@ -890,7 +1061,12 @@ example) counts towards quarantine.
   up (the route needs the feature on), send one `table` hint with `tenantId: "*"` for each table
   that was written meanwhile.
 - **Refused starts:** a start that says a role can `CREATE` in the schema needs the `REVOKE`
-  described in [Turn it on](#turn-it-on). One that says `vitral_tenant_key(...)` differs from the
+  described in [Turn it on](#turn-it-on). One that says the capture objects are not owned or
+  protected as the capture needs lists the objects and the statements to run (`ALTER ... OWNER TO`,
+  `REVOKE ...`); run them as the owner or a superuser, then start again. A long list of `REVOKE`
+  lines on the first start, or again after an upgrade, almost always comes from default privileges
+  (`\ddp`): fix them as described in [Turn it on](#turn-it-on) so that the revokes stay. One that
+  says `vitral_tenant_key(...)` differs from the
   engine's means the capture cannot take the engine's locks: do not enable it. `could not get the
   lock on documents` means a transaction held a lock on `documents` through every retry: start again
   once it has ended.
@@ -935,7 +1111,9 @@ Backups and restores of a deployment with the feature on are in
   the hash of the install script, not of what is in the catalog, so a function that its owner or a
   superuser replaced in place (`CREATE OR REPLACE FUNCTION vitral_ext_capture_ins ...`) while the
   triggers stay enabled is not noticed. It checks that the triggers exist and are enabled, not
-  that they still do what the engine installed. Restrict who can own or alter these functions.
+  that they still do what the engine installed. What it does check is who owns them and who may
+  call them (see [Privileges](#turn-it-on)), so the role that could replace one is a role you
+  trust.
 - The watchdog does not choose between processes with different settings: it leaves the install
   that was written last in place and reports the disagreement (see
   [Processes with different settings](#processes-with-different-settings)).

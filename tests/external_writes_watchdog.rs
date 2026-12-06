@@ -1,7 +1,8 @@
 //! The watchdog of the external-writes capture (`src/extwatchdog.rs`): while the engine runs it
 //! finds a trigger that was disabled or dropped, reinstalls the capture and announces the change,
-//! leaves alone a fingerprint that another process installed, and reports a role that can `CREATE`
-//! in the engine's schema. Its counters and the exposure gauge are process-wide, so this file is
+//! leaves alone a fingerprint that another process installed, reports a role that can `CREATE`
+//! in the engine's schema, and reports (without repairing) capture objects that another role owns
+//! or may call or write. Its counters and the two gauges are process-wide, so this file is
 //! its own binary and its tests take one lock.
 //! Each test starts its own engine in its own schema with an explicit configuration.
 use std::sync::atomic::Ordering;
@@ -42,26 +43,66 @@ async fn raw(server: &TestServer) -> PgConnection {
 /// failed first: a role outlives the schema it was granted on.
 struct RoleGuard(String);
 
+/// Runs `sql` on a connection of its own from a thread of its own (a guard cannot await), ignoring
+/// any error.
+fn run_apart(sql: String) {
+    let _ = std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return;
+        };
+        runtime.block_on(async {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+            if let Ok(mut conn) = PgConnection::connect(&url).await {
+                let _ = sqlx::raw_sql(&sql).execute(&mut conn).await;
+            }
+        });
+    })
+    .join();
+}
+
 impl Drop for RoleGuard {
     fn drop(&mut self) {
-        let role = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            else {
-                return;
-            };
-            runtime.block_on(async {
-                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-                if let Ok(mut conn) = PgConnection::connect(&url).await {
-                    let _ = sqlx::raw_sql(&format!(
-                        "DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}"
-                    ))
-                    .execute(&mut conn)
-                    .await;
-                }
-            });
-        })
-        .join();
+        let role = &self.0;
+        run_apart(format!("DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}"));
+    }
+}
+
+/// Drops a database the test made when it ends. Declare it after the role guard: it goes first,
+/// and a role cannot be dropped while it holds a privilege on a database.
+struct DbGuard(String);
+
+impl Drop for DbGuard {
+    fn drop(&mut self) {
+        run_apart(format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.0));
+    }
+}
+
+/// The roles and databases these tests make belong to the cluster, and a membership of
+/// `pg_write_all_data` or `pg_maintain` is counted by every engine on it. A test that was killed
+/// never reached its guard: take away what it left, so that the next run starts from nothing.
+async fn drop_leftovers() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let databases: Vec<String> =
+        sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE datname LIKE 'ext\\_wc\\_%'")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    for db in databases {
+        let _ = sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)"))
+            .execute(&mut conn)
+            .await;
+    }
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT rolname::text FROM pg_roles WHERE rolname LIKE 'ext\\_wc\\_%' OR rolname LIKE 'ext\\_wo\\_%'",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    for role in roles {
+        let _ = sqlx::raw_sql(&format!("DROP OWNED BY \"{role}\"; DROP ROLE IF EXISTS \"{role}\""))
+            .execute(&mut conn)
+            .await;
     }
 }
 
@@ -588,4 +629,258 @@ async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_on
     wait_count(pool, items, 0).await;
     assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
     server.shutdown().await;
+}
+
+/// Waits for `n` more rounds, so a reading taken after it is of a state the watchdog has looked at.
+async fn rounds(n: u64) {
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |c| c >= checks + n);
+}
+
+#[tokio::test]
+async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled_or_stopped() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    drop_leftovers().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    subscribe_orders(&c, "s").await;
+    let mut psql = raw(&server).await;
+    let role = format!("\"ext_wo_{}\"", server.schema());
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a normal install has nothing to report");
+
+    let _cleanup = RoleGuard(role.clone());
+    run(
+        &mut psql,
+        &format!("CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"),
+    )
+    .await;
+    // The operator's grant of the hint function is not a problem, and `SELECT` on a staging table
+    // is not either.
+    run(
+        &mut psql,
+        &format!(
+            "GRANT USAGE ON SCHEMA \"{}\" TO {role}; \
+             GRANT EXECUTE ON FUNCTION vitral_ext_hint(text, text, text[], boolean) TO {role}; \
+             GRANT SELECT ON ext_pending TO {role}",
+            server.schema()
+        ),
+    )
+    .await;
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0);
+
+    // Another role owns a function, may write a staging table, and PUBLIC may call another.
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_coarse(text, text) OWNER TO {role}; \
+             GRANT INSERT ON ext_pending TO {role}; \
+             GRANT EXECUTE ON FUNCTION vitral_ext_stage(jsonb, text[], boolean) TO PUBLIC"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    rounds(2).await;
+
+    // Reported only: no reinstall (it could not change an owner), no failure, no announcement; the
+    // engine keeps serving and the capture still works.
+    assert_eq!(counter(Counter::ExtOwnerProblems), 3);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    assert_eq!(hint_commits(pool).await, 0);
+    assert_eq!(enabled_triggers(pool).await, 5);
+    let owner: String = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(proowner)::text FROM pg_proc WHERE proname = 'vitral_ext_coarse' \
+         AND pronamespace = current_schema()::regnamespace",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, role.trim_matches('"'), "the owner was not changed back");
+    run(&mut psql, &doc_sql("o1")).await;
+    wait_ids(&c, "s", &["o1"]).await;
+
+    // Fixed by the statements the log names: the gauge goes back to 0.
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_coarse(text, text) OWNER TO CURRENT_USER; \
+             REVOKE INSERT ON ext_pending FROM {role}; \
+             REVOKE EXECUTE ON FUNCTION vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_reported_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    let schema = server.schema().to_string();
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0);
+
+    // No raw write is made while these are changed: the capture is not exercised in this state.
+    run(
+        &mut psql,
+        "ALTER FUNCTION vitral_ext_flush() SECURITY INVOKER; \
+         ALTER FUNCTION vitral_ext_capture_ins() SET search_path = public",
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs, "not reinstalled");
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    assert_eq!(enabled_triggers(pool).await, 5);
+
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_flush() SECURITY DEFINER; \
+             ALTER FUNCTION vitral_ext_capture_ins() SET search_path = pg_catalog, \"{schema}\", pg_temp"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    server.shutdown().await;
+}
+
+/// A privilege on single columns of a staging table, and membership of `pg_write_all_data`
+/// (cluster-wide, which is why this is the file that runs one test at a time), are reported like
+/// any other write: counted, not repaired. A writer's column privileges on `documents` are not.
+/// The membership is only counted and warned about: a start-up does not refuse for it.
+#[tokio::test]
+async fn column_privileges_and_pg_write_all_data_are_counted() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    drop_leftovers().await;
+    let server = start("orders", 1).await;
+    let mut psql = raw(&server).await;
+    let role = format!("\"ext_wc_{}\"", server.schema());
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    let _cleanup = RoleGuard(role.clone());
+    run(
+        &mut psql,
+        &format!(
+            "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; \
+             GRANT USAGE ON SCHEMA \"{}\" TO {role}; \
+             GRANT INSERT (data), UPDATE (data) ON documents TO {role}",
+            server.schema()
+        ),
+    )
+    .await;
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a writer's columns on documents are its own");
+
+    run(&mut psql, &format!("GRANT pg_write_all_data TO {role}")).await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 1);
+    // A start-up goes on (the install is unchanged, so no DDL runs): it warns, it does not refuse.
+    vitral::extwrites::ensure(server.pool(), &Config::parse("orders").unwrap())
+        .await
+        .unwrap();
+
+    run(
+        &mut psql,
+        &format!(
+            "GRANT INSERT (changes) ON ext_pending TO {role}; \
+             GRANT UPDATE (cursor) ON ext_reconcile_state TO {role}"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 3);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+
+    run(
+        &mut psql,
+        &format!(
+            "REVOKE INSERT (changes) ON ext_pending FROM {role}; \
+             REVOKE UPDATE (cursor) ON ext_reconcile_state FROM {role}; \
+             REVOKE pg_write_all_data FROM {role}"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    server.shutdown().await;
+}
+
+/// Membership of `pg_write_all_data` (and `pg_maintain`, PostgreSQL 17+) belongs to the cluster, so
+/// it counts only for a role that can connect to this database. Checked on a database of its own,
+/// where `CONNECT` is closed to PUBLIC, so that no other test is affected.
+#[tokio::test]
+async fn a_member_that_cannot_connect_to_the_database_is_not_counted() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    drop_leftovers().await;
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let mut admin = PgConnection::connect(&url).await.unwrap();
+    let suffix = std::process::id();
+    let role = format!("ext_wc_conn_{suffix}");
+    let db = format!("ext_wc_db_{suffix}");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let mut groups = vec!["pg_write_all_data"];
+    if version >= 170000 {
+        groups.push("pg_maintain");
+    }
+
+    let _role = RoleGuard(format!("\"{role}\""));
+    let _db = DbGuard(db.clone());
+    run(
+        &mut admin,
+        &format!(
+            "CREATE ROLE \"{role}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; \
+             {grants}",
+            grants = groups
+                .iter()
+                .map(|g| format!("GRANT {g} TO \"{role}\""))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    )
+    .await;
+    run(&mut admin, &format!("CREATE DATABASE \"{db}\"")).await;
+    run(&mut admin, &format!("REVOKE CONNECT ON DATABASE \"{db}\" FROM PUBLIC")).await;
+    let opts: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts.database(&db))
+        .await
+        .unwrap();
+
+    // The role is a member, and cannot connect: nothing to report.
+    let found = vitral::extwrites::ownership_problems(&pool).await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    run(&mut admin, &format!("GRANT CONNECT ON DATABASE \"{db}\" TO \"{role}\"")).await;
+    let found = vitral::extwrites::ownership_problems(&pool).await.unwrap();
+    assert_eq!(found.len(), groups.len(), "{found:?}");
+    for group in &groups {
+        assert!(
+            found.iter().any(|p| p.contains(&format!("\"{role}\" is a member of {group}"))
+                && p.contains(&format!("REVOKE {group} FROM \"{role}\""))),
+            "{group}: {found:?}"
+        );
+    }
+    pool.close().await;
 }
