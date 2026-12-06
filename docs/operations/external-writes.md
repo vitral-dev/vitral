@@ -1,18 +1,26 @@
 # Writes made directly in Postgres (beta, off by default)
 
-> **Beta.** This feature is opt-in and off by default, meant for self-hosted deployments whose
-> writers you trust. With `VITRAL_EXTERNAL_WRITES` unset the engine behaves exactly as before:
-> nothing is installed and nothing changes for writers or readers. Turned on, it has known limits
-> (see "What it does not do"), among them:
+> **Beta.** Meant for self-hosted deployments whose writers you trust. With
+> `VITRAL_EXTERNAL_WRITES` unset the engine behaves exactly as before: nothing is installed and
+> nothing changes for writers or readers. Turned on, it has known limits (see "What it does not
+> do"), among them:
 >
 > - It covers rows of `documents` only, not physical tables you created yourself.
 > - Writers are trusted: a raw write skips the engine's schema checks, quotas and access rules.
-> - A write made while a trigger was off is repaired by the [watchdog](#the-watchdog) only if the
->   watchdog sees it.
+> - Writes made while a capture trigger is off are not recorded. The [watchdog](#the-watchdog)
+>   re-enables a trigger it finds off and re-runs every subscription, but a trigger turned off and
+>   back on between two checks goes unnoticed: announce such writes with
+>   `POST /admin/external-write`.
+> - A table-wide raw commit takes the exclusive scope lock and stops every engine commit while it
+>   is held. Nothing limits how often a writer can do this; the delivery spacing
+>   (`VITRAL_EXT_GLOBAL_MIN_SECS`) does not soften the lock.
+> - Some cases where writers can deadlock are not measured (see "What it does not do").
 > - The documented deployment is one engine replica.
 >
-> Live queries typically re-run a second or two after the write; table-wide changes can wait up to
-> `VITRAL_EXT_GLOBAL_MIN_SECS` more. Behavior may still change in minor releases.
+> Live queries typically re-run under about a second after the write, plus the re-run itself;
+> index, search and vector subscriptions re-run a second time after the rebuild, and table-wide
+> changes can wait up to `VITRAL_EXT_GLOBAL_MIN_SECS` more. Behavior may still change between
+> releases.
 
 A live query normally re-runs when a Vitral mutation commits. A row of `documents` written some
 other way (psql, a worker, an import script) writes no change record, so a running subscription
@@ -500,6 +508,20 @@ When to use it:
 - A document table literally named `*` is an ordinary table. Only the capture's own marker (the
   coarse change the triggers write for `TRUNCATE` and for unattributable writes) counts as a change
   to every table.
+
+### Cost for the writer
+
+Each statement and each commit of a listed table pays a small, roughly fixed cost for the capture
+(hundreds of microseconds on a local setup). Many tiny autocommit statements are therefore several
+times slower than with the capture off, while statements of a few hundred rows or more, and bulk
+loads, cost little. So batch: put many rows in one statement, and many statements in one
+transaction, instead of one transaction per row. A statement over `VITRAL_EXT_STMT_ROW_CAP` rows
+(or a transaction over `VITRAL_EXT_TXN_ROW_CAP`) is recorded as one coarse change, which is cheap
+to capture but re-runs more subscriptions and rebuilds more derived data (see [What is
+captured](#what-is-captured)). The engine's own sessions pay nearly nothing. Turning the feature
+on also adds a smaller cost to small statements on tables that are not listed, because the
+change rows are collected before the trigger sees that the table is out of scope. Engine mutations
+are not slowed measurably unless the external writer is saturating the database.
 
 ## Writer checklist
 

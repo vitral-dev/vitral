@@ -1,5 +1,5 @@
 //! Opt-in capture of writes made straight to `documents` in Postgres (psql, workers, imports),
-//! so live queries re-run for them too. Experimental; off unless `VITRAL_EXTERNAL_WRITES` names
+//! so live queries re-run for them too. Beta; off unless `VITRAL_EXTERNAL_WRITES` names
 //! tables. See `docs/operations/external-writes.md`.
 //!
 //! How it works. Statement-level triggers on `documents` (with transition tables; `TRUNCATE`

@@ -1,6 +1,6 @@
 //! `POST /admin/external-write`: tell the engine that rows of a document table changed in a way
 //! the capture did not see (a write made with the triggers disabled, a restore, a migration), so
-//! live queries re-run and, if asked, the derived entries are rebuilt. Experimental; needs
+//! live queries re-run and, if asked, the derived entries are rebuilt. Beta; needs
 //! `VITRAL_EXTERNAL_WRITES` on. See `docs/operations/external-writes.md`.
 //!
 //! The request becomes one `commits` row, written through [`crate::mutate::write_commit_as`]

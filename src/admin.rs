@@ -782,7 +782,7 @@ pub async fn export(
 
 /// `POST /admin/external-write` with `{"table", "tenantId"?, "ids"?, "rebuild"?}`: says that rows
 /// of a document table changed without the capture seeing it (`exthint.rs`). 200
-/// `{"commit", "scope"}`; 409 when `VITRAL_EXTERNAL_WRITES` is off. Experimental.
+/// `{"commit", "scope"}`; 409 when `VITRAL_EXTERNAL_WRITES` is off. Beta.
 pub async fn external_write(
     State(engine): State<Arc<Engine>>,
     headers: HeaderMap,

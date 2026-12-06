@@ -1,4 +1,4 @@
-//! Delivery of table-wide changes made straight to Postgres (`extwrites.rs`). Experimental.
+//! Delivery of table-wide changes made straight to Postgres (`extwrites.rs`). Beta.
 //!
 //! A table-wide change re-runs every subscriber of its table, so a writer that keeps committing
 //! them would keep every one of those subscribers busy. The drain asks [`WideGate::split`] about
