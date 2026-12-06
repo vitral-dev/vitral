@@ -11,7 +11,15 @@ use vitral::harness::TestServer;
 
 use super::external_writes::{Low, count, dir, start};
 
-const STAGE: &str = "vitral_ext_stage(jsonb, text[], boolean)";
+/// The configuration `start` runs with (the limit on table-wide commits off), so that an install
+/// made here has the fingerprint the server's own has and runs no DDL when it should not.
+fn cfg(spec: &str) -> Config {
+    let mut cfg = Config::parse(spec).unwrap();
+    cfg.wide_lock_min_ms = 0;
+    cfg
+}
+
+const STAGE: &str ="vitral_ext_stage(jsonb, text[], boolean)";
 const HINT: &str = "vitral_ext_hint(text, text, text[], boolean)";
 
 /// Runs `sql`. The running engine takes locks on these tables too, in its own order, so a change
@@ -127,6 +135,11 @@ async fn engine_role(server: &TestServer, roles: &mut Roles) -> (String, PgPool)
                          WHERE c.relnamespace = '\"{schema}\"'::regnamespace AND c.relkind IN ('r', 'p') LOOP \
                  EXECUTE 'ALTER TABLE ' || r.name || ' OWNER TO \"{eng}\"'; \
                END LOOP; \
+               FOR r IN SELECT c.oid::regclass::text AS name FROM pg_class c \
+                         WHERE c.relnamespace = '\"{schema}\"'::regnamespace AND c.relkind = 'S' \
+                           AND c.relname LIKE 'ext\\_wide\\_%' LOOP \
+                 EXECUTE 'ALTER SEQUENCE ' || r.name || ' OWNER TO \"{eng}\"'; \
+               END LOOP; \
                FOR r IN SELECT p.oid::regprocedure::text AS name FROM pg_proc p \
                          WHERE p.pronamespace = '\"{schema}\"'::regnamespace LOOP \
                  EXECUTE 'ALTER FUNCTION ' || r.name || ' OWNER TO \"{eng}\"'; \
@@ -155,10 +168,10 @@ async fn a_normal_install_has_nothing_to_report() {
     let server = start("orders").await;
     let pool = server.pool();
     assert_eq!(problems(pool).await, Vec::<String>::new());
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     ensure(pool, &on).await.unwrap();
     // A reinstall (another allowlist) leaves it healthy too.
-    ensure(pool, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    ensure(pool, &cfg("orders,notes")).await.unwrap();
     assert_eq!(problems(pool).await, Vec::<String>::new());
     server.shutdown().await;
 }
@@ -171,8 +184,8 @@ async fn a_healthy_install_by_a_role_that_is_not_a_superuser_is_accepted() {
     let mut roles = Roles::default();
     let (_, as_eng) = engine_role(&server, &mut roles).await;
     assert_eq!(problems(&as_eng).await, Vec::<String>::new());
-    ensure(&as_eng, &Config::parse("orders").unwrap()).await.unwrap();
-    ensure(&as_eng, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    ensure(&as_eng, &cfg("orders")).await.unwrap();
+    ensure(&as_eng, &cfg("orders,notes")).await.unwrap();
     assert_eq!(problems(&as_eng).await, Vec::<String>::new());
     as_eng.close().await;
     server.shutdown().await;
@@ -185,7 +198,7 @@ async fn an_object_owned_by_another_role_refuses_the_start_and_is_named() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let engine = me(pool).await;
     let mut roles = Roles::default();
     let stranger = roles.low(&server, "stranger", false, false).await;
@@ -346,7 +359,7 @@ async fn the_database_owner_is_trusted_for_a_schema_it_owns_through_pg_database_
     )
     .await;
     assert_eq!(problems(&as_eng).await, Vec::<String>::new());
-    ensure(&as_eng, &Config::parse("orders").unwrap()).await.unwrap();
+    ensure(&as_eng, &cfg("orders")).await.unwrap();
     // Another role's object is not the database owner's.
     exec(pool, &format!("ALTER FUNCTION {HINT} OWNER TO \"{}\"", stranger.role)).await;
     let found = problems(&as_eng).await;
@@ -373,7 +386,7 @@ async fn an_extra_grant_is_reported_and_the_hint_grant_is_not() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let loader = roles.low(&server, "loader", true, false).await;
     let role = format!("\"{}\"", loader.role);
@@ -445,7 +458,7 @@ async fn a_grant_to_a_role_the_engine_is_a_member_of_is_reported() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let engine = me(pool).await;
     let mut roles = Roles::default();
     let app = roles.low(&server, "app_rw", true, false).await;
@@ -502,7 +515,7 @@ async fn column_privileges_are_reported() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let col = roles.low(&server, "colw", true, false).await;
     let col_q = format!("\"{}\"", col.role);
@@ -562,7 +575,7 @@ async fn trigger_on_documents_writes_on_commits_and_update_on_sequences_are_repo
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let writer = roles.low(&server, "writer", true, true).await;
     let w = format!("\"{}\"", writer.role);
@@ -602,8 +615,70 @@ async fn trigger_on_documents_writes_on_commits_and_update_on_sequences_are_repo
         "{err}"
     );
     let found = problems(pool).await;
-    // `ext_pending`'s, and the two of `commits`.
-    assert_eq!(found.len(), 4, "{found:?}");
+    // `ext_pending`'s, the two of `commits`, and the two of the limit on table-wide commits.
+    assert_eq!(found.len(), 6, "{found:?}");
+    fix(pool, &found).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    ensure(pool, &on).await.unwrap();
+    server.shutdown().await;
+}
+
+/// The two sequences that hold the state of the limit on table-wide commits (`ext_wide_last`,
+/// `ext_wide_throttled`): a role that can `setval` one can push the time into the future (every
+/// table-wide commit then sleeps) or back to the past (no spacing at all), and whoever owns one can
+/// do the same. They follow no table, so their owner is looked at, unlike the one of a column.
+#[tokio::test]
+async fn the_sequences_of_the_wide_commit_limit_are_checked_for_grants_and_owner() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let on = cfg("orders");
+    let engine = me(pool).await;
+    let mut roles = Roles::default();
+    let writer = roles.low(&server, "writer", true, true).await;
+    let w = format!("\"{}\"", writer.role);
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
+    // Reading them, and `USAGE` (`nextval`), are not reported; `UPDATE` is.
+    exec(
+        pool,
+        &format!(
+            "GRANT SELECT, USAGE ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}"
+        ),
+    )
+    .await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    exec(pool, &format!("GRANT UPDATE ON SEQUENCE ext_wide_last, ext_wide_throttled TO {w}")).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    for name in ["ext_wide_last", "ext_wide_throttled"] {
+        assert!(
+            err.contains(&format!("{w} has UPDATE on sequence \"{schema}\".{name}"))
+                && err.contains(&format!("REVOKE UPDATE ON SEQUENCE \"{schema}\".{name} FROM {w}")),
+            "{name}: {err}"
+        );
+    }
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    fix(pool, &found).await;
+    assert!(!has_privilege(
+        pool,
+        &format!("SELECT has_sequence_privilege('{}', 'ext_wide_last', 'UPDATE')", writer.role)
+    )
+    .await);
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
+    // A stranger that owns one is refused, and the statement it names works.
+    exec(pool, &format!("ALTER SEQUENCE ext_wide_throttled OWNER TO {w}")).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    assert!(
+        err.contains(&format!("sequence \"{schema}\".ext_wide_throttled is owned by {w}"))
+            && err.contains(&format!(
+                "ALTER SEQUENCE \"{schema}\".ext_wide_throttled OWNER TO \"{engine}\""
+            )),
+        "{err}"
+    );
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
     fix(pool, &found).await;
     assert_eq!(problems(pool).await, Vec::<String>::new());
     ensure(pool, &on).await.unwrap();
@@ -617,7 +692,7 @@ async fn trigger_on_documents_writes_on_commits_and_update_on_sequences_are_repo
 async fn a_restore_without_privileges_is_refused_until_the_fingerprint_is_removed() {
     let server = start("orders").await;
     let pool = server.pool();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     exec(
         pool,
         "UPDATE pg_proc SET proacl = NULL WHERE proname LIKE 'vitral\\_%' \
@@ -660,7 +735,7 @@ async fn the_hint_grant_survives_a_reinstall_and_a_reinstall_closes_the_rest() {
     exec(pool, &format!("GRANT EXECUTE ON FUNCTION {STAGE} TO PUBLIC")).await;
     assert_eq!(problems(pool).await.len(), 1);
 
-    ensure(pool, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    ensure(pool, &cfg("orders,notes")).await.unwrap();
     let granted: bool = sqlx::query_scalar(&format!(
         "SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')",
         loader.role
@@ -681,7 +756,7 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     exec(
         pool,
         &format!(
@@ -711,7 +786,7 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
     .await;
     assert_eq!(problems(pool).await.len(), 1);
     // And so does an install that runs: it replaces the function with its own settings.
-    ensure(pool, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    ensure(pool, &cfg("orders,notes")).await.unwrap();
     assert_eq!(problems(pool).await, Vec::<String>::new());
     server.shutdown().await;
 }
@@ -738,7 +813,7 @@ async fn an_install_that_a_foreign_owner_would_deny_says_who_owns_what_before_it
     roles.0.push(other.clone());
 
     // A changed allowlist, so the install has DDL to run.
-    let err = ensure(&as_eng, &Config::parse("orders,notes").unwrap())
+    let err = ensure(&as_eng, &cfg("orders,notes"))
         .await
         .unwrap_err();
     for want in [
@@ -801,7 +876,7 @@ async fn an_accepted_owner_the_engine_cannot_act_as_is_named_when_an_install_is_
     // Accepted: the schema's owner. Its function is closed to PUBLIC, though, so this role cannot
     // even call it: the error says whose it is.
     assert_eq!(problems(&as_eng).await, Vec::<String>::new());
-    let err = ensure(&as_eng, &Config::parse("orders").unwrap()).await.unwrap_err();
+    let err = ensure(&as_eng, &cfg("orders")).await.unwrap_err();
     assert!(
         err.contains("permission denied for function vitral_tenant_key")
             && err.contains(&format!("function \"{schema}\".vitral_tenant_key(text) is owned by \"{boss}\"")),
@@ -816,9 +891,9 @@ async fn an_accepted_owner_the_engine_cannot_act_as_is_named_when_an_install_is_
         ),
     )
     .await;
-    ensure(&as_eng, &Config::parse("orders").unwrap()).await.unwrap();
+    ensure(&as_eng, &cfg("orders")).await.unwrap();
 
-    let err = ensure(&as_eng, &Config::parse("orders,notes").unwrap())
+    let err = ensure(&as_eng, &cfg("orders,notes"))
         .await
         .unwrap_err();
     for want in [
@@ -842,7 +917,7 @@ async fn an_accepted_owner_the_engine_cannot_act_as_is_named_when_an_install_is_
         ),
     )
     .await;
-    let err = ensure(&as_eng, &Config::parse("orders,notes").unwrap())
+    let err = ensure(&as_eng, &cfg("orders,notes"))
         .await
         .unwrap_err();
     assert!(
@@ -885,7 +960,7 @@ async fn installed(pool: &PgPool) -> (i64, i64, bool) {
 async fn a_start_refused_for_an_owner_has_installed_nothing() {
     let server = start_off().await;
     let pool = server.pool();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let stranger = roles.low(&server, "stranger", false, false).await;
     assert_eq!(installed(pool).await, (0, 0, false));
@@ -917,7 +992,7 @@ async fn default_privileges_on_what_the_install_creates_are_removed_and_other_gr
     let server = start_off().await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let app = roles.low(&server, "defaults", true, false).await;
     let role = format!("\"{}\"", app.role);
@@ -949,7 +1024,7 @@ async fn default_privileges_on_what_the_install_creates_are_removed_and_other_gr
         &format!("GRANT SELECT ON ext_pending TO {role}; GRANT EXECUTE ON FUNCTION {HINT} TO {role}"),
     )
     .await;
-    ensure(pool, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    ensure(pool, &cfg("orders,notes")).await.unwrap();
     assert!(has_privilege(pool, &format!("SELECT has_table_privilege('{}', 'ext_pending', 'SELECT')", app.role)).await);
     assert!(has_privilege(pool, &format!("SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')", app.role)).await);
     assert_eq!(problems(pool).await, Vec::<String>::new());
@@ -964,7 +1039,7 @@ async fn superusers_are_accepted_as_grantees_and_for_a_superuser_engine_as_owner
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let mut roles = Roles::default();
     let root = format!("ext_root_{schema}");
     exec(pool, &format!("CREATE ROLE \"{root}\" NOLOGIN SUPERUSER")).await;
@@ -1000,7 +1075,7 @@ async fn a_trigger_whose_function_belongs_to_a_stranger_is_reported() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
-    let on = Config::parse("orders").unwrap();
+    let on = cfg("orders");
     let engine = me(pool).await;
     let mut roles = Roles::default();
     let stranger = roles.low(&server, "stranger", false, false).await;

@@ -364,7 +364,8 @@ create table if not exists ext_reconcile_skipped (
 -- writer on REPEATABLE READ or SERIALIZABLE cannot fail on a concurrent update of a state row.
 -- `ext_wide_last` holds the time, in milliseconds since the epoch, at which the last table-wide
 -- flush took the exclusive scope lock (never called: none did yet); `ext_wide_throttled` counts the
--- flushes that had to wait. A rollback does not undo either: the lock was taken.
+-- flushes that slept for the rest of the interval. A rollback does not undo either: the lock was
+-- taken.
 create sequence if not exists ext_wide_last;
 create sequence if not exists ext_wide_throttled;
 "#;
@@ -475,6 +476,7 @@ declare
   v_last bigint;
   v_called boolean;
   v_wait bigint;
+  v_held boolean;
 begin
   -- Disarm first: a later write in this transaction arms again and gets its own flush.
   perform set_config('vitral.ext_mark', '', true);
@@ -524,18 +526,35 @@ begin
   if v_wide then
     -- The limit on how often the exclusive scope lock is taken. Lock order: this gate, then the
     -- scope lock; an engine commit never takes the gate. A writer that waits here (for the gate
-    -- or in the sleep) holds no scope lock, so engine commits go on. The sleep is at most the
-    -- setting. A transaction that already holds the scope lock from an earlier flush (`SET
-    -- CONSTRAINTS ALL IMMEDIATE`) skips the wait: asking for the gate while holding it would
-    -- invert the order and can deadlock with the writer that holds the gate.
-    if @WIDE_MIN_MS@ > 0 and current_setting('vitral.ext_scope', true) is distinct from x::text then
-      perform pg_advisory_xact_lock(@GATE_CLASS@, hashtext(@SCHEMA_LIT@));
-      select last_value, is_called into v_last, v_called from @SCHEMA@.ext_wide_last;
-      if v_called then
-        v_wait := v_last + @WIDE_MIN_MS@ - (extract(epoch from clock_timestamp()) * 1000)::bigint;
-        if v_wait > 0 then
-          perform nextval($q$@SCHEMA@.ext_wide_throttled$q$::regclass);
-          perform pg_sleep(least(v_wait, @WIDE_MIN_MS@) / 1000.0);
+    -- or in the sleep) holds no scope lock. The sleep is at most the setting. Two cases skip the
+    -- wait, both read from `pg_locks` (on this path only, so the engine's commits and the
+    -- row-level flushes do not pay for it):
+    --   * This transaction already holds the scope lock, shared or exclusive, from an earlier
+    --     flush (`SET CONSTRAINTS ALL IMMEDIATE`). Asking for the gate while holding it would
+    --     invert the order and can deadlock with the writer that holds the gate.
+    --   * It holds a lock on `documents` that conflicts with the engine's row writes (`TRUNCATE`
+    --     takes ACCESS EXCLUSIVE). Sleeping with it held would stop every engine read and write of
+    --     `documents` for the whole wait.
+    if @WIDE_MIN_MS@ > 0 then
+      select exists (
+               select 1 from pg_locks l
+                where l.pid = pg_backend_pid() and l.granted
+                  and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                  and ((l.locktype = 'advisory' and l.classid = 58234 and l.objid = 0 and l.objsubid = 2)
+                       or (l.locktype = 'relation'
+                           and l.relation = $q$@SCHEMA@.documents$q$::regclass
+                           and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock',
+                                          'AccessExclusiveLock'))))
+        into v_held;
+      if not v_held then
+        perform pg_advisory_xact_lock(@GATE_CLASS@, hashtext(@SCHEMA_LIT@));
+        select last_value, is_called into v_last, v_called from @SCHEMA@.ext_wide_last;
+        if v_called then
+          v_wait := v_last + @WIDE_MIN_MS@ - (extract(epoch from clock_timestamp()) * 1000)::bigint;
+          if v_wait > 0 then
+            perform nextval($q$@SCHEMA@.ext_wide_throttled$q$::regclass);
+            perform pg_sleep(least(v_wait, @WIDE_MIN_MS@) / 1000.0);
+          end if;
         end if;
       end if;
     end if;
@@ -549,9 +568,6 @@ begin
     for k in select distinct vitral_tenant_key(t) as kk from unnest(v_tenants) t order by kk loop
       perform pg_advisory_xact_lock(58235, k);
     end loop;
-  end if;
-  if @WIDE_MIN_MS@ > 0 then
-    perform set_config('vitral.ext_scope', x::text, true);
   end if;
   insert into @SCHEMA@.commits (changed, tenants, wide, origin, at)
   values (v_changes, v_tenants, v_wide, v_origin, clock_timestamp());
@@ -1246,7 +1262,7 @@ async fn wide_state_problems<'e>(
         .collect())
 }
 
-/// How many table-wide flushes had to wait for the limit (`VITRAL_EXT_WIDE_LOCK_MIN_MS`) since the
+/// How many table-wide flushes slept for the limit (`VITRAL_EXT_WIDE_LOCK_MIN_MS`) since the
 /// install: the sequence the flush bumps.
 pub async fn wide_throttled(pool: &PgPool) -> Result<u64, String> {
     let schema = current_schema(pool).await?;
@@ -1261,32 +1277,75 @@ pub async fn wide_throttled(pool: &PgPool) -> Result<u64, String> {
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
-/// A backend other than the engine's that holds the exclusive scope lock.
+/// A session other than the engine's, or a prepared transaction, that holds the exclusive scope
+/// lock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WideHolder {
-    pub pid: i32,
+    /// The backend, or `None` for a prepared transaction (it has no backend).
+    pub pid: Option<i32>,
+    /// The identifier of a prepared transaction (`PREPARE TRANSACTION 'gid'`).
+    pub gid: Option<String>,
+    /// Empty for a prepared transaction.
     pub application_name: String,
+    /// The role of the session, or the owner of the prepared transaction (empty if it was dropped).
     pub role: String,
-    /// Seconds since its transaction started.
+    /// Seconds since its transaction started (for a prepared one, since it was prepared).
     pub xact_secs: f64,
 }
 
-/// The sessions that do not carry the engine's `application_name` and hold the exclusive scope
-/// lock (58234, 0) in a transaction that began more than `over_secs` ago. A catalog read: `pg_locks`
-/// lists every backend, but `pg_stat_activity` hides the other roles' sessions from a role that is
-/// neither a superuser nor a member of `pg_read_all_stats`, and such a session has no start time
-/// here, so it is not reported.
+impl WideHolder {
+    /// What tells two holders apart from one round to the next.
+    pub fn key(&self) -> String {
+        match (&self.gid, self.pid) {
+            (Some(gid), _) => format!("prepared:{gid}"),
+            (None, pid) => format!("pid:{}", pid.unwrap_or(0)),
+        }
+    }
+
+    /// What a log line calls it.
+    pub fn describe(&self) -> String {
+        match &self.gid {
+            Some(gid) => format!("prepared transaction {gid:?} (role {})", self.role),
+            None => format!(
+                "backend {} (role {}, application_name {:?})",
+                self.pid.unwrap_or(0),
+                self.role,
+                self.application_name
+            ),
+        }
+    }
+}
+
+/// The sessions that do not carry the engine's `application_name`, and the prepared transactions,
+/// that hold the exclusive scope lock (58234, 0) in a transaction that began more than `over_secs`
+/// ago. A catalog read: `pg_locks` lists every backend, but `pg_stat_activity` hides the other
+/// roles' sessions from a role that is neither a superuser nor a member of `pg_read_all_stats`, and
+/// such a session has no start time here, so it is not reported (see [`sees_all_sessions`]). The
+/// lock of a prepared transaction has no `pid`; it is found through `pg_prepared_xacts`, whose
+/// transaction id is the local part of the lock's `virtualtransaction` (`-1/<xid>`).
 pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<WideHolder>, String> {
-    let rows: Vec<(i32, String, String, f64)> = sqlx::query_as(
-        "SELECT a.pid, a.application_name::text, a.usename::text, \
-                EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 \
+    // (pid, gid of a prepared transaction, application_name, role, age in seconds)
+    type HolderRow = (Option<i32>, Option<String>, String, String, f64);
+    let rows: Vec<HolderRow> = sqlx::query_as(
+        "SELECT a.pid, NULL::text, a.application_name::text, COALESCE(a.usename::text, ''), \
+                EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 AS age \
          FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
          WHERE l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock' \
            AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
            AND a.xact_start IS NOT NULL AND a.application_name NOT LIKE $1 \
            AND clock_timestamp() - a.xact_start > make_interval(secs => $2) \
-         ORDER BY a.xact_start",
+         UNION ALL \
+         SELECT NULL::int, p.gid::text, '', COALESCE(p.owner::text, ''), \
+                EXTRACT(EPOCH FROM clock_timestamp() - p.prepared)::float8 \
+         FROM pg_locks l JOIN pg_prepared_xacts p \
+           ON l.virtualtransaction = '-1/' || p.transaction::text \
+         WHERE l.pid IS NULL AND l.locktype = 'advisory' AND l.granted \
+           AND l.mode = 'ExclusiveLock' \
+           AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
+           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+           AND clock_timestamp() - p.prepared > make_interval(secs => $2) \
+         ORDER BY age DESC",
     )
     .bind(format!("{ENGINE_APP}%"))
     .bind(over_secs as f64)
@@ -1295,13 +1354,27 @@ pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<Wide
     .map_err(|err| format!("{err} in: external writes"))?;
     Ok(rows
         .into_iter()
-        .map(|(pid, application_name, role, xact_secs)| WideHolder {
+        .map(|(pid, gid, application_name, role, xact_secs)| WideHolder {
             pid,
+            gid,
             application_name,
             role,
             xact_secs,
         })
         .collect())
+}
+
+/// Whether this role sees the other roles' sessions in `pg_stat_activity`: a superuser, or a member
+/// of `pg_read_all_stats`. Without it [`wide_lock_holders`] finds no session of another role, and
+/// reports nothing whatever they hold.
+pub async fn sees_all_sessions<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false) \
+                OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))
 }
 
 /// How many of the functions of the SQL hint `schema` has (by name, whatever the arguments).
@@ -1462,6 +1535,17 @@ fn closed_privileges(table: &TableFact) -> &'static [&'static str] {
     }
 }
 
+/// A sequence that holds the state of the limit on table-wide flushes (see [`WIDE_SEQUENCES`]).
+fn is_wide_state(table: &TableFact) -> bool {
+    table.sequence && WIDE_SEQUENCES.contains(&table.name.as_str())
+}
+
+/// Whose owner the check looks at: a table, and the sequences of the limit on table-wide flushes.
+/// The sequence of a column follows its table.
+fn owner_matters(table: &TableFact) -> bool {
+    !table.sequence || is_wide_state(table)
+}
+
 /// A grantee as the catalog has it: a role's name, `None` for `PUBLIC` (so that a role really named
 /// `"PUBLIC"` is not mistaken for it).
 type Grantee = Option<String>;
@@ -1484,8 +1568,8 @@ struct FunctionFact {
     execute: Vec<Grantee>,
 }
 
-/// One table of the capture (or `documents`, or `commits`), or a sequence one of them owns, as the
-/// catalog has it.
+/// One table of the capture (or `documents`, or `commits`), or a sequence one of them owns or one of
+/// the limit on table-wide flushes, as the catalog has it.
 #[derive(Debug, serde::Deserialize)]
 struct TableFact {
     name: String,
@@ -1601,11 +1685,11 @@ objs(oid, name, seq) AS (
   SELECT oid, root, false FROM rels
   UNION ALL
   SELECT c.oid, c.relname::text, true FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-   WHERE n.nspname = $1 AND c.relkind = 'S' AND EXISTS (
+   WHERE n.nspname = $1 AND c.relkind = 'S' AND (c.relname = ANY($5) OR EXISTS (
            SELECT 1 FROM pg_depend d JOIN pg_class t ON t.oid = d.refobjid
             WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
               AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
-              AND t.relnamespace = c.relnamespace AND t.relname = ANY($4)))
+              AND t.relnamespace = c.relnamespace AND t.relname = ANY($4))))
 SELECT jsonb_build_object(
   'me', current_user::text,
   'superuser', (SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
@@ -1686,13 +1770,14 @@ fn squash(text: &str) -> String {
 /// each, with the statement that fixes it. Empty: they are as the install leaves them.
 ///
 /// - Every capture function, the staging tables, `documents` (the triggers on it belong to its
-///   owner) and `commits` (the flush writes it as the owner) belong to a trusted role, or to a role
+///   owner), `commits` (the flush writes it as the owner) and the sequences of the limit on
+///   table-wide flushes (`WIDE_SEQUENCES`) belong to a trusted role, or to a role
 ///   this one is a member of whose members are all trusted. A missing object is not this check's
 ///   business: the triggers and the fingerprint tell if the install is incomplete.
 /// - Nobody but the owner and the trusted roles may `EXECUTE` a capture function, except the roles
 ///   the operator granted `vitral_ext_hint` to; nobody but them may write a staging table or
 ///   `commits` (on the whole table or on a column), hold `TRIGGER` on those or on `documents`, or
-///   `UPDATE` a sequence of those tables. A role this one is a member of is not trusted with a
+///   `UPDATE` a sequence of those tables or of the limit. A role this one is a member of is not trusted with a
 ///   privilege: its other members would hold it too.
 /// - A superuser can do anything: a grant to one is not looked at, and an engine that is a
 ///   superuser itself accepts any superuser as an owner.
@@ -1715,23 +1800,30 @@ fn judge(schema: &str, facts: &OwnerFacts, check: Check) -> Vec<String> {
     let me = quote_ident(&facts.me);
     let mut out = Vec::new();
     for t in &facts.tables {
-        if !t.sequence && !may_own(&t.owner) {
+        if owner_matters(t) && !may_own(&t.owner) {
             let why = match t.name.as_str() {
                 "documents" => "the capture triggers on it belong to its owner",
                 "commits" => "the capture writes it as its owner",
+                _ if t.sequence => "its owner can set it, and so the limit on table-wide commits",
                 _ => "only its owner can change it",
             };
+            let kind = if t.sequence { "sequence" } else { "table" };
             out.push(format!(
-                "table {} is owned by {}, not by this role ({me}); {why}. Run as {} or a superuser: \
-                 ALTER TABLE {} OWNER TO {me}",
+                "{kind} {} is owned by {}, not by this role ({me}); {why}. Run as {} or a superuser: \
+                 ALTER {} {} OWNER TO {me}",
                 t.ident,
                 quote_ident(&t.owner),
                 quote_ident(&t.owner),
+                kind.to_uppercase(),
                 t.ident
             ));
         }
         let closed = closed_privileges(t);
         let (kind, why) = match t.name.as_str() {
+            _ if is_wide_state(t) => (
+                "sequence",
+                "setval on it lets a role defeat or break the limit on table-wide commits",
+            ),
             _ if t.sequence => (
                 "sequence",
                 "setval on it can stop every write that takes a number from it",
@@ -1940,8 +2032,8 @@ fn foreign_owners(facts: &OwnerFacts) -> Vec<String> {
     let tables = facts
         .tables
         .iter()
-        .filter(|t| !t.sequence && !mine(&t.owner) && accepted(&t.owner))
-        .map(|t| line("table", &t.ident, &t.owner));
+        .filter(|t| owner_matters(t) && !mine(&t.owner) && accepted(&t.owner))
+        .map(|t| line(if t.sequence { "sequence" } else { "table" }, &t.ident, &t.owner));
     functions.chain(tables).collect()
 }
 
@@ -1958,6 +2050,7 @@ async fn owner_facts(pool: &PgPool, schema: &str) -> Result<OwnerFacts, String> 
                 .map(|t| t.to_string())
                 .collect::<Vec<_>>(),
         )
+        .bind(WIDE_SEQUENCES.map(String::from).to_vec())
         .fetch_one(pool)
         .await
         .map_err(|err| format!("{err} in: external writes"))?;
@@ -2336,12 +2429,16 @@ mod tests {
         let off = install_sql("s1", &cfg);
         assert_ne!(fingerprint(&on), fingerprint(&off));
         cfg.wide_lock_min_ms = 250;
-        assert!(install_sql("s1", &cfg).contains("if 250 > 0 and"));
+        assert!(install_sql("s1", &cfg).contains("if 250 > 0 then"));
         assert!(on.contains("create sequence if not exists ext_wide_last;"));
         // The gate sits before the scope lock in the flush, and the engine's lock classes differ.
         let gate = on.find("pg_advisory_xact_lock(58238, hashtext('s1'))").unwrap();
         let scope = on.find("perform pg_advisory_xact_lock(58234, 0);").unwrap();
         assert!(gate < scope);
+        // What skips the gate is read from the lock table, not from a setting a session can set.
+        let skip = on.find("l.locktype = 'advisory' and l.classid = 58234").unwrap();
+        assert!(skip < gate && on.contains("'AccessExclusiveLock'"));
+        assert!(!on.contains("vitral.ext_scope"));
         assert!(!on.contains('@'), "an unreplaced placeholder");
     }
 
@@ -2422,8 +2519,8 @@ mod tests {
     }
 
     /// The install as the engine role `eng` leaves it, in a schema owned by `boss`. The tables are
-    /// the four staging tables (0 to 3), `documents` (4), `commits` (5) and the sequence of
-    /// `ext_pending` (6).
+    /// the four staging tables (0 to 3), `documents` (4), `commits` (5), the sequence of
+    /// `ext_pending` (6) and the two sequences of the limit on table-wide flushes (7 and 8).
     fn healthy() -> OwnerFacts {
         let mut tables: Vec<TableFact> = STATE_TABLES
             .iter()
@@ -2434,6 +2531,12 @@ mod tests {
             sequence: true,
             ..table("ext_pending_seq_seq", "eng")
         });
+        for name in WIDE_SEQUENCES {
+            tables.push(TableFact {
+                sequence: true,
+                ..table(name, "eng")
+            });
+        }
         OwnerFacts {
             me: "eng".into(),
             superuser: false,
@@ -2627,6 +2730,58 @@ mod tests {
         facts.tables[6].grants.clear();
         facts.tables[6].owner = "stranger".into();
         assert!(judge("s", &facts, Check::Full).is_empty());
+    }
+
+    /// The sequences of the limit on table-wide flushes are checked like the staging tables: a role
+    /// with `UPDATE` can `setval` them, and an owner who is not trusted can do what it likes.
+    #[test]
+    fn the_sequences_of_the_wide_flush_limit_are_checked_for_grants_and_owner() {
+        assert_eq!(WIDE_SEQUENCES.len(), 2);
+        for (at, name) in [(7, "ext_wide_last"), (8, "ext_wide_throttled")] {
+            let mut facts = healthy();
+            assert_eq!(facts.tables[at].name, name);
+            facts.tables[at].grants = vec![
+                (role("writer"), "UPDATE".into()),
+                (role("reader"), "SELECT".into()),
+                (role("boss"), "UPDATE".into()),
+            ];
+            let found = judge("s", &facts, Check::Full);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].starts_with(&format!("\"writer\" has UPDATE on sequence \"s\".{name}"))
+                    && found[0].contains("defeat or break the limit")
+                    && found[0].contains(&format!("REVOKE UPDATE ON SEQUENCE \"s\".{name} FROM \"writer\"")),
+                "{}",
+                found[0]
+            );
+
+            // Unlike the sequence of a column, its owner is looked at: it follows no table.
+            facts.tables[at].grants.clear();
+            facts.tables[at].owner = "stranger".into();
+            let found = judge("s", &facts, Check::Full);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].starts_with(&format!("sequence \"s\".{name} is owned by \"stranger\""))
+                    && found[0].contains(&format!("ALTER SEQUENCE \"s\".{name} OWNER TO \"eng\"")),
+                "{}",
+                found[0]
+            );
+            facts.tables[at].owner = "boss".into();
+            assert!(judge("s", &facts, Check::Full).is_empty());
+        }
+    }
+
+    /// An owner this role cannot act as, and that the check accepts, is told apart from a refusal
+    /// for the sequences too: the install fails with `must be owner` when it has to replace them.
+    #[test]
+    fn a_wide_sequence_owned_by_the_schema_owner_is_listed_as_not_replaceable() {
+        let mut facts = healthy();
+        facts.tables[7].owner = "boss".into();
+        assert!(judge("s", &facts, Check::Full).is_empty());
+        let lines = foreign_owners(&facts);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("sequence \"s\".ext_wide_last is owned by \"boss\""), "{lines:?}");
+        assert!(lines[0].contains("ALTER SEQUENCE \"s\".ext_wide_last OWNER TO \"eng\""), "{lines:?}");
     }
 
     fn broad(group: &str, member: &str) -> BroadMember {

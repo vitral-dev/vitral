@@ -366,7 +366,7 @@ pub enum Counter {
     /// A gauge too: problems with who owns the capture objects and who may use them, as of the last
     /// watchdog round (`ownership_problems` in `extwrites.rs`). `reset()` leaves it alone.
     ExtOwnerProblems = 55,
-    /// A gauge: table-wide external flushes that had to wait for the limit on the exclusive scope
+    /// A gauge: table-wide external flushes that slept for the limit on the exclusive scope
     /// lock (`VITRAL_EXT_WIDE_LOCK_MIN_MS`), as the database counts them since the install, read
     /// at each watchdog round. `reset()` leaves it alone.
     ExtWideThrottled = 56,

@@ -61,12 +61,12 @@ async fn engine_like(
 
 #[tokio::test]
 async fn the_flush_takes_the_engines_locks_in_the_engines_order() {
-    let server = TestServer::start_ext(
-        &harness::fixtures_dir().join("external"),
-        Config::parse("orders").unwrap(),
-    )
-    .await
-    .unwrap();
+    // The limit on how often table-wide commits take the scope lock has its own tests.
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.wide_lock_min_ms = 0;
+    let server = TestServer::start_ext(&harness::fixtures_dir().join("external"), cfg)
+        .await
+        .unwrap();
 
     // 1. A row-level external COMMIT waits for an engine commit of the same tenant, not of another.
     let held = engine_like(&server, &["A"], Duration::ZERO).await;

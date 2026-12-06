@@ -21,8 +21,10 @@
 >   scope lock, until `VITRAL_EXT_WIDE_LOCK_MIN_MS` (default 1000) has passed since the previous
 >   one took it. How **long** a writer holds it is not limited by the engine: a writer that stays in
 >   its transaction after the commit step keeps it (the [watchdog](#the-watchdog) reports it; set
->   `idle_in_transaction_session_timeout` and `statement_timeout` on writer roles). The delivery
->   spacing (`VITRAL_EXT_GLOBAL_MIN_SECS`) does not soften the lock.
+>   `idle_in_transaction_session_timeout` and `statement_timeout` on writer roles). The limit
+>   does not promise the engine a gap between two holds, and it holds back writers that are
+>   careless, not hostile ones. The delivery spacing (`VITRAL_EXT_GLOBAL_MIN_SECS`) does not soften
+>   the lock.
 > - Some cases where writers can deadlock are not measured (see "What it does not do").
 > - The documented deployment is one engine replica.
 >
@@ -132,8 +134,10 @@ install found its fingerprint already recorded and ran no DDL) and looks at ever
 
 - Every `vitral_*` function the install creates (`vitral_ext_hint` and `vitral_ext_stage_as`
   included), the tables `ext_pending`, `ext_mark`, `ext_reconcile_state` and
-  `ext_reconcile_skipped`, `documents` (the capture triggers belong to its owner) and `commits`
-  (the flush writes it as the owner) are owned by a trusted role: the engine's role, the schema's
+  `ext_reconcile_skipped`, `documents` (the capture triggers belong to its owner), `commits` (the
+  flush writes it as the owner) and the sequences `ext_wide_last` and `ext_wide_throttled` (the
+  state of the [limit on table-wide commits](#how-often-the-scope-lock-is-taken); they follow no
+  table, so their owner is looked at) are owned by a trusted role: the engine's role, the schema's
   owner, or a member of the schema's owner (so, on a schema owned by `pg_database_owner`, the
   database owner). A role the engine's role is a member of may own one too, but only if every
   member of that role is trusted as well: any other member can act as the owner and replace the
@@ -150,7 +154,10 @@ install found its fingerprint already recorded and ran no DDL) and looks at ever
     columns of them. A foreign key to one of them would make the flush's deletes fail.
   - `TRIGGER` on `documents`: a trigger runs as whoever writes next, the capture's owner included.
   - `UPDATE` on the sequences those tables own (`ext_pending_seq_seq`, the two of `commits`):
-    `setval` to the maximum makes every write that takes a number from them fail.
+    `setval` to the maximum makes every write that takes a number from them fail. The same on
+    `ext_wide_last` and `ext_wide_throttled`: `setval` on the first can push the time of the last
+    table-wide commit into the future, so that every one sleeps for the whole interval, or into the
+    past, so that none does.
 
   A role that the engine's role is a member of is not trusted with a privilege: every other member
   of it holds the privilege too. So a grant to such a role is reported, which matters most on
@@ -243,6 +250,13 @@ replace the functions: the engine refuses to start, and the error names the obje
 
 **Order of rollout.** Upgrade every engine first, then enable. Disable first, then downgrade. An
 older engine does not know the new kinds of change record and would re-run too little.
+
+**Upgrading from a release without the limit on table-wide commits.** The install text changed, so
+the first start of the new release reinstalls the capture whether or not you changed a setting (the
+trigger DDL waits for a lock on `documents` for up to the install's `lock_timeout`, and retries),
+and it adds the two `ext_wide_*` sequences. From then on a writer that does many table-wide commits
+is slowed to one per second by default (`VITRAL_EXT_WIDE_LOCK_MIN_MS`; `0` restores the old
+behavior): see [How often the scope lock is taken](#how-often-the-scope-lock-is-taken).
 
 ## What is captured
 
@@ -368,7 +382,8 @@ Counters in `/metrics`: `ext_reconciled_docs`, `ext_reconcile_invalid_docs`, `ex
   and its COMMIT (and the other way round); a table-wide external COMMIT takes the exclusive scope
   lock and waits for any engine commit. Before it asks for that lock it also waits for its turn
   and for the interval since the previous table-wide commit (`VITRAL_EXT_WIDE_LOCK_MIN_MS`), as
-  described below. An engine commit never waits for that.
+  described below. An engine commit does not take that wait, except through a row the writer
+  changed (see below).
 - **Latency.** The change is numbered by the sequencer's one-second tick, then the subscriptions
   re-run: typically under about a second plus the re-run. There is no `NOTIFY` in the trigger.
   Table-wide changes can wait up to `VITRAL_EXT_GLOBAL_MIN_SECS` more (see below).
@@ -421,17 +436,29 @@ it is held. `VITRAL_EXT_WIDE_LOCK_MIN_MS` (default `1000`; `0` turns the limit o
    admin route never wait for it.
 2. If the previous table-wide commit took the scope lock less than that many milliseconds ago, the
    COMMIT sleeps for the rest of the interval (`pg_sleep`). The sleep is at most the setting, and
-   it holds **no scope lock**, so engine commits go on meanwhile.
+   it holds **no scope lock**, so engine commits that touch none of the rows this writer changed
+   go on meanwhile. (One that writes a row this writer inserted, updated or deleted waits for the
+   writer's transaction to end: see below.)
 3. Then it takes the scope lock and goes on as before.
+
+A COMMIT that holds a lock on `documents` that blocks the engine's own writes (`ACCESS EXCLUSIVE`,
+as a `TRUNCATE` takes, or `SHARE`, `SHARE ROW EXCLUSIVE` or `EXCLUSIVE`) skips steps 1 and 2: it
+would sleep with that lock held, and every engine read and write of `documents`, subscriptions
+included, would wait for the whole sleep. It goes straight to the scope lock, as it did before the
+limit existed.
 
 So a writer that commits table-wide changes in a loop is slowed to one per interval, and its COMMIT
 is delayed by at most the interval **plus its turn**: with several such writers each waits for
 those ahead of it, which is the point. While it waits it still holds its own row locks and
 transaction, so keep such transactions short, and batch table-wide writes into one transaction.
 The first table-wide commit after a quiet period is not delayed at all. The time is kept in a
-sequence (`ext_wide_last`, milliseconds since the epoch) and the count of commits that had to wait
-in another (`ext_wide_throttled`); a sequence does not conflict, so a writer on `REPEATABLE READ`
-or `SERIALIZABLE` cannot fail because of it. A rollback does not undo them: the lock was taken.
+sequence (`ext_wide_last`, milliseconds since the epoch) and the count of commits that slept for
+the rest of the interval in another (`ext_wide_throttled`; one that only waited for its turn at the
+gate is not counted); a sequence does not conflict, so a writer on `REPEATABLE READ` or
+`SERIALIZABLE` cannot fail because of it. A rollback does not undo them: the lock was taken. Both
+are covered by the [ownership check](#turn-it-on): a role other than the owner that can `UPDATE`
+one (`setval`) can push the time forward so that every table-wide commit sleeps, or back so that
+none does.
 
 ```sql
 SELECT to_timestamp(last_value / 1000.0) AS last_table_wide_commit
@@ -439,18 +466,54 @@ FROM ext_wide_last WHERE is_called;
 SELECT last_value AS commits_that_waited FROM ext_wide_throttled WHERE is_called;
 ```
 
-What it does not limit:
+What it does not limit, and what it costs:
 
 - **How long the lock is held.** A writer that runs `SET CONSTRAINTS ALL IMMEDIATE` or `PREPARE
   TRANSACTION` after its COMMIT-time step, or simply stays in its transaction, holds the exclusive
-  lock until that transaction ends. The [watchdog](#the-watchdog) logs such a holder and counts it
-  in `ext_wide_lock_long_holds`, and cancels nothing. The fix is on the writer's role:
-  `idle_in_transaction_session_timeout` and `statement_timeout` (and `lock_timeout`), as in
-  [What the writer must know](#what-the-writer-must-know).
-- **A transaction that already holds the scope lock** from an earlier flush of its own (it ran
-  `SET CONSTRAINTS ALL IMMEDIATE` and was row-level first, then widened) skips the wait: asking for
-  the gate while holding the scope lock would invert the lock order and could deadlock with the
-  writer that holds the gate. It is the case the `ALL IMMEDIATE` advice already warns against.
+  lock until that transaction ends. The [watchdog](#the-watchdog) logs such a holder (a prepared
+  transaction included) and counts it in `ext_wide_lock_long_holds`, and cancels nothing. The fix is
+  on the writer's role: `idle_in_transaction_session_timeout` and `statement_timeout` (and
+  `lock_timeout`), as in [What the writer must know](#what-the-writer-must-know).
+- **The gap between two holds.** The interval runs from the moment the previous table-wide commit
+  **took** the lock, not from when it let it go. If a holder keeps the lock longer than the interval
+  (deferred checks that run after the COMMIT-time step, a slow COMMIT), the next table-wide commit
+  takes it as soon as it is free, and the engine is promised no gap between the two. The limit is on
+  how often the lock is taken, not on how much of the time it is held.
+- **Writers that do not cooperate.** The limit holds back a careless writer, not a hostile one.
+  `pg_advisory_xact_lock(58234, 0)` can be called by any role (`PUBLIC` has `EXECUTE` on it unless
+  you revoked it), so a writer can take the scope lock directly, with no gate and no sleep; the
+  documented `SET CONSTRAINTS ALL IMMEDIATE` path does the same. The engine does not trust a
+  setting a session can write: the gate is skipped only for a transaction that the lock table
+  (`pg_locks`) shows holding the scope lock. Writers are trusted with `documents` as before (see
+  [What it does not do](#what-it-does-not-do)); the watchdog finds a long hold, whoever causes it.
+- **Engine commits that touch a row the waiting writer changed.** An engine mutation writes its
+  document rows before it asks for the scope lock. If it writes a row the waiting writer inserted,
+  updated or deleted, Postgres makes it wait for that writer's transaction to end: the writer's
+  turn at the gate plus its sleep, and with several writers queued that is the sum of their
+  intervals. The mutation holds one of the engine's pool connections the whole time. It does not
+  deadlock with the gate (the engine holds no scope lock yet, and the writer then needs only the
+  scope lock), but it is a wait: engine commits never wait for the *gate* itself, only for the rows
+  of a writer that is in it.
+- **`lock_timeout` and `statement_timeout` run during the wait.** They cover the wait for the gate
+  and the sleep, not only the lock waits that were already there. With several writers that commit
+  table-wide changes in a loop, each waits about its number in the queue times the interval, so a
+  `lock_timeout` of 5 s on a role turns those COMMITs into rollbacks where they used to succeed.
+  Size the timeouts for the queue, or batch the table-wide writes into one transaction.
+- **DDL on `documents`.** While a writer sleeps it holds a row-exclusive lock on `documents`. A
+  reinstall (the watchdog's, or an upgrade; its `DROP TRIGGER` needs `ACCESS EXCLUSIVE`) queues
+  behind it, and every engine query on `documents` then queues behind the reinstall's request until
+  the install's short `lock_timeout` gives up and it retries. This was true of any long writer
+  transaction; a long interval widens the window. Keep `VITRAL_EXT_WIDE_LOCK_MIN_MS` small
+  (the default is 1 s) on a deployment that reinstalls often.
+- **A transaction that already holds the scope lock**, shared or exclusive, from an earlier flush
+  of its own (it ran `SET CONSTRAINTS ALL IMMEDIATE` and was row-level first, then widened) skips
+  the wait: asking for the gate while holding the scope lock would invert the lock order and could
+  deadlock with the writer that holds the gate. It is the case the `ALL IMMEDIATE` advice already
+  warns against.
+- **Other schemas.** The limit is **per schema** (the gate is keyed by the schema), but the scope
+  lock is shared by the whole database. With several engine schemas in one database, each schema
+  allows one table-wide commit per interval, and every one of them stops the engines of all the
+  schemas while it is held.
 - **The admin route** (`POST /admin/external-write`) and engine mutations that touch a whole table
   take the exclusive lock without the gate. They are the operator's and the engine's own.
 
@@ -494,8 +557,8 @@ the catalogs, on a connection of its own, and checks that:
 - the sequences `ext_wide_last` and `ext_wide_throttled` exist: one that was dropped is logged and
   the capture is reinstalled like a missing hint function (nothing is announced), because a
   table-wide COMMIT fails without them;
-- no session other than the engine's has held the exclusive scope lock for a transaction older
-  than 30 seconds (see below).
+- no session other than the engine's, and no prepared transaction, has held the exclusive scope
+  lock for a transaction older than 30 seconds (see below).
 
 **A missing or disabled trigger, or no recorded fingerprint** is logged as an error that names
 what is wrong, and the capture is reinstalled with the install of start-up: the same advisory lock,
@@ -565,18 +628,24 @@ next start.
 `application_name` and the age of its transaction) and counted in `ext_wide_lock_long_holds`, a
 gauge with the number of such backends as of the last round. The check reads `pg_locks` for the
 exclusive advisory lock `(58234, 0)` and `pg_stat_activity` for the sessions that do not carry the
-engine's `application_name`; the age is that of the **transaction**, not of the lock. Nothing is
-cancelled or terminated: the engine does not know whether the writer is stuck or busy. The role the
-engine connects as needs to see the other roles' sessions (a superuser, or a member of
-`pg_read_all_stats`); without that `pg_stat_activity` hides their start times and nothing is
-reported. The real fix is on the writer's role:
+engine's `application_name`; the age is that of the **transaction**, not of the lock. (A session
+whose `application_name` starts with `vitral-engine` is taken for the engine's own and is not
+reported, as everywhere in this feature.) A **prepared transaction** has no backend: it is found
+through `pg_prepared_xacts`, logged by its identifier (`gid`) and owner, and its age is the time
+since `PREPARE TRANSACTION`. It keeps the lock until `COMMIT PREPARED` or `ROLLBACK PREPARED`, which
+no timeout of the writer's role will do for you. Nothing is cancelled or terminated: the engine does
+not know whether the writer is stuck or busy. The role the engine connects as needs to see the
+other roles' sessions (a superuser, or a member of `pg_read_all_stats`); without that
+`pg_stat_activity` hides their start times and no session is reported. The check cannot tell a
+healthy `0` from that case, so the engine logs once at start-up when its role has neither. The real
+fix is on the writer's role:
 
 ```sql
 ALTER ROLE loader SET idle_in_transaction_session_timeout = '30s';
 ALTER ROLE loader SET statement_timeout = '60s';
 ```
 
-The same round copies the number of table-wide commits that waited for the limit
+The same round copies the number of table-wide commits that slept for the limit
 (`VITRAL_EXT_WIDE_LOCK_MIN_MS`) into the `ext_wide_throttled` gauge.
 
 ### Processes with different settings
@@ -629,12 +698,14 @@ further round, while it lasts).
 - `ext_owner_problems`: the gauge of the ownership and privilege problems above. Left alone by
   `POST /metrics` too. A check that could not run is counted in `ext_watchdog_check_errors`, not
   here.
-- `ext_wide_throttled`: a gauge, the database's count of table-wide commits that had to wait for
-  `VITRAL_EXT_WIDE_LOCK_MIN_MS` since the install (the sequence resets with a reinstall that
-  recreates it). Rewritten at each round, so it needs the watchdog on; `POST /metrics` leaves it
-  alone. No alert.
-- `ext_wide_lock_long_holds`: a gauge, the backends found holding the exclusive scope lock in a
-  transaction older than 30 seconds (above). `0` when none. No alert.
+- `ext_wide_throttled`: a gauge, the database's count of table-wide commits that slept for the rest
+  of `VITRAL_EXT_WIDE_LOCK_MIN_MS` since the install (the sequence resets with a reinstall that
+  recreates it); a commit that only waited for its turn at the gate is not counted. Rewritten at
+  each round, so it needs the watchdog on; `POST /metrics` leaves it alone. No alert.
+- `ext_wide_lock_long_holds`: a gauge, the backends and prepared transactions found holding the
+  exclusive scope lock in a transaction older than 30 seconds (above): the age is that of the
+  transaction, not of the lock. `0` when none, and also `0` when the engine's role cannot see other
+  roles' sessions (see above). No alert.
 - `ext_commits`: external commits the drain has seen: raw writes, and announcements from the admin
   route and the watchdog; the reconciler's own commits are not counted.
 
@@ -829,7 +900,10 @@ way has **no grants**: run the `GRANT EXECUTE` above again for the writer roles,
 - The writer's COMMIT can now fail or wait where it did not before: `lock_timeout`, `deadlock
   detected` and `statement_timeout` during the COMMIT-time step abort the transaction and roll the
   data back with it (retry as for any serialization failure); under `SERIALIZABLE`, `40001` is
-  possible.
+  possible. For a table-wide COMMIT, `lock_timeout` and `statement_timeout` also run during the
+  wait for its turn and for the rest of `VITRAL_EXT_WIDE_LOCK_MIN_MS`: with several writers queued
+  each waits about its place in the queue times the interval, so a short `lock_timeout` turns those
+  COMMITs into rollbacks (see [how often the scope lock is taken](#how-often-the-scope-lock-is-taken)).
 - Deferred checks queued after the first captured statement (deferred foreign keys, constraint
   triggers of your own) run after the COMMIT-time step, **while the tenant locks are held**: the
   tenant's engine commits wait for them. Write the captured tables last in a transaction that has
@@ -841,9 +915,9 @@ way has **no grants**: run the `GRANT EXECUTE` above again for the writer roles,
   lock, not how long a writer holds it afterwards: set `idle_in_transaction_session_timeout` and
   `statement_timeout` on writer roles.
 - A table-wide COMMIT (empty or mismatched tenant, over the caps, `TRUNCATE`, a hint for a whole
-  table) is slowed to one per `VITRAL_EXT_WIDE_LOCK_MIN_MS` (default 1 s) across all writers: its
-  COMMIT waits for its turn and for the rest of the interval. Batch such changes into one
-  transaction.
+  table) is slowed to one per `VITRAL_EXT_WIDE_LOCK_MIN_MS` (default 1 s) across all writers of the
+  schema: its COMMIT waits for its turn and for the rest of the interval (a `TRUNCATE` does not
+  wait). Batch such changes into one transaction.
 - Writers are trusted: a raw write skips the engine's schema checks, quotas and access rules. They
   are not trusted with the engine role: a writer with DML on `documents` only cannot reach the
   capture helpers (above).
@@ -932,8 +1006,8 @@ tables below.
 | `ext_reconcile_gaps` | times the reconciler rebuilt everything because it had been away over 20 hours | `0`, except after a long stop. |
 | `ext_wide_commits` | table-wide and global changes (raw writes and `table` hints) | Low. See the alert below. |
 | `ext_wide_delayed` | of those, the ones held for a later delivery | Stays at `0` with `VITRAL_EXT_GLOBAL_MIN_SECS=0`. |
-| `ext_wide_throttled` | gauge: table-wide commits that waited for `VITRAL_EXT_WIDE_LOCK_MIN_MS` | Low. Growing means a writer commits table-wide changes in a loop: find it (see the alert below). |
-| `ext_wide_lock_long_holds` | gauge: sessions holding the exclusive scope lock in a transaction over 30 s | `0`. |
+| `ext_wide_throttled` | gauge: table-wide commits that slept for `VITRAL_EXT_WIDE_LOCK_MIN_MS` | Low. Growing means a writer commits table-wide changes in a loop: find it (see the alert below). |
+| `ext_wide_lock_long_holds` | gauge: sessions and prepared transactions holding the exclusive scope lock in a transaction over 30 s (the age of the transaction, not of the lock) | `0`. |
 
 Two checks in Postgres, in the engine's schema:
 

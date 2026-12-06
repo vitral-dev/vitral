@@ -65,12 +65,12 @@ async fn subscribe_a(url: &str, id: &str) -> tokio::task::JoinHandle<serde_json:
 
 #[tokio::test]
 async fn a_tenant_scoped_query_tag_never_skips_a_table_wide_external_commit() {
-    let server = TestServer::start_ext(
-        &harness::fixtures_dir().join("external"),
-        Config::parse("orders").unwrap(),
-    )
-    .await
-    .unwrap();
+    // The limit on how often table-wide commits take the scope lock has its own tests.
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.wide_lock_min_ms = 0;
+    let server = TestServer::start_ext(&harness::fixtures_dir().join("external"), cfg)
+        .await
+        .unwrap();
     let pool = server.pool().clone();
     harness::seed(&pool, "orders", "o1", "A", json!({"n": 1}))
         .await
