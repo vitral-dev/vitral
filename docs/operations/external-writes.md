@@ -111,10 +111,9 @@ rules; the change itself is never sent to a client.
 
 The engine's own writes are not captured again: its sessions carry `application_name`
 `vitral-engine` (set when the feature is on) and the trigger returns at once for any name that
-starts with `vitral-engine`, and as a second
-layer the COMMIT-time step discards what it staged if the same transaction already wrote an engine
-commit. (A session that merely uses that application name hides its writes; it is a convention,
-not a security boundary.)
+starts with `vitral-engine`, and as a second layer the COMMIT-time step discards what it staged if
+the same transaction already wrote an engine commit. (A session that merely uses that application
+name hides its writes; it is a convention, not a security boundary.)
 
 ## Indexes, search and vectors
 
@@ -177,6 +176,9 @@ overwrite a newer engine write with an older state and always ends at the latest
   about its content, its entries are cleared and it is counted as invalid, like any other. To make
   the reconciler forget a document (or all of them) by hand, run
   `DELETE FROM ext_reconcile_skipped [WHERE table_name = '…' AND id = '…']` and write the row again.
+  The count starts from 0: until the document is quarantined again, each failure on it stops the
+  pass and holds the cursor, and the document is not tried again until a commit names it or a
+  table rebuild reaches it.
   `ext_reconcile_quarantined` is a counter of this process only: after a restart it starts at 0 and
   the table is the source of truth.
 - **Restarts.** The task stores the number of the last external commit it handled
@@ -475,14 +477,19 @@ WHERE attempts >= 5
 ORDER BY last_at DESC;
 ```
 
-Use the configured number in place of `5`. Rows below it are still being tried. The log has a line
-for each (`<table>.<id>: quarantined after …`). Read `last_error`, fix its cause (a trigger of your
-own that fails, for example), then write the row again or [announce it](#telling-the-engine-about-a-change-it-did-not-see):
-a sync that works removes the row from the table. To make the reconciler forget a document, `DELETE`
-its row. Its derived entries are left as they were while it is quarantined.
+Use the configured number in place of `5`. A failure of a row below it stops the pass and holds
+the cursor, so the others wait; from the limit on, the cursor moves past it. The log has a line for
+each (`<table>.<id>: quarantined after …`). Read `last_error`, fix its cause (a trigger of your
+own that fails, for example), then write the row again or
+[announce it](#telling-the-engine-about-a-change-it-did-not-see): a sync that works removes the row
+from the table. To make the reconciler forget a document, `DELETE` its row and write the row again.
+The count starts from 0, so until it is quarantined again each failure on it holds the cursor. Its
+derived entries are left as they were while it is quarantined.
 
-A document with an invalid vector or a value the database refuses is not quarantined. It is counted
-in `ext_reconcile_invalid_docs` and logged, and gets no row in `ext_reconcile_skipped`.
+A document with an invalid vector, a data exception or a size limit (SQLSTATE class 22 or 54) is
+not quarantined. It is counted in `ext_reconcile_invalid_docs` and logged, and gets no row in
+`ext_reconcile_skipped`. A constraint violation raised by a trigger of your own (class 23, for
+example) counts towards quarantine.
 
 ### Turn it off and on
 
@@ -492,11 +499,13 @@ in `ext_reconcile_invalid_docs` and logged, and gets no row in `ext_reconcile_sk
   TABLE documents DISABLE TRIGGER vitral_ext_ins` (and `vitral_ext_upd`, `vitral_ext_del`,
   `vitral_ext_trunc`). The next start with the feature on installs again and re-arms them.
   Announce what was written meanwhile.
-- **On again:** set the variable and restart. The install runs only if something changed. The
+- **On again:** set the variable and restart. The install runs: turning the feature off removed the
+  fingerprint and the triggers. (On later restarts it runs only if something changed.) The
   reconciler resumes from `ext_reconcile_state`. After more than 20 hours off it rebuilds the
-  derived entries of every table that declares an index, a search or a vector by itself. After a shorter stop, rows written raw while it was off
-  keep stale derived entries: once the engine is up (the route needs the feature on), send one
-  `table` hint with `tenantId: "*"` for each table that was written meanwhile.
+  derived entries of every table that declares an index, a search or a vector by itself. After a
+  shorter stop, rows written raw while it was off keep stale derived entries: once the engine is
+  up (the route needs the feature on), send one `table` hint with `tenantId: "*"` for each table
+  that was written meanwhile.
 - **Refused starts:** a start that says a role can `CREATE` in the schema needs the `REVOKE`
   described in [Turn it on](#turn-it-on). One that says `vitral_tenant_key(...)` differs from the
   engine's means the capture cannot take the engine's locks: do not enable it. `could not get the
