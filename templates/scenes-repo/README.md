@@ -22,6 +22,14 @@ a Vitral engine runs them against Postgres and pushes live query results to your
 4. For real users to sign in, configure the engine's auth (`auth.config.json` for an external
    provider, or native auth). See the [auth doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/auth-area.md).
 
+## Front end
+
+`web/` is a small Vite, React and TypeScript app for the same engine: one screen that lists and adds notes
+with the functions of `scenes/hello.ts`, as a live query. `web/README.md` has the steps (a development
+identity for the local engine, then `bun run dev` or `npm run dev`) and the rule that no server key or admin
+token ever goes into browser code. Its client library is a copy in `web/vendor/vitral-client/` until
+`@vitral-dev/client` is published to npm.
+
 ## For coding agents
 
 Open the repository in Claude Code or Cursor and describe the app ("a booking app with reminders").
@@ -30,7 +38,7 @@ Open the repository in Claude Code or Cursor and describe the app ("a booking ap
 |---|---|
 | `AGENTS.md` | The rules in short; read by most coding agents |
 | `CLAUDE.md` | Imports `AGENTS.md` for Claude Code |
-| `.agents/skills/vitral-db/SKILL.md` | The full guide: scene rules, tenants, the local loop, a checklist |
+| `.agents/skills/vitral-db/SKILL.md` | The full guide: scene rules, tenants, the local loop, the front end, a checklist |
 | `.agents/skills/vitral-tenant-review/SKILL.md` | What an agent runs before it finishes: a review of `scenes/` for tenant leaks, plus the checks below |
 | `.cursor/rules/vitral.mdc` | The same core rules for Cursor, on `scenes/**/*.ts` |
 | `.mcp.json`, `.cursor/mcp.json` | Register the engine tools as an MCP server (`vitral mcp start`) |

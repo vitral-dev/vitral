@@ -51,6 +51,19 @@ Use `npx -y @vitral-dev/cli@0.1.0 <command>` (never `npx vitral`, a different pa
 client is configured (`.mcp.json`, `.cursor/mcp.json`) the same tools are MCP tools. The skill says
 how to start a local engine.
 
+## Front end
+
+The front end is in `web/` (Vite, React, TypeScript; read `web/README.md`). Its one screen lists and adds
+notes with `listNotes` and `addNote` of `scenes/hello.ts` through a live query. In `web/`, `bun install`
+then `bun run dev` (or `npm install`, `npm run dev`) starts it on `http://localhost:5173`;
+`bun run typecheck` and `bun run build` check it. When you rename or change a scene function the screen
+calls, change `web/src/api.ts` and `web/src/App.tsx` with it. The client library is a copy in
+`web/vendor/vitral-client/` (`@vitral-dev/client` is not on npm): do not edit it.
+**Never put a server key (`vtk_...`), `VITRAL_ADMIN_TOKEN`, `VITRAL_KEY` or any other credential in
+browser code**: not in `web/src`, not in a `VITE_` variable, not in `web/.env.example`. Everything the
+browser runs is public. The one token the app reads, `VITE_VITRAL_DEV_TOKEN` in `.env.local`, is a
+one-hour guest token for a local engine.
+
 ## Checks
 
 `node scripts/check-secrets.mjs` (no credential in any file) and `node scripts/neighbor-test.mjs`

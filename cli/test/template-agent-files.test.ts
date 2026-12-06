@@ -28,6 +28,7 @@ const TEXTS = [
   ".agents/skills/vitral-db/SKILL.md",
   ".agents/skills/vitral-tenant-review/SKILL.md",
   ".cursor/rules/vitral.mdc",
+  "web/README.md",
 ];
 const SKILLS = ["vitral-db", "vitral-tenant-review"];
 const SCRIPTS = ["scripts/check-secrets.mjs", "scripts/neighbor-test.mjs"];
@@ -45,6 +46,11 @@ const MISSING_OK = [
   // The same for the booking template (checked by "names scenes/booking.ts only ...").
   "templates/booking",
   "scenes/booking.ts",
+  // Files of the engine repository that the front end's texts point at (the next test checks they exist there).
+  ...["scripts/dev-identity.ts", "client/vitral.ts", "client/react.tsx", "client/http.ts", "client/LICENSE"],
+  ".vitral-dev/", // git ignores it; the development identity script writes it
+  "dist/", // the front end's build output; git ignores it
+  "web/.env.local", // made by the developer from web/.env.example; git ignores it
 ];
 
 // ---- helpers (exercised on bad input below) ---------------------------------------------------
@@ -228,6 +234,7 @@ export function tokenLike(text: string): string[] {
 function filesUnder(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
+    if (entry === "node_modules" || entry === "dist") continue; // installed or built by the front end, not part of the template
     const path = join(dir, entry);
     if (statSync(path).isDirectory()) out.push(...filesUnder(path));
     else out.push(path);
@@ -258,6 +265,9 @@ describe("templates/scenes-repo agent files", () => {
 
   test("the engine files the texts name exist in the engine repository", () => {
     expect(existsSync(join(repo, "scenes/orgs/orgs.ts"))).toBe(true);
+    for (const f of ["scripts/dev-identity.ts", "client/vitral.ts", "client/react.tsx", "client/http.ts", "client/LICENSE"]) {
+      expect({ f, exists: existsSync(join(repo, f)) }).toEqual({ f, exists: true });
+    }
   });
 
   test("scenes/crm.ts is named only in a paragraph or list item that has the CRM template's public URL, and the file exists in the engine repository", () => {
@@ -362,8 +372,9 @@ describe("templates/scenes-repo agent files", () => {
   test("no file of the template holds something that looks like a credential, and there is no .env", () => {
     for (const path of filesUnder(template)) {
       const rel = path.slice(template.length + 1);
-      expect({ rel, env: /(^|\/)\.env(\.|$)/.test(rel) }).toEqual({ rel, env: false });
-      if (rel === "LICENSE") continue;
+      // web/.env.example is meant to be committed: the front end test checks it holds no value.
+      expect({ rel, env: /(^|\/)\.env(\.|$)/.test(rel) && !rel.endsWith(".env.example") }).toEqual({ rel, env: false });
+      if (rel === "LICENSE" || rel === "web/bun.lock") continue; // the lockfile's integrity hashes are base64
       expect({ rel, found: tokenLike(readFileSync(path, "utf8")) }).toEqual({ rel, found: [] });
     }
   });

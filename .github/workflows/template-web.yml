@@ -1,0 +1,70 @@
+name: Template web
+
+# templates/scenes-repo/web is the front end of a scenes repo (Vite, React, TypeScript). Its client
+# library is a copy of client/vitral.ts and client/react.tsx, because @vitral-dev/client is not on npm.
+# cli/test/template-web.test.ts fails when the copy drifts from client/, when a credential shows up in
+# browser code, and when `tsc --noEmit` or `vite build` fail on the folder; it also drives the copy
+# against a real engine, which template-checks.yml does (this job has no engine binary, so that part
+# is skipped here). The dependencies are small and pinned: `bun install --frozen-lockfile` against the
+# committed web/bun.lock takes seconds.
+#
+# Only when what the test exercises changes. GitHub-hosted ubuntu-latest only. Do not add self-hosted
+# runners or pull_request_target (see ci.yml).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - templates/scenes-repo/web/**
+      - templates/scenes-repo/scenes/hello.ts
+      - templates/scenes-repo/.gitignore
+      - client/vitral.ts
+      - client/react.tsx
+      - client/LICENSE
+      - scripts/dev-identity.ts
+      - cli/test/template-web.test.ts
+      - .github/workflows/template-web.yml
+  pull_request:
+    paths:
+      - templates/scenes-repo/web/**
+      - templates/scenes-repo/scenes/hello.ts
+      - templates/scenes-repo/.gitignore
+      - client/vitral.ts
+      - client/react.tsx
+      - client/LICENSE
+      - scripts/dev-identity.ts
+      - cli/test/template-web.test.ts
+      - .github/workflows/template-web.yml
+  workflow_dispatch:
+
+concurrency:
+  group: template-web-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # The version web/bun.lock was written with; a newer Bun may read the lockfile differently.
+          bun-version: 1.4.4
+      - name: Install the front end's dependencies (locked)
+        working-directory: templates/scenes-repo/web
+        run: bun install --frozen-lockfile
+      # VITRAL_TEMPLATE_WEB=1 turns missing web/node_modules into a failure instead of a skip.
+      - name: Front end checks (copy of the client, no credentials in browser code, tsc, vite build)
+        working-directory: cli
+        env:
+          VITRAL_TEMPLATE_WEB: "1"
+        run: bun test test/template-web.test.ts

@@ -6,7 +6,8 @@ name: Template checks
 # leaky scene added to a copy must fail. cli/test/template-crm.test.ts does the same for templates/crm
 # (members.ts and the CRM scenes in one folder: strict access check, neighbor test, a flow with the job
 # worker, tenant isolation of a subscription, admin-only deletes), and cli/test/template-booking.test.ts for
-# templates/booking (the same, plus two concurrent bookings of one slot and the reminder sweep). ci.yml cannot
+# templates/booking (the same, plus two concurrent bookings of one slot and the reminder sweep), and cli/test/template-web.test.ts
+# drives the client copy in templates/scenes-repo/web against the engine (its tsc and vite build checks run in template-web.yml). ci.yml cannot
 # run these files: its engine job runs only cli/test/tools.integration.test.ts from cli/, and its `client` job has no engine binary (the engine tests
 # skip there, the engine-free ones run).
 #
@@ -27,6 +28,9 @@ on:
       - client/auth/test/server.ts
       - client/auth/test/es256.ts
       - client/vitral.ts
+      - client/react.tsx
+      - client/LICENSE
+      - scripts/dev-identity.ts
       - src/**
       - runner/**
       - schema.sql
@@ -45,6 +49,9 @@ on:
       - client/auth/test/server.ts
       - client/auth/test/es256.ts
       - client/vitral.ts
+      - client/react.tsx
+      - client/LICENSE
+      - scripts/dev-identity.ts
       - src/**
       - runner/**
       - schema.sql
@@ -113,7 +120,7 @@ jobs:
           VITRAL_TEMPLATE_IT: "1"
         run: |
           bun install --frozen-lockfile
-          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts test/template-crm.test.ts test/template-booking.test.ts
+          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts test/template-crm.test.ts test/template-booking.test.ts test/template-web.test.ts
       - name: Remove Postgres container
         if: always()
         run: docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true

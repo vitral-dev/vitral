@@ -1,8 +1,12 @@
 node_modules/
+# The front end's build output.
+dist/
 # Written by `vitral deploy`, `dev` and `codegen` from the engine's answer; regenerate, do not commit.
 generated/
 .env
 .env.*
+# The front end's example variables (web/.env.example) are meant to be committed; they hold no secret.
+!.env.example
 # Engine config the agent skill suggests mounting for local development.
 .vitral-dev/
 # The CLI writes no credentials file (it reads VITRAL_URL, VITRAL_ADMIN_TOKEN and VITRAL_KEY from the

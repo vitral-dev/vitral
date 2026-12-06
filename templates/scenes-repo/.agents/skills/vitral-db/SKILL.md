@@ -159,6 +159,30 @@ If an MCP client is set up (`.mcp.json` or `.cursor/mcp.json`, started with `vit
 same tools are MCP tools (`status`, `functions`, `run`, `logs`, `data`, `env_list`, …) with the same
 arguments and the same safety rules. Prefer them when present.
 
+## The front end
+
+`web/` is a small Vite, React and TypeScript app that talks to the engine: `web/src/client.ts` makes the
+`VitralClient`, `web/src/api.ts` names the functions it calls, and `web/src/App.tsx` lists and adds notes
+(`listNotes`, `addNote` of `scenes/hello.ts`) with `useQuery` and `useMutation`, so the list updates live.
+`web/README.md` has the steps to run it against a local engine: a development identity from the engine
+repository's `scripts/dev-identity.ts`, a `memberAdd` for the guest (a project key, run from your shell),
+and `.env.local` from `web/.env.example`.
+
+- Run it from `web/`: `bun install` and `bun run dev` (or `npm install` and `npm run dev`), then open
+  `http://localhost:5173`. `bun run typecheck` and `bun run build` check it. The port is fixed because the
+  engine only accepts a browser from an origin in `allowedOrigins`.
+- If you rename a function or change its arguments in `scenes/`, change `web/src/api.ts` and the screen in
+  the same change, and run `bun run typecheck` in `web/`. With `generated/api.d.ts` written by `deploy`,
+  `makeApi<Api>()` can replace the hand-written types.
+- `@vitral-dev/client` is not on npm, so `web/vendor/vitral-client/` holds a copy of the engine's
+  `client/vitral.ts` and `client/react.tsx` (`SOURCE` and `VERSION` say which). Do not edit it; when the
+  package is published, the copy and two aliases give way to a dependency.
+- **Never put a server key (`vtk_...`), `VITRAL_ADMIN_TOKEN`, `VITRAL_KEY` or any other credential in browser
+  code**: not in `web/src`, `web/index.html`, `web/vite.config.ts`, `web/.env.example` or a `VITE_` variable
+  (Vite copies those into the page). Server keys are for servers and for your shell. The only token the app
+  reads is `VITE_VITRAL_DEV_TOKEN`, a one-hour guest token for a local engine, in `web/.env.local`, which git
+  ignores and the build leaves out. Real users sign in with your auth provider's JWT (`client.setAuth`).
+
 ## Login
 
 Scenes do not sign users in. For `access: "member"` or `"user"` to work for real people the developer
@@ -196,6 +220,8 @@ Say what is missing instead of writing a login of your own.
 - [ ] `deploy` is clean (no lint warnings, no engine errors) and `functions` lists what you expect.
 - [ ] The [tenant review](../vitral-tenant-review/SKILL.md) is done: no finding left in your code, and
       `node scripts/check-secrets.mjs` and `node scripts/neighbor-test.mjs` pass.
+- [ ] If you changed a function the front end calls, `bun run typecheck` passes in `web/`, and no credential is
+      in `web/` (`node scripts/check-secrets.mjs` checks the shapes).
 - [ ] Tenant isolation holds: with two tenants `a` and `b`, a change in `b` does not wake `a`'s
       query. With `run`: read `a`'s list, mutate `b`, read `a`'s list again (unchanged). If the repo
       has a test that subscribes, assert `a`'s subscription gets no update.

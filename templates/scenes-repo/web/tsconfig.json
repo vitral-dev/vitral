@@ -1,0 +1,22 @@
+{
+  // `@vitral-dev/client` is not on npm yet: it resolves to the copy in vendor/vitral-client/ (see
+  // vendor/vitral-client/SOURCE). Keep this alias and the one in vite.config.ts in step; when the
+  // package is published, delete both, delete vendor/ and add the dependency.
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "node"],
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "paths": {
+      "@vitral-dev/client": ["./vendor/vitral-client/vitral.ts"],
+      "@vitral-dev/client/react": ["./vendor/vitral-client/react.tsx"]
+    }
+  },
+  "include": ["src", "vendor", "vite.config.ts"]
+}
