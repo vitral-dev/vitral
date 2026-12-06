@@ -305,7 +305,9 @@ TRIGGER` on purpose:
 - The global announcement makes **every** subscriber re-run once, in every tenant, and makes the
   reconciler resync every document of every table with an index, a search index or a vector index
   and sweep entries that no document owns. On a large database that is minutes of reconciler work,
-  not seconds.
+  not seconds. With several processes on the same schema, each one that sees the same broken
+  capture announces once, so the cost is multiplied. `ext_watchdog_disagreements` has no alert: watch
+  it during a rolling deploy.
 
 **A role that can `CREATE` in the schema** is logged as an error that names the roles, and counted
 in `ext_schema_create_exposed`: a gauge with the number of such roles as of the last round (`0`
@@ -366,10 +368,10 @@ stall does not fire the first.
 Some writes never reach the triggers: a bulk load run after `ALTER TABLE documents DISABLE
 TRIGGER`, a restore, a migration, a table that is not in `VITRAL_EXTERNAL_WRITES`. Subscribers keep
 their old result and the index, search and vector entries stay as they were. Once the write is
-done, say so with one request. (A load run with the triggers disabled does not last: the
-[watchdog](#the-watchdog) enables them again within `VITRAL_EXT_WATCHDOG_SECS` and announces the
-change itself. To keep them off for longer, run the engine with
-`VITRAL_EXT_WATCHDOG_SECS=0` meanwhile and announce the load afterwards.)
+done, say so with one request. (The [watchdog](#the-watchdog) only announces a change when it finds a trigger still off at one
+of its rounds, every `VITRAL_EXT_WATCHDOG_SECS`. A load run as `DISABLE TRIGGER`, load, `ENABLE
+TRIGGER` that finishes between two rounds is never seen, so always announce such a load yourself.
+To keep the triggers off for longer, run the engine with `VITRAL_EXT_WATCHDOG_SECS=0` meanwhile.)
 
 ```sh
 curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \

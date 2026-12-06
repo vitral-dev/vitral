@@ -995,8 +995,8 @@ async fn install_once(
     check_key(&mut tx, rust_key).await?;
     sqlx::Executor::execute(&mut *tx, rest).await?;
     sqlx::query(
-        "INSERT INTO schema_state (name, hash, applied_at) VALUES ($1, $2, now()) \
-         ON CONFLICT (name) DO UPDATE SET hash = EXCLUDED.hash, applied_at = now()",
+        "INSERT INTO schema_state (name, hash, applied_at) VALUES ($1, $2, clock_timestamp()) \
+         ON CONFLICT (name) DO UPDATE SET hash = EXCLUDED.hash, applied_at = clock_timestamp()",
     )
     .bind(STATE_NAME)
     .bind(print)
