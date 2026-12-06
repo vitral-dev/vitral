@@ -268,10 +268,12 @@ tick plus the re-run.
 
 - ~~What does the transition-table collection cost an **engine** bulk write (a large import
   through the engine's own pool), where the trigger returns at once but Postgres has already
-  collected the tuples?~~ Answered, measured on a local setup: nothing measurable for `INSERT ...
-  SELECT`, `UPDATE` and `COPY` from a few hundred to tens of thousands of rows, and about 1.4x to
-  1.6x for a bulk `DELETE` (a statement of a few milliseconds). Not tried: concurrent bulk
-  writes, and transition tables that spill past `work_mem`. A row-level trigger with a `WHEN` on
+  collected the tuples?~~ Answered, measured on a local setup (5 repetitions, one session, a shared
+  machine): within about 10% (the noise) for `INSERT ... SELECT` and `UPDATE` from a few hundred
+  to tens of thousands of rows and for a `COPY` of ten thousand rows. A bulk `DELETE`, cheap on its
+  own, showed up to about 1.5x at the largest size tried and was at the edge of the noise at
+  smaller sizes. Not measured: concurrent bulk writes, larger statements, whether the transition
+  tables spilled to disk, other `work_mem` settings. A row-level trigger with a `WHEN` on
   `application_name` might skip the collection, and would also see logical-replication apply. Not
   compared; the statement-level trigger stays.
 - How many `Point`/`Index` reads of the reference scenes are recorded without a tenant? That share
@@ -309,9 +311,10 @@ tick plus the re-run.
    per commit for the external writer. Many tiny autocommit statements are therefore several times
    slower than with the capture off, while statements of a few hundred rows or more, and bulk
    loads, cost little. Single-row engine mutations are not slowed measurably unless the external
-   writer is saturating the database. Bulk writes through the engine's own pool were within noise
-   too, except a bulk `DELETE` (about 1.4x to 1.6x of a few milliseconds). The guidance for writers
-   is to batch (see "Cost for the writer" in the ops guide). The statement-level trigger stays.
+   writer is saturating the database. Bulk writes through the engine's own pool were within about
+   10% too, except a bulk `DELETE` (up to about 1.5x at the largest size tried, on a statement that
+   is cheap on its own; see the open questions). The guidance for writers is to batch (see "Cost for
+   the writer" in the ops guide). The statement-level trigger stays.
 6. Scope: the feature is supported only on a Postgres you run yourself, with a role that has the
    rights the install needs. Managed Postgres services are not supported for now.
 7. Before the label goes past beta:

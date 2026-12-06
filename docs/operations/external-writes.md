@@ -764,14 +764,15 @@ transaction, instead of one transaction per row. A statement over `VITRAL_EXT_ST
 (or a transaction over `VITRAL_EXT_TXN_ROW_CAP`) is recorded as one coarse change, which is cheap
 to capture but re-runs more subscriptions and rebuilds more derived data (see [What is
 captured](#what-is-captured)). The engine's own sessions pay little: single-row engine writes show
-no measurable slowdown (within noise) unless an external writer saturates the database. Bulk writes
-through the engine's own pool (an import, a large `UPDATE`, a `COPY`, from a few hundred to tens of
-thousands of rows) were also within noise. A bulk `DELETE` is the one case that showed a cost,
-about 1.4x to 1.6x of a statement that takes a few milliseconds, because Postgres collects the
-removed rows before the trigger runs (only then can the trigger see that the session is the
-engine's). Turning the feature on also adds a smaller
-cost to small statements on tables that are not listed: the trigger fires for them too and only
-then sees that the table is out of scope.
+no measurable slowdown (within noise) unless an external writer saturates the database. Every bulk
+statement of the engine pays for the rows Postgres collects before the trigger can see that the
+session is the engine's. For `INSERT ... SELECT` and `UPDATE` of a few hundred to tens of
+thousands of rows, and a `COPY` of ten thousand rows, that stayed within about 10%, which is the
+noise of the measurement. It showed only on `DELETE`, which is cheap on its own: up to about 1.5x at
+the largest size tried, and at the edge of the noise at smaller sizes. This was measured with one
+session; concurrent bulk writes and larger statements were not measured. Turning the feature on
+also adds a smaller cost to small statements on tables that are not listed: the trigger fires for
+them too and only then sees that the table is out of scope.
 
 ## Writer checklist
 
