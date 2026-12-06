@@ -565,6 +565,66 @@ async fn the_cursor_persists_and_a_restarted_engine_catches_up_and_replays_harml
     server.shutdown().await;
 }
 
+/// The whole restart, as a deployment sees it: external commits are written while no engine runs,
+/// a new engine starts on the same database, numbers them, and the reconciler brings the derived
+/// entries up to date for a new subscriber.
+#[tokio::test]
+async fn external_commits_written_while_the_engine_is_down_are_delivered_after_a_restart() {
+    let mut server = start("items").await;
+    let mut psql = raw(&server).await;
+    run(&mut psql, &item_sql("r0", "A", "x", "zero")).await;
+    run(&mut psql, &item_sql("r1", "A", "x", "uno")).await;
+    wait_count(server.pool(), ENTRIES, 2).await;
+    wait_count(server.pool(), CURSOR_AT_NEWEST, 1).await;
+    let cursor_before: i64 = sqlx::query_scalar("SELECT cursor FROM ext_reconcile_state")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+
+    // No engine: the triggers stay and the writes are recorded, but nothing numbers them or
+    // updates the entries.
+    server.engine.request_shutdown();
+    wait_leader(server.pool(), server.schema(), 0).await;
+    run(&mut psql, &item_sql("r2", "A", "x", "dos")).await;
+    run(
+        &mut psql,
+        "UPDATE documents SET data = jsonb_set(data, '{kind}', '\"y\"') \
+         WHERE table_name = 'items' AND id = 'r1'",
+    )
+    .await;
+    run(&mut psql, "DELETE FROM documents WHERE table_name = 'items' AND id = 'r0'").await;
+    assert_eq!(ext_commits(server.pool()).await, 5);
+    assert_eq!(count(server.pool(), ENTRIES).await, 2, "nobody is reconciling");
+    assert_eq!(
+        count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await,
+        3,
+        "the three writes wait for a number"
+    );
+
+    server.restart_ext(&dir(), Config::parse("items").unwrap()).await.unwrap();
+    // A subscriber of the new engine first reads what the old entries say, then converges.
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub(&c, "x", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
+    sub(&c, "y", "itemsByKind", json!({"tenantId": "A", "kind": "y"})).await;
+    wait_ids(&c, "x", &["r2"]).await;
+    wait_ids(&c, "y", &["r1"]).await;
+    wait_count(server.pool(), CURSOR_AT_NEWEST, 1).await;
+    let cursor_after: i64 = sqlx::query_scalar("SELECT cursor FROM ext_reconcile_state")
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    assert!(cursor_after > cursor_before, "{cursor_before} -> {cursor_after}");
+    assert_eq!(count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await, 0);
+    assert_eq!(count(server.pool(), ENTRIES).await, 2, "r0's entry went with the row");
+    assert_eq!(count(server.pool(), SEARCH_ROWS).await, 2);
+
+    // The new engine captures from here on, with no gap between the two runs.
+    run(&mut psql, &item_sql("r3", "A", "y", "tres")).await;
+    wait_ids(&c, "y", &["r1", "r3"]).await;
+    wait_count(server.pool(), ENTRIES, 3).await;
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn only_one_engine_reconciles_a_schema_and_another_takes_over() {
     let server = start("items").await;
