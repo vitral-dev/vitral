@@ -765,12 +765,13 @@ transaction, instead of one transaction per row. A statement over `VITRAL_EXT_ST
 to capture but re-runs more subscriptions and rebuilds more derived data (see [What is
 captured](#what-is-captured)). The engine's own sessions pay little: single-row engine writes show
 no measurable slowdown (within noise) unless an external writer saturates the database. Every bulk
-statement of the engine pays for the rows Postgres collects before the trigger can see that the
+statement of the engine on `documents` pays for the rows Postgres collects before the trigger can see that the
 session is the engine's. For `INSERT ... SELECT` and `UPDATE` of a few hundred to tens of
 thousands of rows, and a `COPY` of ten thousand rows, that stayed within about 10%, which is the
-noise of the measurement. It showed only on `DELETE`, which is cheap on its own: up to about 1.5x at
-the largest size tried, and at the edge of the noise at smaller sizes. This was measured with one
-session; concurrent bulk writes and larger statements were not measured. Turning the feature on
+noise of the measurement. It showed only on `DELETE`, which is cheap on its own: about 1.35x to 1.6x at
+the largest size tried; at smaller sizes the two tables measured disagreed (no change to about
+1.6x). This was measured with one session and the default `work_mem`; concurrent bulk writes and
+larger statements were not measured. Turning the feature on
 also adds a smaller cost to small statements on tables that are not listed: the trigger fires for
 them too and only then sees that the table is out of scope.
 
