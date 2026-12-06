@@ -227,16 +227,18 @@ tick plus the re-run.
 12. ~~Backup and restore were not exercised with the feature on.~~ **Done**: the backup guide has
     a section for the feature (ownership after a restore, the fingerprint, the reconciler cursor).
     Still open: nothing checks the owner of the capture objects after a restore. A restore by
-    another role with `--no-owner` brings back the fingerprint too, so start-up and the watchdog
-    see a healthy install; the wrong owner shows up only when a repair or install that needs DDL
-    fails with `permission denied`.
+    another role with `--no-owner` brings back the fingerprint too. Once the engine's role has
+    access again, start-up runs no DDL and the watchdog sees a healthy install; the wrong owner
+    shows up only when a repair or install that needs DDL fails with `permission denied`. If the
+    restore kept the privileges, start-up instead fails earlier, when its tenant-key check cannot
+    call `vitral_tenant_key`.
 
 ## Open questions
 
 - What does the transition-table collection cost an **engine** bulk write (a large import through
   the engine's own pool), where the trigger returns at once but Postgres has already collected the
   tuples? The single-row figure is within noise; a bulk write still pays for collecting the changed
-  rows (see next step 5). A row-level trigger with a `WHEN` on `application_name` might skip the
+  rows (see step 5 of the recommended next steps). A row-level trigger with a `WHEN` on `application_name` might skip the
   collection, and would also see logical-replication apply. Not compared; the statement-level
   trigger stays.
 - How many `Point`/`Index` reads of the reference scenes are recorded without a tenant? That share
@@ -266,7 +268,7 @@ tick plus the re-run.
    except the owner check: the watchdog (triggers and fingerprint), the `ext_capture_broken`
    alert, and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.
    Checking who owns the capture objects is still open (gaps 4 and 12).
-5. ~~Measure the bulk engine-write overhead and the writer's cost, then decide between the
+5. ~~Measure the writer's cost and the single-row engine overhead, then decide between the
    statement-level and the row-level trigger.~~ Done, measured on a local setup (the open items of
    gap 10 are not part of it). In short, the capture adds a roughly fixed cost per statement and
    per commit for the external writer. Many tiny autocommit statements are therefore several times
@@ -274,7 +276,7 @@ tick plus the re-run.
    loads, cost little. Single-row engine mutations are not slowed measurably unless the external
    writer is saturating the database. A bulk engine write still pays for the changed rows that
    Postgres collects before the trigger can see that the session is the engine's; that cost is not
-   quantified. The guidance for writers is to batch (see "Cost for the writer" in the ops guide).
+   quantified and stays open (first open question above). The guidance for writers is to batch (see "Cost for the writer" in the ops guide).
    The statement-level trigger stays.
 6. Before the label goes past beta:
    - a SQL hint function, so a writer can announce a change from inside its own transaction;
