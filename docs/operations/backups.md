@@ -207,3 +207,118 @@ restored is not tested.
 For a new server: create the empty database (with `vector`), set the same variables (including
 `VITRAL_MASTER_KEY`), restore and start.
 
+If `VITRAL_EXTERNAL_WRITES` is on, read the next section before you restore.
+
+## Direct Postgres writes (experimental)
+
+This applies when the engine runs with [`VITRAL_EXTERNAL_WRITES`](external-writes.md) (experimental,
+off by default). With it off there is nothing extra in a backup.
+
+### What is in the dump
+
+The capture objects live in the engine's schema, so they are in `db.dump` whether it covers the
+whole database or only that schema:
+
+- the five triggers (four on `documents`, one on `ext_mark`) and the `vitral_*` functions;
+- the staging tables `ext_pending` and `ext_mark` (unlogged, and empty outside a transaction, so
+  they hold no rows), `ext_reconcile_state` (the reconciler's cursor and the time of its last pass)
+  and `ext_reconcile_skipped` (failed documents);
+- the `ext_capture` row of `schema_state` (the fingerprint of the install), and `commits` with its
+  `origin` and `wide` columns (the columns exist whether or not the feature is on) and the commit
+  records of the last 24 hours.
+
+The derived tables (`index_entries`, `search_index`, `vectors`) come from the same snapshot as
+`documents`, so they agree with it up to the restored cursor. Raw writes the reconciler had not
+reached yet are handled once the engine runs with the feature on (step 4 below).
+
+### What a restore does to them
+
+`vitral backup restore` runs `pg_restore --clean --if-exists --no-owner --no-privileges` as the
+role in `DATABASE_URL`:
+
+- **They are replaced.** Every object in the dump is dropped and created again. An object that
+  exists in your database but not in the dump stays (for a schema-scoped backup, see the next
+  item). So if the backup was taken with the feature off, the `vitral_*` functions of the live
+  database survive the restore, while the four triggers on `documents` go with the table (it is
+  dropped and created again). The staging tables, `ext_reconcile_state` and
+  `ext_reconcile_skipped` survive too when the backup is older than the first start with the
+  feature on, and so does the trigger on `ext_mark`. A backup taken after that has these tables
+  (turning the feature off leaves them in place but drops the trigger on `ext_mark`), so they are
+  replaced, and the live `ext_mark` goes with its trigger.
+- **A schema-scoped backup.** When the engine's schema is not `public`, the dump holds the schema
+  itself, and `pg_restore --clean` drops it without `CASCADE`. If the schema still holds an object
+  that is not in the dump (the live `vitral_*` functions or the staging tables, when the backup was
+  taken with the feature off), the drop fails with `cannot drop schema … because other objects
+  depend on it`. The restore runs in one transaction, so it rolls back and the database stays as it
+  was. Before such a restore, remove what the backup lacks: start the engine once with the feature
+  off (it drops the triggers and functions), then run `DROP TABLE ext_pending, ext_mark,
+  ext_reconcile_state, ext_reconcile_skipped` in the engine's schema. A restore of the whole
+  database (the engine in `public`) does not drop the schema and is not affected.
+- **Ownership.** `--no-owner` makes the role that runs `pg_restore` the owner of everything it
+  creates, `documents` included. With `vitral backup restore` that is the engine's role, which is
+  what the install needs. If another role restores (a superuser, with `pg_restore --no-owner
+  --no-privileges`), that role owns every restored object and, because of `--no-privileges`, the
+  engine's role has no access to them, so the engine cannot run. Run the restore as the engine's
+  role, add `--role=<engine role>`, or change the owners afterwards.
+- **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
+  `documents` that your writer roles hold are lost, so every direct writer fails with `permission
+  denied` until you grant them again (step 2 below). The `REVOKE EXECUTE ... FROM PUBLIC` the
+  install put on the `vitral_*` functions is lost too (see
+  [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup,
+  and at the next start the engine runs no DDL when the fingerprint matches its settings and all
+  five triggers are present and `ENABLE ALWAYS`. It does not put the revokes back; step 4 below
+  removes the fingerprint so that the install does.
+- **The cursor and the failed documents.** `ext_reconcile_state` comes back as it was at the
+  backup. If the dump has none (the backup is older than the first start with the feature on) the
+  live table is left alone, and its cursor can be higher than the restored commit numbers: the
+  reconciler reads only commits numbered after the cursor, so it would skip new external commits
+  until the numbers pass it. The live `ext_reconcile_skipped` is left alone too, and its rows would
+  still count towards quarantining the same documents in the restored data. Step 3 below clears
+  both.
+
+### Order
+
+1. Stop the engine and restore (steps 1 and 2 of [Restoring](#restoring)). Keep direct writers
+   stopped until step 4 is done.
+2. Grant DML on `documents` to the writer roles again.
+3. If the dump has no `ext_reconcile_state` (the backup is older than the first start with the
+   feature on), run `DELETE FROM ext_reconcile_state` and `DELETE FROM ext_reconcile_skipped`. The
+   engine creates the cursor row again at 0. Otherwise leave both: the reconciler resumes from the
+   restored cursor and the restored failure counts.
+4. Run `DELETE FROM schema_state WHERE name = 'ext_capture'`, set `VITRAL_EXTERNAL_WRITES` and
+   start the engine (step 3 of Restoring). With no fingerprint the install runs in full, the
+   revokes included, and the capture is back. Writers can start again. If the backup was taken
+   with the feature off there is no such row, and the `DELETE` changes nothing.
+5. Only for a partial restore, or for raw writes made while the feature was off: announce each
+   table whose documents the restore replaced, if live queries read it, with
+   `POST /admin/external-write` and `"tenantId": "*"` (the route answers 409 until the feature is
+   on, so this comes after step 4):
+
+   ```sh
+   curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
+     -d '{"table":"orders","tenantId":"*"}' https://<deployment>/admin/external-write
+   ```
+
+   After a whole-database restore the engine has restarted, so clients read the restored data when
+   they reconnect, and the derived tables came back with the documents. The announcement is for
+   what a restore does not carry: a partial restore (`pg_restore --data-only`, `-t documents`),
+   above all with `--disable-triggers`, which stops the capture for that load, or rows written raw
+   while the feature was off before the backup was taken. It rebuilds the derived entries and
+   re-runs the subscribers of the table. See [Telling the engine about a change it did not
+   see](external-writes.md#telling-the-engine-about-a-change-it-did-not-see).
+
+### After a long stop
+
+The engine keeps commit records for 24 hours, and the reconciler walks them from its cursor to find
+what changed. If it has not completed a pass for 20 hours, it does not trust the cursor. It
+rebuilds the derived entries of every table that declares an index, a search or a vector, announces
+that once and moves the cursor to the newest commit. `ext_reconcile_gaps` counts it, and the log
+says so. This happens after an outage of the engine, after the feature was off for that long, and
+after a restore of a backup older than 20 hours when the dump holds `ext_reconcile_state`, because
+the time of the last pass comes back with it. (After step 3's `DELETE` the row comes back with the
+time of the restore, so there is no gap.) The cost is the size of those tables. Tables that declare none are not touched. The
+rebuild reads the current rows, so it does not need the commit records that were dropped. Raw
+writes made while the engine was down for less than that are still in the commit records and are
+handled at the next start. Rows written while the feature was off were never captured: announce
+them (see [Turn it off and on](external-writes.md#turn-it-off-and-on)).
+
