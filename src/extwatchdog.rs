@@ -28,12 +28,14 @@
 //! - The capture objects must be owned by a trusted role and closed to the others (the boot check,
 //!   `extwrites::ownership_problems`): the functions, the staging tables, `documents` and
 //!   `commits` owned by a trusted role; no `EXECUTE`, write (on a table or a column), `TRIGGER`,
-//!   sequence `UPDATE` or `pg_write_all_data` membership for anyone else (a role the engine is a
-//!   member of included), except `EXECUTE` on `vitral_ext_hint` for the roles the operator
-//!   granted it to, never `PUBLIC`; and the `SECURITY DEFINER` functions still pinned. A problem is
-//!   logged once with the statements that fix it, and the number of them is `ext_owner_problems`.
-//!   Never repaired: a reinstall cannot change an owner, and a role that is not the owner cannot
-//!   replace the objects. The engine keeps running.
+//!   `REFERENCES` or sequence `UPDATE` for anyone else (a role the engine is a member of included),
+//!   except `EXECUTE` on `vitral_ext_hint` for the roles the operator granted it to, never
+//!   `PUBLIC`; no other trigger on those tables that runs a function of an untrusted owner; and
+//!   the `SECURITY DEFINER` functions still pinned. A role that can connect and is a member of
+//!   `pg_write_all_data` or `pg_maintain` is counted too, though start-up only warns about it.
+//!   A problem is logged once with the statements that fix it, and the number of them is
+//!   `ext_owner_problems`. Never repaired: a reinstall cannot change an owner, and a role that is
+//!   not the owner cannot replace the objects. The engine keeps running.
 //!
 //! Writes made while a trigger was off were not recorded, so after a repair one global change is
 //! announced (a `('*', '*')` `ext-hint` commit, the one a `TRUNCATE` makes): subscribers re-run and

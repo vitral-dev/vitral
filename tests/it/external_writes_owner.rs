@@ -9,9 +9,9 @@ use sqlx::{Connection, PgConnection, PgPool};
 use vitral::extwrites::{Config, ensure, ownership_problems};
 use vitral::harness::TestServer;
 
-use super::external_writes::{Low, count, start};
+use super::external_writes::{Low, count, dir, start};
 
-const STAGE: &str = "vitral_ext_stage(jsonb, text[], boolean, text)";
+const STAGE: &str = "vitral_ext_stage(jsonb, text[], boolean)";
 const HINT: &str = "vitral_ext_hint(text, text, text[], boolean)";
 
 /// Runs `sql`. The running engine takes locks on these tables too, in its own order, so a change
@@ -200,13 +200,13 @@ async fn an_object_owned_by_another_role_refuses_the_start_and_is_named() {
     .await;
 
     let err = ensure(pool, &on).await.unwrap_err();
-    assert!(err.starts_with("external writes:") && err.contains("refusing to enable"), "{err}");
+    assert!(err.starts_with("external writes:") && err.contains("refusing to start"), "{err}");
     for want in [
-        format!("function \"{schema}\".vitral_ext_stage(") + "jsonb, text[], boolean, text) is owned by",
+        format!("function \"{schema}\".vitral_ext_stage(") + "jsonb, text[], boolean) is owned by",
         format!("table \"{schema}\".ext_pending is owned by \"{}\"", stranger.role),
         format!("table \"{schema}\".documents is owned by \"{}\"", stranger.role),
         format!("table \"{schema}\".commits is owned by \"{}\"", stranger.role),
-        format!("ALTER FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean, text) OWNER TO \"{engine}\""),
+        format!("ALTER FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) OWNER TO \"{engine}\""),
         format!("ALTER TABLE \"{schema}\".ext_pending OWNER TO \"{engine}\""),
         format!("ALTER TABLE \"{schema}\".documents OWNER TO \"{engine}\""),
     ] {
@@ -390,29 +390,46 @@ async fn an_extra_grant_is_reported_and_the_hint_grant_is_not() {
         ),
     )
     .await;
+    // What the install cannot undo is refused before it runs; `PUBLIC` is the install's to close.
     let err = ensure(pool, &on).await.unwrap_err();
     for want in [
-        format!("PUBLIC can EXECUTE function \"{schema}\".vitral_ext_stage("),
-        format!("REVOKE EXECUTE ON FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean, text) FROM PUBLIC"),
+        "nothing was installed or changed".to_string(),
         format!("{role} can EXECUTE function \"{schema}\".vitral_ext_flush()"),
         format!("{role} has INSERT, UPDATE on table \"{schema}\".ext_pending"),
         format!("REVOKE INSERT, UPDATE ON TABLE \"{schema}\".ext_pending FROM {role}"),
     ] {
         assert!(err.contains(&want), "missing {want:?} in: {err}");
     }
-    assert_eq!(problems(pool).await.len(), 3);
-
-    // PUBLIC on the hint function is not the operator's grant to a role.
-    exec(pool, &format!("GRANT EXECUTE ON FUNCTION {HINT} TO PUBLIC")).await;
-    assert_eq!(problems(pool).await.len(), 4);
-
+    assert!(!err.contains("PUBLIC can EXECUTE"), "{err}");
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 3, "{found:?}");
     exec(
         pool,
         &format!(
-            "REVOKE EXECUTE ON FUNCTION {STAGE} FROM PUBLIC; REVOKE EXECUTE ON FUNCTION {HINT} FROM PUBLIC; \
-             REVOKE INSERT, UPDATE ON ext_pending FROM {role}; \
+            "REVOKE INSERT, UPDATE ON ext_pending FROM {role}; \
              REVOKE EXECUTE ON FUNCTION vitral_ext_flush() FROM {role}"
         ),
+    )
+    .await;
+    // Nothing is left for the install to do (the fingerprint is the right one), so it does not run
+    // and `PUBLIC` is found after it.
+    let err = ensure(pool, &on).await.unwrap_err();
+    for want in [
+        "capture triggers stay installed".to_string(),
+        format!("PUBLIC can EXECUTE function \"{schema}\".vitral_ext_stage("),
+        format!("REVOKE EXECUTE ON FUNCTION \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC"),
+    ] {
+        assert!(err.contains(&want), "missing {want:?} in: {err}");
+    }
+    assert_eq!(problems(pool).await.len(), 1);
+
+    // PUBLIC on the hint function is not the operator's grant to a role.
+    exec(pool, &format!("GRANT EXECUTE ON FUNCTION {HINT} TO PUBLIC")).await;
+    assert_eq!(problems(pool).await.len(), 2);
+
+    exec(
+        pool,
+        &format!("REVOKE EXECUTE ON FUNCTION {STAGE} FROM PUBLIC; REVOKE EXECUTE ON FUNCTION {HINT} FROM PUBLIC"),
     )
     .await;
     ensure(pool, &on).await.unwrap();
@@ -618,8 +635,11 @@ async fn a_restore_without_privileges_is_refused_until_the_fingerprint_is_remove
     );
 
     let err = ensure(pool, &on).await.unwrap_err();
-    assert!(err.contains("refusing to enable") && err.contains("PUBLIC can EXECUTE function"), "{err}");
-    assert_eq!(problems(pool).await.len(), 12, "every capture function");
+    assert!(err.contains("refusing to start") && err.contains("PUBLIC can EXECUTE function"), "{err}");
+    // The fingerprint was the right one, so the install did not run: the triggers were there
+    // already, and the message says so.
+    assert!(err.contains("capture triggers stay installed"), "{err}");
+    assert_eq!(problems(pool).await.len(), 13, "every capture function");
 
     exec(pool, "DELETE FROM schema_state WHERE name = 'ext_capture'").await;
     ensure(pool, &on).await.unwrap();
@@ -674,7 +694,7 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
     for want in [
         format!("function \"{schema}\".vitral_ext_flush() must be SECURITY DEFINER"),
         "it is SECURITY INVOKER".to_string(),
-        format!("function \"{schema}\".vitral_ext_stage(jsonb, text[], boolean, text) must be SECURITY DEFINER"),
+        format!("function \"{schema}\".vitral_ext_stage(jsonb, text[], boolean) must be SECURITY DEFINER"),
         "search_path = public".to_string(),
         format!("ALTER FUNCTION \"{schema}\".vitral_ext_flush() SECURITY DEFINER SET search_path = pg_catalog, \"{schema}\", pg_temp"),
     ] {
@@ -696,10 +716,11 @@ async fn a_function_that_is_not_security_definer_or_lost_its_search_path_is_repo
     server.shutdown().await;
 }
 
-/// A role that does not own what the install replaces gets Postgres's `must be owner of ...`
-/// (SQLSTATE 42501); the start-up error also says who owns it and what to run.
+/// A role that does not own what the install would replace is told so before the install runs: who
+/// owns it and what to run, not Postgres's `must be owner of ...` (SQLSTATE 42501), which the role
+/// would get from the same install.
 #[tokio::test]
-async fn an_install_denied_by_a_foreign_owner_says_who_owns_what() {
+async fn an_install_that_a_foreign_owner_would_deny_says_who_owns_what_before_it_runs() {
     let server = start("orders").await;
     let pool = server.pool();
     let schema = server.schema().to_string();
@@ -721,12 +742,15 @@ async fn an_install_denied_by_a_foreign_owner_says_who_owns_what() {
         .await
         .unwrap_err();
     for want in [
-        "must be owner of function vitral_tenant_key".to_string(),
+        "refusing to start".to_string(),
+        "nothing was installed or changed".to_string(),
         format!("function \"{schema}\".vitral_tenant_key(text) is owned by \"{other}\""),
         format!("ALTER FUNCTION \"{schema}\".vitral_tenant_key(text) OWNER TO \"{eng}\""),
     ] {
         assert!(err.contains(&want), "missing {want:?} in: {err}");
     }
+    assert!(!err.contains("must be owner of"), "{err}");
+    // What Postgres itself says to this role.
     let url = std::env::var("DATABASE_URL").unwrap();
     let mut conn = PgConnection::connect_with(
         &vitral::db::options_for(&url, &schema).unwrap().username(&eng).password("np"),
@@ -826,5 +850,225 @@ async fn an_accepted_owner_the_engine_cannot_act_as_is_named_when_an_install_is_
         "{err}"
     );
     as_eng.close().await;
+    server.shutdown().await;
+}
+
+async fn start_off() -> TestServer {
+    TestServer::start_ext(&dir(), Config::off()).await.unwrap()
+}
+
+/// What the install owns and what it created, counted in the engine's schema.
+async fn installed(pool: &PgPool) -> (i64, i64, bool) {
+    let triggers = count(
+        pool,
+        "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+         WHERE t.tgname LIKE 'vitral\\_ext\\_%' AND c.relnamespace = current_schema()::regnamespace",
+    )
+    .await;
+    let functions = count(
+        pool,
+        "SELECT count(*) FROM pg_proc WHERE proname LIKE 'vitral\\_%' \
+         AND pronamespace = current_schema()::regnamespace",
+    )
+    .await;
+    let tables: bool = sqlx::query_scalar("SELECT to_regclass('ext_pending') IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (triggers, functions, tables)
+}
+
+/// What the install cannot change (an owner it would have to replace, a privilege somebody else
+/// holds on `documents`) is found before it runs: the refused start has put no trigger on
+/// `documents`, so writers do not pay for a capture that no engine drains.
+#[tokio::test]
+async fn a_start_refused_for_an_owner_has_installed_nothing() {
+    let server = start_off().await;
+    let pool = server.pool();
+    let on = Config::parse("orders").unwrap();
+    let mut roles = Roles::default();
+    let stranger = roles.low(&server, "stranger", false, false).await;
+    assert_eq!(installed(pool).await, (0, 0, false));
+    exec(pool, &format!("ALTER TABLE documents OWNER TO \"{}\"", stranger.role)).await;
+
+    let err = ensure(pool, &on).await.unwrap_err();
+    assert!(
+        err.contains("refusing to start") && err.contains("nothing was installed or changed"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("table \"{}\".documents is owned by \"{}\"", server.schema(), stranger.role)),
+        "{err}"
+    );
+    assert_eq!(installed(pool).await, (0, 0, false), "no trigger, function or staging table");
+
+    fix(pool, &problems(pool).await).await;
+    ensure(pool, &on).await.unwrap();
+    assert_eq!(installed(pool).await, (5, 13, true));
+    server.shutdown().await;
+}
+
+/// `ALTER DEFAULT PRIVILEGES` grants on every new object. The install removes what it finds on the
+/// staging tables, their sequences and the functions it created, so such a role is no cause for a
+/// refusal at the first start; what exists already keeps its grants (the hint function's, a monitor's
+/// `SELECT` on a staging table).
+#[tokio::test]
+async fn default_privileges_on_what_the_install_creates_are_removed_and_other_grants_stay() {
+    let server = start_off().await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let on = Config::parse("orders").unwrap();
+    let mut roles = Roles::default();
+    let app = roles.low(&server, "defaults", true, false).await;
+    let role = format!("\"{}\"", app.role);
+    exec(
+        pool,
+        &format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{schema}\" GRANT ALL ON TABLES TO {role}; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA \"{schema}\" GRANT ALL ON SEQUENCES TO {role}; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA \"{schema}\" GRANT EXECUTE ON FUNCTIONS TO {role}"
+        ),
+    )
+    .await;
+
+    ensure(pool, &on).await.unwrap();
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    for (what, sql) in [
+        ("a staging table", format!("SELECT has_table_privilege('{}', 'ext_pending', 'INSERT')", app.role)),
+        ("another", format!("SELECT has_table_privilege('{}', 'ext_mark', 'SELECT')", app.role)),
+        ("a sequence", format!("SELECT has_sequence_privilege('{}', 'ext_pending_seq_seq', 'UPDATE')", app.role)),
+        ("a function", format!("SELECT has_function_privilege('{}', '{STAGE}', 'EXECUTE')", app.role)),
+        ("the hint function", format!("SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')", app.role)),
+    ] {
+        assert!(!has_privilege(pool, &sql).await, "{what} kept the default privileges");
+    }
+
+    // Grants made on purpose stay when an install replaces the functions.
+    exec(
+        pool,
+        &format!("GRANT SELECT ON ext_pending TO {role}; GRANT EXECUTE ON FUNCTION {HINT} TO {role}"),
+    )
+    .await;
+    ensure(pool, &Config::parse("orders,notes").unwrap()).await.unwrap();
+    assert!(has_privilege(pool, &format!("SELECT has_table_privilege('{}', 'ext_pending', 'SELECT')", app.role)).await);
+    assert!(has_privilege(pool, &format!("SELECT has_function_privilege('{}', '{HINT}', 'EXECUTE')", app.role)).await);
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    server.shutdown().await;
+}
+
+/// A superuser can do anything, so a grant to one is no grant and, for an engine that is a superuser
+/// itself, a superuser may own an object. An engine that is not one refuses an owner it cannot act
+/// as, a superuser included.
+#[tokio::test]
+async fn superusers_are_accepted_as_grantees_and_for_a_superuser_engine_as_owners() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let on = Config::parse("orders").unwrap();
+    let mut roles = Roles::default();
+    let root = format!("ext_root_{schema}");
+    exec(pool, &format!("CREATE ROLE \"{root}\" NOLOGIN SUPERUSER")).await;
+    roles.0.push(root.clone());
+    let give = format!(
+        "GRANT INSERT, TRIGGER ON ext_pending TO \"{root}\"; \
+         GRANT EXECUTE ON FUNCTION {STAGE} TO \"{root}\"; \
+         ALTER FUNCTION vitral_ext_slim(jsonb) OWNER TO \"{root}\"; \
+         ALTER TABLE commits OWNER TO \"{root}\""
+    );
+
+    // The test role is a superuser: another superuser's objects and grants are nothing to it.
+    exec(pool, &give).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    ensure(pool, &on).await.unwrap();
+
+    // An engine role that is not a superuser: the grants are still nothing, the owner is a stranger.
+    let (_, as_eng) = engine_role(&server, &mut roles).await;
+    exec(pool, &give).await;
+    let found = problems(&as_eng).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().any(|p| p.contains("vitral_ext_slim") && p.contains(&format!("owned by \"{root}\""))), "{found:?}");
+    assert!(found.iter().any(|p| p.contains("commits") && p.contains(&format!("owned by \"{root}\""))), "{found:?}");
+    assert!(found.iter().all(|p| !p.contains("EXECUTE") && !p.contains("INSERT")), "{found:?}");
+    as_eng.close().await;
+    server.shutdown().await;
+}
+
+/// A trigger that is not the capture's, on `documents` or a table that inherits from it, runs as
+/// whoever writes next: its function must belong to a role this one trusts (or a superuser).
+#[tokio::test]
+async fn a_trigger_whose_function_belongs_to_a_stranger_is_reported() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let schema = server.schema().to_string();
+    let on = Config::parse("orders").unwrap();
+    let engine = me(pool).await;
+    let mut roles = Roles::default();
+    let stranger = roles.low(&server, "stranger", false, false).await;
+    exec(
+        pool,
+        "CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; END $f$; \
+         CREATE TRIGGER audit AFTER INSERT ON documents FOR EACH STATEMENT EXECUTE FUNCTION audit()",
+    )
+    .await;
+    // The engine's own audit trigger is fine.
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    ensure(pool, &on).await.unwrap();
+
+    exec(pool, &format!("ALTER FUNCTION audit() OWNER TO \"{}\"", stranger.role)).await;
+    let err = ensure(pool, &on).await.unwrap_err();
+    for want in [
+        "refusing to start".to_string(),
+        format!("trigger \"audit\" on table \"{schema}\".documents runs function \"{schema}\".audit()"),
+        format!("owned by \"{}\"", stranger.role),
+        format!("DROP TRIGGER \"audit\" ON \"{schema}\".documents"),
+        format!("ALTER FUNCTION \"{schema}\".audit() OWNER TO \"{engine}\""),
+    ] {
+        assert!(err.contains(&want), "missing {want:?} in: {err}");
+    }
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "the capture's own triggers are not reported: {found:?}");
+    fix(pool, &found).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+
+    // A table that inherits from `documents` has its own owner and its own triggers.
+    exec(
+        pool,
+        &format!(
+            "CREATE TABLE documents_part () INHERITS (documents); \
+             ALTER TABLE documents_part OWNER TO \"{r}\"",
+            r = stranger.role
+        ),
+    )
+    .await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains(&format!("table \"{schema}\".documents_part is owned by \"{}\"", stranger.role)),
+        "{found:?}"
+    );
+    fix(pool, &found).await;
+    exec(pool, &format!("GRANT TRIGGER ON documents_part TO \"{}\"", stranger.role)).await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains(&format!("\"{}\" has TRIGGER on table \"{schema}\".documents_part", stranger.role)), "{found:?}");
+    fix(pool, &found).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
+    exec(pool, "DROP TABLE documents_part").await;
+    server.shutdown().await;
+}
+
+/// `REFERENCES` on a staging table lets a foreign key point at it, and the flush's deletes then fail.
+#[tokio::test]
+async fn references_on_a_staging_table_is_reported() {
+    let server = start("orders").await;
+    let pool = server.pool();
+    let mut roles = Roles::default();
+    let fk = roles.low(&server, "fk", true, false).await;
+    exec(pool, &format!("GRANT REFERENCES ON ext_pending TO \"{}\"", fk.role)).await;
+    let found = problems(pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("has REFERENCES on table"), "{found:?}");
+    fix(pool, &found).await;
+    assert_eq!(problems(pool).await, Vec::<String>::new());
     server.shutdown().await;
 }

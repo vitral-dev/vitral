@@ -98,9 +98,14 @@ holds only these notes: the code is in the engine.
   (PUBLIC or a role) or write privilege is named with its `REVOKE`; the grant of `vitral_ext_hint`
   to a role passes and survives a reinstall; a `SECURITY INVOKER` function or another
   `search_path` is named; the schema's owner, its members, a role the engine belongs to and a
-  schema owned by `pg_database_owner` pass; an install denied by a foreign owner says who owns
-  what (`must be owner of function ...`, SQLSTATE `42501`); the watchdog counts the problems in
-  `ext_owner_problems` and neither reinstalls nor stops.
+  schema owned by `pg_database_owner` pass; a stranger's owner is named before the install runs
+  (a refused first start installs nothing), and an owner the check accepts but the engine cannot act
+  as says who owns what when Postgres denies the install (`must be owner of function ...`,
+  SQLSTATE `42501`); default privileges on a fresh install are removed and a grant made on purpose
+  survives an upgrade; a trigger of a stranger's function on `documents` or a table that inherits
+  from it is named; a member of `pg_write_all_data` only warns, and counts only when it can
+  connect; the watchdog counts the problems in `ext_owner_problems` and neither reinstalls nor
+  stops.
 - `vitral_tenant_key` equals `mutate::tenant_key` on 800+ strings (multi-byte, 64+ bytes, keys of
   both signs). SQL-built `changed` decodes with `db::changes_from` and equals `anno::slim` on the
   test document.
@@ -211,13 +216,19 @@ tick plus the re-run.
    fingerprint while the engine runs and reinstalls the capture when they are broken, with the
    `ext_capture_broken` alert. Ownership is checked as well (**done**): start-up, with the feature
    on, and the watchdog, at every round, read the catalogs and check that the capture functions,
-   the staging tables and `documents` belong to a trusted role (the engine's role, a role it
-   belongs to, the schema's owner or its members), that nobody else may call the functions (but
-   `vitral_ext_hint` for the roles it was granted to) or write the staging tables, and that the
-   functions that run as their owner are still `SECURITY DEFINER` with the pinned `search_path`.
-   Start-up refuses, naming the object, its owner and the statement to run, also when the
-   fingerprint matches and no DDL runs; the watchdog logs it, counts it in the `ext_owner_problems`
-   gauge (the `ext_owner_problems` alert) and does not reinstall. The install cannot replace
+   the staging tables, `documents` and `commits` belong to a trusted role (the engine's role, a
+   role it belongs to whose members are all trusted, the schema's owner or its members; any
+   superuser, for an engine that is one), that nobody else may call the functions (but
+   `vitral_ext_hint` for the roles it was granted to) or write the staging tables, that no other
+   trigger on those tables runs a function of an untrusted owner, and that the functions that run
+   as their owner are still `SECURITY DEFINER` with the pinned `search_path`. A member of
+   `pg_write_all_data` or `pg_maintain` that can connect is warned about at start-up and counted by
+   the watchdog, never refused. Start-up refuses, naming the object, its owner and the statement
+   to run, before the install for what the install cannot change and after it for the rest, also
+   when the fingerprint matches and no DDL runs; the watchdog logs it, counts it in the
+   `ext_owner_problems` gauge (the `ext_owner_problems` alert) and does not reinstall. The install
+   removes the privileges that default privileges give the staging tables, sequences and functions
+   it creates. The install cannot replace
    objects owned by another role: a repair or install that needs DDL fails with SQLSTATE `42501`
    (`must be owner of function ...`), and the error now says who owns what. With the feature off,
    the engine logs a warning and starts, and the leftover triggers keep capturing until dropped.

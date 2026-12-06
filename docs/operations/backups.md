@@ -266,12 +266,17 @@ role in `DATABASE_URL`:
   After a restore by another role, once the engine's role has access again, it refuses to start and
   lists each `vitral_*` function, each staging table, `documents` and `commits` that the other role
   owns, with the statement to run, for example `ALTER FUNCTION "public".vitral_ext_stage(jsonb,
-  text[], boolean, text) OWNER TO "vitral"` or `ALTER TABLE "public".documents OWNER TO "vitral"`.
-  Run them as the restoring role or a superuser, and start again. An owner that is the schema's
+  text[], boolean) OWNER TO "vitral"` or `ALTER TABLE "public".documents OWNER TO "vitral"`. It
+  does this before it installs anything, so the refused start has changed nothing. Run the
+  statements as the restoring role or a superuser, and start again. An owner that is the schema's
   owner (or a member of it) is accepted, but if the engine's role is not that owner or a member of
   it, the engine can no longer replace or repair those objects: it starts with a warning, and a
   later install with other settings, an upgrade or a watchdog repair fails with `must be owner`
-  until you change the owner to the engine's role (see
+  until you change the owner to the engine's role. That is the case for `public` on PostgreSQL 14
+  and older (owned by `postgres`) and for a database owned by the superuser that restored it. On
+  PostgreSQL 15+ with the usual `CREATE DATABASE app OWNER app`, `public` belongs to
+  `pg_database_owner`, so the trusted roles are `app` and its members: a superuser that restored
+  with `--no-owner` is in neither set, and the start is refused (see
   [Privileges](external-writes.md#turn-it-on)). While the engine runs, the
   [watchdog](external-writes.md#the-watchdog) reports the same problems and does not reinstall.
 - **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
