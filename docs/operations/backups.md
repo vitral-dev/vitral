@@ -237,40 +237,48 @@ role in `DATABASE_URL`:
 
 - **They are replaced.** Every object in the dump is dropped and created again. An object that
   exists in your database but not in the dump stays. So if the backup was taken with the feature
-  off, the `vitral_*` functions, the staging tables and `ext_reconcile_state` of the live database
-  survive the restore, while the triggers go with `documents` (the table is dropped and created
-  again).
+  off, the `vitral_*` functions and the trigger on `ext_mark` of the live database survive the
+  restore, while the four triggers on `documents` go with the table (it is dropped and created
+  again). The staging tables and `ext_reconcile_state` survive too when the backup is older than the
+  first start with the feature on; a backup taken after that has them (turning the feature off
+  leaves them in place), and they are replaced.
 - **Ownership.** `--no-owner` makes the role that runs `pg_restore` the owner of everything it
   creates, `documents` included. With `vitral backup restore` that is the engine's role, which is
-  what the install needs. If another role restores (a superuser, with `pg_restore --no-owner`), the
-  objects are owned by it and the engine cannot replace the functions: with the feature on the
-  engine refuses to start, and with it off it logs a warning, starts, and leaves the triggers
-  capturing. Run the restore as the engine's role, or add `--role=<engine role>`, or change the
-  owners afterwards.
-- **Privileges.** `--no-privileges` skips the grants and revokes of the dump, so the `REVOKE
-  EXECUTE ... FROM PUBLIC` the install put on the `vitral_*` functions is lost (see
-  [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup, and
-  at the next start the engine runs no DDL when the fingerprint matches its settings and all five
-  triggers are present and `ENABLE ALWAYS`. It does not put the revokes back.
+  what the install needs. If another role restores (a superuser, with `pg_restore --no-owner
+  --no-privileges`), that role owns every restored object and, because of `--no-privileges`, the
+  engine's role has no access to them, so the engine cannot run. Run the restore as the engine's
+  role, add `--role=<engine role>`, or change the owners afterwards.
+- **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
+  `documents` that your writer roles hold are lost, so every direct writer fails with `permission
+  denied` until you grant them again (step 2 below). The `REVOKE EXECUTE ... FROM PUBLIC` the
+  install put on the `vitral_*` functions is lost too (see
+  [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup,
+  and at the next start the engine runs no DDL when the fingerprint matches its settings and all
+  five triggers are present and `ENABLE ALWAYS`. It does not put the revokes back.
 - **The cursor.** `ext_reconcile_state` comes back as it was at the backup. If the dump has none
   (the backup is older than the first start with the feature on) the live table is left alone, and
   its cursor can be higher than the restored commit numbers: the reconciler reads only commits
-  numbered after the cursor, so it would skip new external commits until the numbers pass it. Run
-  `DELETE FROM ext_reconcile_state` before you start the engine; it creates the row again at 0.
+  numbered after the cursor, so it would skip new external commits until the numbers pass it. Step
+  3 below clears it.
 
 ### Order
 
-1. Stop the engine and restore, as in [Restoring](#restoring).
-2. If the dump had the capture objects, start the engine once **without** `VITRAL_EXTERNAL_WRITES`.
+1. Stop the engine and restore, as in [Restoring](#restoring). Keep direct writers stopped until
+   step 5 is done: while the engine runs without the feature (step 4), nothing is captured.
+2. Grant DML on `documents` to the writer roles again.
+3. If the dump has no `ext_reconcile_state` (the backup is older than the first start with the
+   feature on), run `DELETE FROM ext_reconcile_state`. The engine creates the row again at 0.
+   Otherwise leave it: the reconciler resumes from the restored cursor.
+4. If the dump had the capture objects, start the engine once **without** `VITRAL_EXTERNAL_WRITES`.
    It drops the restored triggers and functions and the fingerprint row (the engine's role owns
    them after step 1), so the next start installs from scratch with the revokes. If the backup was
    taken with the feature off, skip this step: there is no fingerprint, and the first start with
    the feature on installs.
-3. Set `VITRAL_EXTERNAL_WRITES` and start the engine. The install runs, and the reconciler resumes
-   from the restored cursor.
-4. Announce each table whose documents the restore replaced, if live queries read it, with
+5. Set `VITRAL_EXTERNAL_WRITES` and start the engine. The install runs and the capture is back.
+   Writers can start again.
+6. Announce each table whose documents the restore replaced, if live queries read it, with
    `POST /admin/external-write` and `"tenantId": "*"` (the route answers 409 until the feature is
-   on, so this comes after step 3):
+   on, so this comes after step 5):
 
    ```sh
    curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
@@ -295,6 +303,7 @@ says so. This happens after an outage of the engine, after the feature was off f
 after a restore of a backup older than 20 hours, because the time of the last pass comes back with
 the dump. The cost is the size of those tables. Tables that declare none are not touched. The
 rebuild reads the current rows, so it does not need the commit records that were dropped. Raw
-writes made during a shorter stop are still in the commit records and are handled at the next
-start.
+writes made while the engine was down for less than that are still in the commit records and are
+handled at the next start. Rows written while the feature was off were never captured: announce
+them (see [Turn it off and on](external-writes.md#turn-it-off-and-on)).
 

@@ -110,7 +110,8 @@ late](#table-wide-changes-arrive-late)). Re-runs always execute under the subscr
 rules; the change itself is never sent to a client.
 
 The engine's own writes are not captured again: its sessions carry `application_name`
-`vitral-engine` (set when the feature is on) and the trigger returns at once, and as a second
+`vitral-engine` (set when the feature is on) and the trigger returns at once for any name that
+starts with `vitral-engine`, and as a second
 layer the COMMIT-time step discards what it staged if the same transaction already wrote an engine
 commit. (A session that merely uses that application name hides its writes; it is a convention,
 not a security boundary.)
@@ -371,10 +372,11 @@ For anyone who writes to `documents` directly. Each line links to the text above
   makes the change table-wide ([What the writer must know](#what-the-writer-must-know)).
 - Ask for DML on `documents` and nothing else. The staging tables and the `vitral_*` functions are
   not for writers ([Privileges](#turn-it-on)).
-- Expect COMMIT to wait or fail on `lock_timeout`, `deadlock detected` or `40001`, and retry the
-  whole transaction ([What the writer must know](#what-the-writer-must-know)).
+- Expect COMMIT to wait or fail on `lock_timeout`, `deadlock detected`, `statement_timeout` or
+  `40001`, and retry the whole transaction ([What the writer must know](#what-the-writer-must-know)).
 - Write the captured tables last in a transaction that has deferred constraints. Do not use `SET
-  CONSTRAINTS ALL IMMEDIATE` or `PREPARE TRANSACTION` on them.
+  CONSTRAINTS ALL IMMEDIATE` or `PREPARE TRANSACTION` on them ([What the writer must
+  know](#what-the-writer-must-know)).
 - Keep statements and transactions small. Over the row caps a change turns coarse, and the rebuild
   of derived data then costs as much as the table ([What is captured](#what-is-captured),
   [Indexes, search and vectors](#indexes-search-and-vectors)).
@@ -387,7 +389,8 @@ For anyone who writes to `documents` directly. Each line links to the text above
 - An index, search or vector read can show one result from stale entries just after your commit.
   A vector the engine would refuse gets no `vectors` row ([Indexes, search and
   vectors](#indexes-search-and-vectors)).
-- Do not use `vitral-engine` as your `application_name`: the capture skips those sessions.
+- Do not use an `application_name` that starts with `vitral-engine`: the capture skips those
+  sessions ([What is captured](#what-is-captured)).
 
 ## Runbook
 
@@ -403,8 +406,8 @@ curl -sS -H "Authorization: Bearer $VITRAL_METRICS_TOKEN" https://<deployment>/m
 ```
 
 The `ext_*` counters are in `counters`; `ext_reconcile_lag` is a histogram at the top level. They
-are counted from process start, and `POST /metrics` resets them. There are no gauges: the state
-that outlives a restart is in the tables below.
+are counted from process start, and `POST /metrics` resets them. There are no `ext_*` gauges: the
+state that outlives a restart is in the tables below.
 
 | metric | what it counts | what is normal |
 |---|---|---|
@@ -413,7 +416,7 @@ that outlives a restart is in the tables below.
 | `ext_reconcile_batches` | batches committed (up to 100 documents each) | Grows with the line above. |
 | `ext_reconcile_resyncs` | table-level rebuilds (a coarse or global change, a hint over a table or tenant, or a gap) | Grows with coarse changes. Each one costs as much as the table. |
 | `ext_reconcile_errors` | passes that failed and were retried after two seconds | Flat. If it grows, read the log (lines start with `vitral: external writes reconcile:`). |
-| `ext_reconcile_invalid_docs` | documents whose entries had to be cleared (an invalid vector, text too long) | Flat. Each one is logged with its table and id. |
+| `ext_reconcile_invalid_docs` | documents the engine would refuse (an invalid vector, text too long): the vector or the entries had to be removed | Flat. Each one is logged with its table and id. |
 | `ext_reconcile_quarantined` | documents set aside after repeated failures, since this process started | `0`. See [Find quarantined documents](#find-quarantined-documents). |
 | `ext_reconcile_gaps` | times the reconciler rebuilt everything because it had been away over 20 hours | `0`, except after a long stop. |
 | `ext_wide_commits` | table-wide and global changes (raw writes and `table` hints) | Low. See the alert below. |
@@ -423,13 +426,21 @@ Two checks in Postgres, in the engine's schema:
 
 ```sql
 -- the capture is armed: five rows, all with tgenabled = 'A'
-SELECT tgname, tgenabled FROM pg_trigger WHERE tgname LIKE 'vitral_ext_%' AND NOT tgisinternal;
--- the reconciler is alive: scanned_at is refreshed at least once a minute while it works
+SELECT t.tgname, t.tgenabled
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema() AND t.tgname LIKE 'vitral\_ext\_%' AND NOT t.tgisinternal;
+-- how far the reconciler got, and when it last finished a pass
 SELECT cursor, scanned_at FROM ext_reconcile_state;
 ```
 
-If `scanned_at` is more than a few minutes old while the engine is running with the feature on, the
-reconciler is not working: look for `vitral: external writes reconcile:` lines in the log.
+`scanned_at` is refreshed once a minute while the reconciler is idle, and otherwise at the end of a
+pass. A pass that rebuilds a big table (a gap rebuild included) can take many minutes without
+touching it, so an old `scanned_at` alone is not proof that the reconciler is stuck. If it is more
+than a few minutes old while the engine is running with the feature on, check that
+`ext_reconcile_batches` and `ext_reconciled_docs` are still growing; if they are not either, look
+for `vitral: external writes reconcile:` lines in the log.
 
 ### Alerts
 
@@ -471,7 +482,7 @@ a sync that works removes the row from the table. To make the reconciler forget 
 its row. Its derived entries are left as they were while it is quarantined.
 
 A document with an invalid vector or a value the database refuses is not quarantined. It is counted
-in `ext_reconcile_invalid_docs` and logged, and has no table.
+in `ext_reconcile_invalid_docs` and logged, and gets no row in `ext_reconcile_skipped`.
 
 ### Turn it off and on
 
