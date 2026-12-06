@@ -288,6 +288,28 @@ pub fn default_rules() -> Vec<Rule> {
             "changes/min",
             "table-wide changes made directly in Postgres per minute (docs/operations/external-writes.md)",
         ),
+        rule(
+            "ext_capture_broken",
+            Critical,
+            0.0,
+            0.0,
+            900.0,
+            0.0,
+            Above,
+            "events",
+            "the capture of writes made directly in Postgres was broken or could not be checked (docs/operations/external-writes.md)",
+        ),
+        rule(
+            "ext_schema_exposed",
+            Critical,
+            0.0,
+            0.0,
+            60.0,
+            0.0,
+            Above,
+            "roles",
+            "roles that can CREATE in the engine's schema (docs/operations/external-writes.md)",
+        ),
     ]
 }
 
@@ -315,6 +337,10 @@ pub struct Sample {
     pub crons_failed: u64,
     /// External table-wide and global changes the drain saw (`ext_wide_commits`).
     pub ext_wide: u64,
+    /// Watchdog repairs plus failures (`ext_watchdog_repairs`, `ext_watchdog_failures`), and the
+    /// roles that can CREATE in the schema now (`ext_schema_create_exposed`).
+    pub ext_broken: u64,
+    pub ext_exposed: u64,
     pub cron_overdue_secs: Option<f64>,
     pub db_bytes: Option<f64>,
     pub disk_free: Option<f64>,
@@ -558,6 +584,14 @@ impl Evaluator {
             let d = now.ext_wide.saturating_sub(prev.ext_wide) as f64;
             obs.push(("ext_wide_flood", g(), Some(d / dt * 60.0), 0.0, true));
         }
+        obs.push((
+            "ext_capture_broken",
+            g(),
+            Some(now.ext_broken.saturating_sub(prev.ext_broken) as f64),
+            0.0,
+            true,
+        ));
+        obs.push(("ext_schema_exposed", g(), Some(now.ext_exposed as f64), 0.0, true));
         obs.push((
             "cron_stalled",
             g(),
@@ -1222,6 +1256,9 @@ impl Probe {
             jobs_failed: metrics::counter(Counter::JobFailed),
             crons_failed: metrics::counter(Counter::CronFailed),
             ext_wide: metrics::counter(Counter::ExtWideCommits),
+            ext_broken: metrics::counter(Counter::ExtWatchdogRepairs)
+                + metrics::counter(Counter::ExtWatchdogFailures),
+            ext_exposed: metrics::counter(Counter::ExtSchemaCreateExposed),
             // With no worker in this process the crons are not its own: another process runs them.
             cron_overdue_secs: if self.worker {
                 db.map(|r| r.2.unwrap_or(0.0))
@@ -1633,6 +1670,43 @@ mod tests {
             }
         }
         assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn a_repair_or_a_failure_of_the_capture_fires_at_once_and_stays_a_while() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        e.eval(base(0.0));
+        assert!(firing(&e.eval(Sample { ext_broken: 0, ..base(15.0) }), "ext_capture_broken").is_none());
+        let ev = e.eval(Sample { ext_broken: 1, ..base(30.0) });
+        let f = firing(&ev, "ext_capture_broken").expect("fires on the first event");
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(f.value, 1.0);
+        // Nothing new for a while: still firing until the clear time (900 s) has passed.
+        assert!(e.eval(Sample { ext_broken: 1, ..base(45.0) }).is_empty());
+        assert_eq!(e.firing(800.0).len(), 1);
+        let mut resolved = false;
+        for i in 4..80 {
+            let ev = e.eval(Sample { ext_broken: 1, ..base(i as f64 * 15.0) });
+            resolved |= ev.iter().any(|x| x.rule == "ext_capture_broken" && x.status == "resolved");
+        }
+        assert!(resolved);
+    }
+
+    #[test]
+    fn a_role_that_can_create_in_the_schema_fires_while_there_is_one() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        e.eval(base(0.0));
+        let ev = e.eval(Sample { ext_exposed: 2, ..base(15.0) });
+        let f = firing(&ev, "ext_schema_exposed").expect("fires");
+        assert_eq!((f.severity, f.value), (Severity::Critical, 2.0));
+        let mut resolved = None;
+        for i in 2..10 {
+            let ev = e.eval(Sample { ext_exposed: 0, ..base(i as f64 * 15.0) });
+            if ev.iter().any(|x| x.rule == "ext_schema_exposed" && x.status == "resolved") {
+                resolved.get_or_insert(i);
+            }
+        }
+        assert_eq!(resolved, Some(6), "60 s after the last holder is gone");
     }
 
     #[test]

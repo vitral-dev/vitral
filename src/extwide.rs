@@ -59,6 +59,8 @@ pub struct Split {
     pub now: Vec<(i64, Vec<Change>)>,
     /// Wakes to arm: the scope and how long to wait.
     pub timers: Vec<(String, Duration)>,
+    /// External commits in the batch (raw writes and admin announcements).
+    pub external: u64,
     /// Table-wide changes seen in the batch.
     pub wide: u64,
     /// Of those, the ones held for a later wake.
@@ -81,6 +83,7 @@ impl WideGate {
                 out.now.push((num, changes));
                 continue;
             }
+            out.external += 1;
             let mut keep = Vec::with_capacity(changes.len());
             for change in changes {
                 if !anno::is_table_wide(&change) {

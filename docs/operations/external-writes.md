@@ -68,11 +68,15 @@ checks the schema's privileges and **refuses to start** if `PUBLIC` or another r
 naming the holders; an existing install is left in place. Run `REVOKE CREATE ON SCHEMA <schema>
 FROM PUBLIC` (and from those roles). A new PostgreSQL 15+ cluster does not grant `PUBLIC` `CREATE`
 on `public`, but a cluster upgraded from PostgreSQL 14 or older keeps it: revoke it before enabling.
-Two limits of that check: it runs **at start-up only**, so a `GRANT CREATE` made while the engine is
-running is not seen until the next start (and while a refused start waits for the revoke, the kept
-install's functions are still exposed); and the schema's owner is trusted **together with the
-members of the owner role** (on PostgreSQL 15+ the owner of `public` is `pg_database_owner`, whose
-member is the database owner), because they can create objects there anyway.
+Two limits of that check. A `GRANT CREATE` made while the engine is running does not stop it: the
+[watchdog](#the-watchdog) repeats the check every `VITRAL_EXT_WATCHDOG_SECS` and **reports** the
+holders (an error in the log, `ext_schema_create_exposed` in `/metrics`, the `ext_schema_exposed`
+[alert](alerts.md)), but it does not change privileges; revoking is up to you, and until you do the
+functions are exposed (and so are the kept install's, while a refused start waits for the revoke).
+With the checks off (`VITRAL_EXT_WATCHDOG_SECS=0`) such a grant is not seen until the next start.
+And the schema's owner is trusted **together with the members of the owner role** (on PostgreSQL 15+
+the owner of `public` is `pg_database_owner`, whose member is the database owner), because they can
+create objects there anyway.
 
 Turn it off by unsetting the variable (or `off`): the next start drops the triggers and functions.
 The staging tables, the two `commits` columns and the `ext_reconcile_state` table stay. Turning it
@@ -254,12 +258,62 @@ counts, and the one delivered when the wake fires is not counted again. With the
 at 0. The `ext_wide_flood` [alert](alerts.md) warns when more than 30 arrive per minute for two
 minutes.
 
+## The watchdog
+
+The install is checked at start-up, but the objects can change while the engine runs: someone runs
+`ALTER TABLE documents DISABLE TRIGGER ...`, a superuser drops a trigger, a migration recreates
+`documents`. Every `VITRAL_EXT_WATCHDOG_SECS` (default 60; `0` turns it off) a background task reads
+the catalogs, on a connection of its own, and checks that:
+
+- the four statement triggers on `documents` and the constraint trigger on `ext_mark` exist and are
+  `ENABLE ALWAYS`;
+- the fingerprint recorded for the install is the one this configuration produces;
+- no role other than the engine's (and the schema's owner) can `CREATE` in the engine's schema.
+
+**A missing or disabled trigger, or a different fingerprint** is logged as an error that names what
+is wrong, and the capture is reinstalled with the install of start-up: the same advisory lock,
+`lock_timeout` and retries, and the same check of the SQL tenant key. Then:
+
+- Writes made while the capture was off were **not recorded one by one** and cannot be recovered
+  from here. To make up for it, the engine announces **every captured table** as changed, as a
+  table-wide `POST /admin/external-write` with a rebuild would: the subscribers of those tables
+  re-run, and the [reconciler](#indexes-search-and-vectors) rebuilds their index, search and vector
+  entries from the current rows. The announcement is delivered like any other table-wide change, so
+  it can wait up to `VITRAL_EXT_GLOBAL_MIN_SECS` behind an earlier one. For a table matched only by
+  a pattern, "captured" means it has rows now: a table that was emptied while the capture was off
+  and is not named in `VITRAL_EXTERNAL_WRITES` is not announced.
+- If the repair fails (the objects belong to another role, an object of the install was replaced by
+  something that conflicts with it, the database is out of reach), the engine logs it, counts it in
+  `ext_watchdog_failures`, **keeps running** and tries again at the next round. Until then the
+  capture stays as it was found. A repair that worked but whose announcement failed is announced
+  at the next round.
+
+**A role that can `CREATE` in the schema** is logged as an error that names the roles, and counted
+in `ext_schema_create_exposed`: a gauge with the number of such roles as of the last round (`0`
+when none). The engine does not stop, and it does not revoke anything.
+
+The latency is the interval: a trigger that is disabled can stay so, and the writes made meanwhile
+go unrecorded, for up to `VITRAL_EXT_WATCHDOG_SECS` plus the time of the repair. Shorten it if that
+is too long; each round costs a few small catalog queries. The first check comes one interval after
+start-up (start-up itself checked everything).
+
+`/metrics` counters: `ext_watchdog_checks` (rounds), `ext_watchdog_repairs` (rounds that found the
+capture broken and put it back), `ext_watchdog_failures` (a check, a repair or an announcement that
+failed, one per failure), `ext_schema_create_exposed` (the gauge above) and `ext_commits` (external
+commits the drain has seen: raw writes, and announcements from the admin route and the watchdog; the
+reconciler's own commits are not counted). The `ext_capture_broken` and `ext_schema_exposed` [alerts](alerts.md)
+are critical: the first fires on a repair or a failure in the window, the second while a role can
+`CREATE`.
+
 ## Telling the engine about a change it did not see
 
 Some writes never reach the triggers: a bulk load run after `ALTER TABLE documents DISABLE
 TRIGGER`, a restore, a migration, a table that is not in `VITRAL_EXTERNAL_WRITES`. Subscribers keep
 their old result and the index, search and vector entries stay as they were. Once the write is
-done, say so with one request:
+done, say so with one request. (A load run with the triggers disabled does not last: the
+[watchdog](#the-watchdog) enables them again within `VITRAL_EXT_WATCHDOG_SECS` and announces the
+captured tables itself. To keep them off for longer, run the engine with
+`VITRAL_EXT_WATCHDOG_SECS=0` meanwhile and announce the load afterwards.)
 
 ```sh
 curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
@@ -297,7 +351,7 @@ gets one line with the table and the scope (never ids or contents).
 A hint cannot know what a row looked like before the write (a value changed, a field removed, the
 row moved or deleted), so it cannot tell which subscribers are affected. A `rows` hint therefore
 re-runs the tenant's subscribers of the table, exactly like a `tenant` hint, and only limits the
-rebuild to the ids you list. Subscribers of other tenants are not re-run. Use a `rows` hint to save
+rebuild to the ids you list. Subscribers of other tenants are not re-run by the hint itself; with `rebuild`, an id that now belongs to another tenant also re-runs that tenant's readers once its entries are rebuilt. Use a `rows` hint to save
 the rebuild, not to save re-runs.
 
 Hints are per tenant. If the write moved a row from one tenant to another (it changed `tenant_id`),
@@ -367,15 +421,23 @@ When to use it:
 
 - **Derived data lags a little and is rebuilt after the fact** (above): between the external commit
   and the rebuild, an index, search or vector read returns the old entries. A write that is not
-  captured (a table outside the allowlist, or one made after `ALTER TABLE ... DISABLE TRIGGER`) is
-  not rebuilt until you [announce it](#telling-the-engine-about-a-change-it-did-not-see). The
-  rebuild does not re-check the engine's other rules (schema validation, quotas, `access`): the
-  row stays as written.
-- Not captured: `ALTER TABLE ... DISABLE TRIGGER`, a superuser dropping the triggers, a migration
-  that recreates `documents` (the next start reinstalls), rows applied by logical replication
-  (it fires row triggers only), `files`, `auth_sessions` and the other engine tables. For the
-  ones that write `documents`, `POST /admin/external-write` makes subscribers and derived data
-  catch up once you say what changed.
+  captured (a table outside the allowlist, or one made while a trigger was off, until the
+  [watchdog](#the-watchdog) repairs it) is not rebuilt until you
+  [announce it](#telling-the-engine-about-a-change-it-did-not-see). The
+  rebuild does not re-check the engine's other rules (schema validation, quotas, `access`): the row stays as written.
+- Not captured one by one: writes made while a trigger is disabled (`ALTER TABLE ... DISABLE
+  TRIGGER`), after a superuser dropped the triggers, or on a `documents` that a migration
+  recreated. The [watchdog](#the-watchdog) finds the broken capture within
+  `VITRAL_EXT_WATCHDOG_SECS` (default 60 s; never, with `0`), reinstalls it and announces every
+  captured table: subscribers re-run and derived data is rebuilt, so the result converges, but
+  the engine never learns which rows changed, and a write that was made and undone while the
+  capture was off leaves no trace. If the repair fails (an ownership problem, for example) the
+  capture stays broken, with an error in the log, `ext_watchdog_failures` and the
+  `ext_capture_broken` alert, until someone fixes it.
+- Not captured at all: rows applied by logical replication (it fires row triggers only), `files`,
+  `auth_sessions` and the other engine tables. For the ones that write `documents`,
+  `POST /admin/external-write` makes subscribers and derived data catch up once you say what
+  changed.
 - Not measured: a transaction that starts row-level and then widens (the shared scope lock becomes
   exclusive inside one transaction) can deadlock with another such writer and holds up new engine
   commits while it waits; deferred checks queued after the COMMIT-time step run under the tenant

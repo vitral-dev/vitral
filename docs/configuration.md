@@ -242,6 +242,7 @@ route answers 409 (see [the admin API](operations/admin.md#external-writes-exper
 | `VITRAL_EXT_TXN_ROW_CAP` | `500` | A transaction whose row-level changes add up to more than this is collapsed the same way at COMMIT. |
 | `VITRAL_EXT_TENANT_CAP` | `64` | A transaction that touches more tenants than this is recorded as table-wide. |
 | `VITRAL_EXT_GLOBAL_MIN_SECS` | `10` | After a table-wide change (or a global one, `TRUNCATE`) re-ran a table's subscribers, the next ones for that table are merged into one re-run this many seconds later, so they can arrive up to this late. `0` delivers every one at once. Only delivery waits: mutations still conflict with the change at once. At most `300`: a larger value is clamped to 300, with a warning in the log at start-up. Not a whole number: the default. |
+| `VITRAL_EXT_WATCHDOG_SECS` | `60` | Every this many seconds the engine checks that the capture is still in place: its five triggers exist and are `ENABLE ALWAYS`, the installed fingerprint matches, and no role other than the engine's can `CREATE` in its schema. A broken capture is reinstalled and every captured table is announced as changed (see [the watchdog](operations/external-writes.md#the-watchdog)). `0` turns the checks off. Not a whole number: the default. |
 
 ### Per-tenant limits
 

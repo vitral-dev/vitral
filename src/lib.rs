@@ -38,6 +38,7 @@ pub mod envvars;
 pub mod exec;
 pub mod exthint;
 pub mod extreconcile;
+pub mod extwatchdog;
 pub mod extwide;
 pub mod extwrites;
 pub mod files;
