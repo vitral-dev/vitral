@@ -363,6 +363,152 @@ When to use it:
   coarse change the triggers write for `TRUNCATE` and for unattributable writes) counts as a change
   to every table.
 
+## Writer checklist
+
+For anyone who writes to `documents` directly. Each line links to the text above.
+
+- Insert with `version` `1`, and `tenantId` in `data` equal to the `tenant_id` column. A mismatch
+  makes the change table-wide ([What the writer must know](#what-the-writer-must-know)).
+- Ask for DML on `documents` and nothing else. The staging tables and the `vitral_*` functions are
+  not for writers ([Privileges](#turn-it-on)).
+- Expect COMMIT to wait or fail on `lock_timeout`, `deadlock detected` or `40001`, and retry the
+  whole transaction ([What the writer must know](#what-the-writer-must-know)).
+- Write the captured tables last in a transaction that has deferred constraints. Do not use `SET
+  CONSTRAINTS ALL IMMEDIATE` or `PREPARE TRANSACTION` on them.
+- Keep statements and transactions small. Over the row caps a change turns coarse, and the rebuild
+  of derived data then costs as much as the table ([What is captured](#what-is-captured),
+  [Indexes, search and vectors](#indexes-search-and-vectors)).
+- Group batch work into few transactions, and avoid table-wide writes (empty or mismatched tenant,
+  `TRUNCATE`): they arrive up to `VITRAL_EXT_GLOBAL_MIN_SECS` late ([Table-wide changes arrive
+  late](#table-wide-changes-arrive-late)).
+- A write the triggers do not see (a table outside the allowlist, `DISABLE TRIGGER`, a restore, a
+  migration) is announced after it commits ([Telling the engine about a change it did not
+  see](#telling-the-engine-about-a-change-it-did-not-see)).
+- An index, search or vector read can show one result from stale entries just after your commit.
+  A vector the engine would refuse gets no `vectors` row ([Indexes, search and
+  vectors](#indexes-search-and-vectors)).
+- Do not use `vitral-engine` as your `application_name`: the capture skips those sessions.
+
+## Runbook
+
+Steps for the person who runs the engine.
+
+### Check health
+
+`GET /metrics` needs `VITRAL_METRICS_TOKEN` (see [alerts.md](alerts.md#status)):
+
+```sh
+curl -sS -H "Authorization: Bearer $VITRAL_METRICS_TOKEN" https://<deployment>/metrics \
+  | jq '{lag: .ext_reconcile_lag, counters: (.counters | with_entries(select(.key | startswith("ext_"))))}'
+```
+
+The `ext_*` counters are in `counters`; `ext_reconcile_lag` is a histogram at the top level. They
+are counted from process start, and `POST /metrics` resets them. There are no gauges: the state
+that outlives a restart is in the tables below.
+
+| metric | what it counts | what is normal |
+|---|---|---|
+| `ext_reconcile_lag` | per external commit, the time from being written to its documents being up to date | A second or two (see *Expected delay* above). A `p99_ms` that keeps growing means the reconciler is behind. |
+| `ext_reconciled_docs` | documents the reconciler brought up to date | Grows with raw writes to tables that declare an index, a search or a vector. |
+| `ext_reconcile_batches` | batches committed (up to 100 documents each) | Grows with the line above. |
+| `ext_reconcile_resyncs` | table-level rebuilds (a coarse or global change, a hint over a table or tenant, or a gap) | Grows with coarse changes. Each one costs as much as the table. |
+| `ext_reconcile_errors` | passes that failed and were retried after two seconds | Flat. If it grows, read the log (lines start with `vitral: external writes reconcile:`). |
+| `ext_reconcile_invalid_docs` | documents whose entries had to be cleared (an invalid vector, text too long) | Flat. Each one is logged with its table and id. |
+| `ext_reconcile_quarantined` | documents set aside after repeated failures, since this process started | `0`. See [Find quarantined documents](#find-quarantined-documents). |
+| `ext_reconcile_gaps` | times the reconciler rebuilt everything because it had been away over 20 hours | `0`, except after a long stop. |
+| `ext_wide_commits` | table-wide and global changes (raw writes and `table` hints) | Low. See the alert below. |
+| `ext_wide_delayed` | of those, the ones held for a later delivery | Stays at `0` with `VITRAL_EXT_GLOBAL_MIN_SECS=0`. |
+
+Two checks in Postgres, in the engine's schema:
+
+```sql
+-- the capture is armed: five rows, all with tgenabled = 'A'
+SELECT tgname, tgenabled FROM pg_trigger WHERE tgname LIKE 'vitral_ext_%' AND NOT tgisinternal;
+-- the reconciler is alive: scanned_at is refreshed at least once a minute while it works
+SELECT cursor, scanned_at FROM ext_reconcile_state;
+```
+
+If `scanned_at` is more than a few minutes old while the engine is running with the feature on, the
+reconciler is not working: look for `vitral: external writes reconcile:` lines in the log.
+
+### Alerts
+
+One [alert](alerts.md) belongs to this feature.
+
+**`ext_wide_flood`** (warning): more than 30 table-wide changes per minute for two minutes. Every
+one takes the exclusive scope lock, which stops all engine commits while it is held, and conflicts
+with every mutation that read the table. Nothing is lost, but the engine is busy. First action:
+find the writer.
+
+```sql
+SELECT id, at, origin, left(changed::text, 200) AS changed
+FROM commits
+WHERE wide AND origin IN ('ext', 'ext-hint', 'ext-notify')
+ORDER BY id DESC LIMIT 20;
+```
+
+`origin = 'ext'` is a raw write. See [What is captured](#what-is-captured) for what makes one
+table-wide: a row with an empty or mismatched tenant, more tenants than `VITRAL_EXT_TENANT_CAP`, or
+`TRUNCATE`. Fix the writer's `tenantId`, or group its writes. `ext-hint` and `ext-notify` are calls
+to `POST /admin/external-write` with `*` or no tenant: send a tenant or ids, or fewer calls.
+
+### Find quarantined documents
+
+A document is quarantined after `VITRAL_EXT_QUARANTINE_AFTER` (default 5) failed passes in a row.
+The failures are counted in `ext_reconcile_skipped`, in the engine's schema:
+
+```sql
+SELECT table_name, id, attempts, last_error, last_at
+FROM ext_reconcile_skipped
+WHERE attempts >= 5
+ORDER BY last_at DESC;
+```
+
+Use the configured number in place of `5`. Rows below it are still being tried. The log has a line
+for each (`<table>.<id>: quarantined after …`). Read `last_error`, fix its cause (a trigger of your
+own that fails, for example), then write the row again or [announce it](#telling-the-engine-about-a-change-it-did-not-see):
+a sync that works removes the row from the table. To make the reconciler forget a document, `DELETE`
+its row. Its derived entries are left as they were while it is quarantined.
+
+A document with an invalid vector or a value the database refuses is not quarantined. It is counted
+in `ext_reconcile_invalid_docs` and logged, and has no table.
+
+### Turn it off and on
+
+- **Off:** unset `VITRAL_EXTERNAL_WRITES` (or set it to `off`) and restart. The next start drops
+  the triggers and functions. Nothing is captured or rebuilt while it is off.
+- **Without a restart**, for a bulk load or an emergency: as the owner of `documents`, run `ALTER
+  TABLE documents DISABLE TRIGGER vitral_ext_ins` (and `vitral_ext_upd`, `vitral_ext_del`,
+  `vitral_ext_trunc`). The next start with the feature on installs again and re-arms them.
+  Announce what was written meanwhile.
+- **On again:** set the variable and restart. The install runs only if something changed. The
+  reconciler resumes from `ext_reconcile_state`. After more than 20 hours off it rebuilds the
+  derived entries of every table that declares an index, a search or a vector by itself. After a shorter stop, rows written raw while it was off
+  keep stale derived entries: once the engine is up (the route needs the feature on), send one
+  `table` hint with `tenantId: "*"` for each table that was written meanwhile.
+- **Refused starts:** a start that says a role can `CREATE` in the schema needs the `REVOKE`
+  described in [Turn it on](#turn-it-on). One that says `vitral_tenant_key(...)` differs from the
+  engine's means the capture cannot take the engine's locks: do not enable it. `could not get the
+  lock on documents` means a transaction held a lock on `documents` through every retry: start again
+  once it has ended.
+
+### Rollout order
+
+1. Upgrade every engine with the feature still off.
+2. Revoke `CREATE` on the engine's schema from `PUBLIC` and from other roles, and check that the
+   engine's role owns `documents`.
+3. Enable one table (`VITRAL_EXTERNAL_WRITES=orders`) and restart. Check the five triggers.
+4. Write one row to that table from `psql`. A subscriber to it re-runs, and `ext_reconcile_lag.count`
+   goes up.
+5. Add the rest of the tables (a changed list is installed again at the next start), then point
+   the real writers at it. Watch `ext_reconcile_errors` and the `ext_wide_flood` alert for a day.
+
+To go back: disable first, then downgrade. An older engine does not know the new kinds of change
+record.
+
+Backups and restores of a deployment with the feature on are in
+[backups.md](backups.md#direct-postgres-writes-experimental).
+
 ## What it does not do
 
 - **Derived data lags a little and is rebuilt after the fact** (above): between the external commit
