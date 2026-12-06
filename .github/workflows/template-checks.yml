@@ -3,7 +3,9 @@ name: Template checks
 # templates/scenes-repo ships tenant-isolation checks (scripts/neighbor-test.mjs, scripts/check-secrets.mjs
 # and the workflow .github/workflows/check.yml that a developer's repo runs). cli/test/template-neighbor.test.ts
 # proves them against a real engine built from this repository: the template's scenes must pass, and a
-# leaky scene added to a copy must fail. ci.yml cannot run that file: its engine job runs only
+# leaky scene added to a copy must fail. cli/test/template-crm.test.ts does the same for templates/crm
+# (members.ts and the CRM scenes in one folder: strict access check, neighbor test, a flow with the job
+# worker, tenant isolation of a subscription, admin-only deletes). ci.yml cannot run that file: its engine job runs only
 # cli/test/tools.integration.test.ts from cli/, and its `client` job has no engine binary (the engine tests
 # skip there, the engine-free ones run).
 #
@@ -15,11 +17,14 @@ on:
     branches: [main]
     paths:
       - templates/scenes-repo/**
+      - templates/crm/**
       - scenes/members.ts
       - cli/test/template-*.test.ts
       - cli/test/helpers.ts
       - client/test/spawn-engine.ts
       - client/auth/test/server.ts
+      - client/auth/test/es256.ts
+      - client/vitral.ts
       - src/**
       - runner/**
       - schema.sql
@@ -29,11 +34,14 @@ on:
   pull_request:
     paths:
       - templates/scenes-repo/**
+      - templates/crm/**
       - scenes/members.ts
       - cli/test/template-*.test.ts
       - cli/test/helpers.ts
       - client/test/spawn-engine.ts
       - client/auth/test/server.ts
+      - client/auth/test/es256.ts
+      - client/vitral.ts
       - src/**
       - runner/**
       - schema.sql
@@ -102,7 +110,7 @@ jobs:
           VITRAL_TEMPLATE_IT: "1"
         run: |
           bun install --frozen-lockfile
-          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts
+          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts test/template-crm.test.ts
       - name: Remove Postgres container
         if: always()
         run: docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true

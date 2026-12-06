@@ -33,6 +33,10 @@ essentials, in case you cannot load skills:
   replaces it (they cannot load together), and so does installing `@vitral-dev/members/component`
   (delete the copy); never hand-write an invitation flow that writes to `members`. `scenes/hello.ts`
   is an example to replace.
+- For a CRM (companies, contacts, deals by stage, notes, tasks with a due time), copy from the Vitral
+  repository's `templates/crm` ([source](https://github.com/vitral-dev/vitral/tree/main/templates/crm)): its
+  `scenes/crm.ts` goes next to `scenes/members.ts`. It follows these rules and is tested; adapt it, do not
+  rewrite it.
 
 ## Commands
 
