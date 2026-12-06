@@ -13,7 +13,7 @@ use vitral::access_lint;
 use vitral::harness::TestServer;
 
 use crate::support;
-use support::{Dir, crm_set, keep, names_in_error, orgs_set, scene_files, stripped};
+use support::{Dir, booking_set, crm_set, keep, names_in_error, orgs_set, scene_files, stripped};
 
 /// The scene sets that get deployed, with a label.
 fn sets() -> Vec<(&'static str, Vec<PathBuf>)> {
@@ -21,6 +21,7 @@ fn sets() -> Vec<(&'static str, Vec<PathBuf>)> {
         ("scenes/", scene_files("scenes")),
         ("templates/scenes-repo", scene_files("templates/scenes-repo/scenes")),
         ("templates/crm + members.ts", crm_set()),
+        ("templates/booking + members.ts", booking_set()),
         ("templates/dev", scene_files("templates/dev/scenes")),
         ("scenes/orgs", orgs_set()),
     ]

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use vitral::access_lint;
 
 use crate::support;
-use support::{assert_no_repeats, crm_set, orgs_set, scene_files};
+use support::{assert_no_repeats, booking_set, crm_set, orgs_set, scene_files};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,6 +22,7 @@ fn repo_scenes_pass_the_access_lint() {
         "scenes/orgs",
         "templates/scenes-repo/scenes",
         "templates/crm/scenes",
+        "templates/booking/scenes",
         "templates/dev/scenes",
     ];
     let mut found = Vec::new();
@@ -71,6 +72,7 @@ fn file_level_names_are_not_repeated() {
         ("scenes/", scenes.clone()),
         ("templates/scenes-repo", scene_files("templates/scenes-repo/scenes")),
         ("templates/crm + members.ts", crm_set()),
+        ("templates/booking + members.ts", booking_set()),
         ("templates/dev", scene_files("templates/dev/scenes")),
         ("scenes/orgs", orgs_set()),
     ];

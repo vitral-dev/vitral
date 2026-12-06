@@ -37,6 +37,11 @@ essentials, in case you cannot load skills:
   repository's `templates/crm` ([source](https://github.com/vitral-dev/vitral/tree/main/templates/crm)): its
   `scenes/crm.ts` goes next to `scenes/members.ts`. It follows these rules and is tested; adapt it, do not
   rewrite it.
+- For bookings (services, weekly opening hours, appointments without double booking, a list of appointments
+  to remind), copy from the Vitral repository's `templates/booking`
+  ([source](https://github.com/vitral-dev/vitral/tree/main/templates/booking)): its `scenes/booking.ts`
+  goes next to `scenes/members.ts`. It follows these rules and is tested; adapt it, do not rewrite it. Read
+  its README on how an end customer books.
 
 ## Commands
 

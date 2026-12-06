@@ -5,8 +5,9 @@ name: Template checks
 # proves them against a real engine built from this repository: the template's scenes must pass, and a
 # leaky scene added to a copy must fail. cli/test/template-crm.test.ts does the same for templates/crm
 # (members.ts and the CRM scenes in one folder: strict access check, neighbor test, a flow with the job
-# worker, tenant isolation of a subscription, admin-only deletes). ci.yml cannot run that file: its engine job runs only
-# cli/test/tools.integration.test.ts from cli/, and its `client` job has no engine binary (the engine tests
+# worker, tenant isolation of a subscription, admin-only deletes), and cli/test/template-booking.test.ts for
+# templates/booking (the same, plus two concurrent bookings of one slot and the reminder sweep). ci.yml cannot
+# run these files: its engine job runs only cli/test/tools.integration.test.ts from cli/, and its `client` job has no engine binary (the engine tests
 # skip there, the engine-free ones run).
 #
 # Only when what the file exercises changes. All jobs run on GitHub-hosted ubuntu-latest. Do not add
@@ -18,6 +19,7 @@ on:
     paths:
       - templates/scenes-repo/**
       - templates/crm/**
+      - templates/booking/**
       - scenes/members.ts
       - cli/test/template-*.test.ts
       - cli/test/helpers.ts
@@ -35,6 +37,7 @@ on:
     paths:
       - templates/scenes-repo/**
       - templates/crm/**
+      - templates/booking/**
       - scenes/members.ts
       - cli/test/template-*.test.ts
       - cli/test/helpers.ts
@@ -110,7 +113,7 @@ jobs:
           VITRAL_TEMPLATE_IT: "1"
         run: |
           bun install --frozen-lockfile
-          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts test/template-crm.test.ts
+          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts test/template-crm.test.ts test/template-booking.test.ts
       - name: Remove Postgres container
         if: always()
         run: docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true
