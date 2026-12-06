@@ -5,7 +5,7 @@
   // is mapped to this folder's.
   //
   // src/catalog.ts, src/schemas.ts and src/prompt.ts also run under Node 22 without a build (the proxy
-  // and `npm run prompt` import them): they import with the `.ts` extension, and `verbatimModuleSyntax`
+  // and `bun run prompt` import them): they import with the `.ts` extension, and `verbatimModuleSyntax`
   // keeps type-only imports explicit, which is what Node's type stripping needs.
   "compilerOptions": {
     "strict": true,

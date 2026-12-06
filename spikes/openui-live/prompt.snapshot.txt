@@ -110,6 +110,7 @@ Columns: title (text, "Task"), status (text, "Status"), dueAt (time, "Due"), cre
 - `args` is an object of literal values or $variables, for example {stage: $stage} or {}. Leave out what you do not need.
 - Never write a tenant id or any other identifier of a team or user: the app adds the tenant itself, and no arg of any query takes one.
 - The screen only reads. No mutations, no forms, no buttons that change data.
+- Counts and sums read at most `limit` rows per query (100 when `limit` is left out, at most 200); a number or chart that reaches it is shown as capped ("100+"). Do not present a capped count as a total.
 - Tables show at most 200 rows. Keep the screen small: a title, at most one or two filters and a few tables, charts and numbers.
 - A filter must be read: declare `$name = "default"`, pass `$name` as the last argument of Select or SegmentedFilter, and use `$name` in the args of a table, chart or number. The default must be one of the options.
 - For a filter on a stage, offer "all" and the stages, and pass {stage: $stage}: "all" reads every stage.

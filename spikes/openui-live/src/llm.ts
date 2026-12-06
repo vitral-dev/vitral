@@ -12,7 +12,14 @@ export type Generate = (request: string, options: GenerateOptions) => Promise<vo
 /** What the proxy accepts and what it answers with (see server/llm-proxy.mjs). */
 export const GENERATE_PATH = "/api/generate";
 
-/** Reads the proxy's answer: server-sent events, `data: <json string>` per piece, `event: error` or `event: done` to end. */
+/** What the page says when the answer stops before `event: done`. */
+export const EARLY_END = "The answer ended early.";
+
+/**
+ * Reads the proxy's answer: server-sent events, `data: <json string>` per piece, `event: error` or
+ * `event: done` to end. A stream that closes without either did not finish: it throws, so the page
+ * never shows a half-written screen as a finished one.
+ */
 export async function readEvents(body: ReadableStream<Uint8Array>, onText: (text: string) => void): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -32,7 +39,7 @@ export async function readEvents(body: ReadableStream<Uint8Array>, onText: (text
       if (payload !== "") onText(payload);
       end = buffer.indexOf("\n\n");
     }
-    if (done) return;
+    if (done) throw new Error(EARLY_END);
   }
 }
 

@@ -42,6 +42,7 @@ th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(
 td.num { text-align: right; }
 .stat-value { font-size: 2rem; font-weight: 600; }
 .stat-label { color: var(--muted); }
+.stat-hint { font-size: 0.85rem; }
 figure { margin: 0; }
 figcaption { color: var(--muted); font-size: 0.85rem; }
 .chart { width: 100%; max-width: 36rem; height: auto; }

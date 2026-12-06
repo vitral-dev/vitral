@@ -1,5 +1,5 @@
 // A small local server between the page and a model. The page POSTs a plain-language request to
-// /api/generate; this adds the system prompt (src/prompt.ts, the same builder `npm run prompt` prints),
+// /api/generate; this adds the system prompt (src/prompt.ts, the same builder `bun run prompt` prints),
 // calls an OpenAI-compatible chat-completions endpoint, and streams the model's text back as
 // server-sent events: `data: <json string>` per piece, then `event: done` (or `event: error`).
 //
@@ -20,10 +20,14 @@ export const MAX_REQUEST_CHARS = 1000;
 export const MAX_BODY_BYTES = 8192;
 /** The most text relayed from the model, in characters; past it the answer is cut. */
 export const MAX_RESPONSE_CHARS = 20_000;
-/** The longest a model call may take. */
-export const UPSTREAM_TIMEOUT_MS = 60_000;
+/** The longest the model service may take to send the first byte of its answer (its headers and first chunk). */
+export const FIRST_BYTE_TIMEOUT_MS = 60_000;
+/** The longest it may stay silent between two chunks once it has started. A long answer is fine while it keeps coming. */
+export const IDLE_TIMEOUT_MS = 30_000;
 /** The origins of the Vite dev server (vite.config.ts fixes port 5173). */
 export const ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+const TIMED_OUT = "The model service timed out.";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -75,11 +79,12 @@ function readBody(req, res) {
   });
 }
 
-/** The text of each `data:` line of a chat-completions stream, in order. */
-async function* deltas(body) {
+/** The text of each `data:` line of a chat-completions stream, in order. `onChunk` is called for every chunk received. */
+async function* deltas(body, onChunk) {
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of body) {
+    onChunk();
     buffer += decoder.decode(chunk, { stream: true });
     let newline = buffer.indexOf("\n");
     while (newline !== -1) {
@@ -112,8 +117,17 @@ function event(res, name, payload) {
   res.write(`${name === "message" ? "" : `event: ${name}\n`}data: ${JSON.stringify(payload)}\n\n`);
 }
 
-/** Builds the server without listening. `log` receives short lines with no request or credential in them. */
-export function createProxy({ config, systemPrompt, log = console.log, origins = ALLOWED_ORIGINS }) {
+/**
+ * Builds the server without listening. `log` receives short lines with no request or credential in
+ * them. `timeouts` is for tests: the time to the first byte and the silence allowed between chunks.
+ */
+export function createProxy({
+  config,
+  systemPrompt,
+  log = console.log,
+  origins = ALLOWED_ORIGINS,
+  timeouts: { firstByteMs = FIRST_BYTE_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS } = {},
+}) {
   const handle = async (req, res) => {
     if (!LOOPBACK.has(hostnameOf(req.headers.host))) return send(res, 403, { error: "This server answers requests for this machine only." });
     if (new URL(req.url ?? "/", "http://localhost").pathname !== "/api/generate") return send(res, 404, { error: "Not found." });
@@ -132,8 +146,19 @@ export function createProxy({ config, systemPrompt, log = console.log, origins =
     if (typeof request !== "string" || request.trim() === "") return send(res, 400, { error: 'Send {"request": "what you want to see"}.' });
     if (request.length > MAX_REQUEST_CHARS) return send(res, 413, { error: `The request is longer than ${MAX_REQUEST_CHARS} characters.` });
 
+    // One timer: it waits for the first byte, then for each next chunk (see `deltas`). It is not a
+    // limit on the whole answer; the size cap is that.
     const upstream = new AbortController();
-    const timer = setTimeout(() => upstream.abort(), UPSTREAM_TIMEOUT_MS);
+    let timedOut = false;
+    let timer;
+    const wait = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        upstream.abort();
+      }, ms);
+    };
+    wait(firstByteMs);
     res.on("close", () => {
       clearTimeout(timer);
       if (!res.writableFinished) upstream.abort();
@@ -155,10 +180,16 @@ export function createProxy({ config, systemPrompt, log = console.log, origins =
         signal: upstream.signal,
       });
     } catch {
+      clearTimeout(timer);
+      if (timedOut) {
+        log("generate: the model service timed out");
+        return send(res, 504, { error: TIMED_OUT });
+      }
       log("generate: the model service could not be reached");
       return send(res, 502, { error: "Could not reach the model service." });
     }
     if (!answer.ok || answer.body === null) {
+      clearTimeout(timer);
       await answer.body?.cancel();
       log(`generate: the model service answered ${answer.status}`);
       return send(res, 502, { error: `The model service answered with status ${answer.status}.` });
@@ -168,7 +199,7 @@ export function createProxy({ config, systemPrompt, log = console.log, origins =
     let sent = 0;
     let outcome = "done";
     try {
-      for await (const piece of deltas(answer.body)) {
+      for await (const piece of deltas(answer.body, () => wait(idleMs))) {
         sent += piece.length;
         if (sent > MAX_RESPONSE_CHARS) {
           outcome = "cut";
@@ -179,10 +210,12 @@ export function createProxy({ config, systemPrompt, log = console.log, origins =
       }
     } catch {
       // Closing the stream after our own abort throws too: that is not the model service failing.
-      if (outcome === "done") outcome = "failed";
+      if (outcome === "done") outcome = timedOut ? "timeout" : "failed";
     }
+    clearTimeout(timer);
     if (outcome === "done") event(res, "done", "");
     else if (outcome === "cut") event(res, "error", `The answer was longer than ${MAX_RESPONSE_CHARS} characters and was cut.`);
+    else if (outcome === "timeout") event(res, "error", TIMED_OUT);
     else event(res, "error", "The model service stopped answering.");
     res.end();
   };

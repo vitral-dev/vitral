@@ -1,6 +1,6 @@
 // Turning what a query returned into rows, numbers and text. Everything here accepts any value and
 // returns something drawable: the engine's answer is not trusted to have the shape the catalog says.
-import type { CatalogQuery, ColumnType } from "./catalog";
+import { DEFAULT_LIMIT, type CatalogQuery, type ColumnType, type Request } from "./catalog";
 
 export type Row = Record<string, unknown>;
 
@@ -16,6 +16,20 @@ export function rowsOf(query: CatalogQuery, results: readonly unknown[]): Row[] 
     }
   }
   return rows;
+}
+
+/**
+ * True when a request returned as many rows as its `limit` (100 when it names none): there may be
+ * more, and a count or a sum over these rows is then a lower bound. `crmTasksDue` takes `limit` of
+ * each of its lists, so each list is checked on its own.
+ */
+export function isCapped(query: CatalogQuery, requests: readonly Request[], results: readonly unknown[]): boolean {
+  return requests.some((request, i) => {
+    const limit = typeof request.args.limit === "number" ? request.args.limit : DEFAULT_LIMIT;
+    const result = results[i];
+    const lists = query.rowsAt.length === 0 ? [result] : query.rowsAt.map((key) => (isRow(result) ? result[key] : undefined));
+    return lists.some((list) => Array.isArray(list) && list.filter(isRow).length >= limit);
+  });
 }
 
 /** The number in a cell, or null when it is not one. */

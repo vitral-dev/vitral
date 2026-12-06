@@ -9,6 +9,7 @@ import {
   MAX_BODY_BYTES,
   MAX_REQUEST_CHARS,
   MAX_RESPONSE_CHARS,
+  createProxy,
   readConfig,
   startProxy,
 } from "../server/llm-proxy.mjs";
@@ -43,7 +44,7 @@ interface Child {
   stop: () => void;
 }
 
-/** Runs server/llm-proxy.mjs the way `npm run proxy` does, under Node, with only the variables given. */
+/** Runs server/llm-proxy.mjs the way `bun run proxy` does, under Node, with only the variables given. */
 async function startChild(env: Record<string, string>): Promise<Child> {
   const child: ChildProcess = spawn("node", [script], { env: { PATH: process.env.PATH ?? "", GENUI_PROXY_PORT: "0", ...env }, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
@@ -205,6 +206,110 @@ describe("what the model service does wrong", () => {
     } finally {
       lonely.stop();
     }
+  });
+});
+
+describe("timeouts: the first byte, then the silence between chunks", () => {
+  // A proxy in this process with short timeouts, in front of its own stub model service.
+  const FIRST_BYTE_MS = 300;
+  const IDLE_MS = 300;
+  let stub: http.Server;
+  let timed: http.Server;
+  let timedPort = 0;
+  let behave: (res: http.ServerResponse) => void = () => {};
+
+  beforeAll(async () => {
+    stub = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => behave(res));
+    });
+    const stubPort = await listening(stub);
+    const config = readConfig({ LLM_API_KEY: KEY, LLM_BASE_URL: `http://127.0.0.1:${stubPort}/v1`, LLM_MODEL: "stub-model" });
+    timed = createProxy({ config, systemPrompt: "prompt", log: () => {}, timeouts: { firstByteMs: FIRST_BYTE_MS, idleMs: IDLE_MS } });
+    timedPort = await listening(timed);
+  });
+
+  afterAll(() => {
+    timed.closeAllConnections();
+    timed.close();
+    stub.closeAllConnections();
+    stub.close();
+  });
+
+  /** Writes `count` chunks, one every `everyMs`, then `[DONE]`. Stops if the proxy hangs up. */
+  const steady = (count: number, everyMs: number) => (res: http.ServerResponse) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    let sent = 0;
+    const next = () => {
+      if (res.destroyed) return;
+      if (sent === count) {
+        res.write("data: [DONE]\n\n");
+        return void res.end();
+      }
+      res.write(chunk(`piece${sent++} `));
+      setTimeout(next, everyMs);
+    };
+    next();
+  };
+
+  test("a slow but steady answer, longer in all than either timeout, arrives whole", async () => {
+    // 10 chunks, 100 ms apart: about a second in all, with a gap well under the 300 ms idle timeout.
+    behave = steady(10, 100);
+    const started = Date.now();
+    const reply = await call({ port: timedPort });
+    expect(Date.now() - started).toBeGreaterThan(FIRST_BYTE_MS + IDLE_MS);
+    expect(reply.status).toBe(200);
+    expect(reply.body).toContain("event: done");
+    expect(reply.body).not.toContain("event: error");
+    expect(pieces(reply.body)).toBe(Array.from({ length: 10 }, (_, i) => `piece${i} `).join(""));
+  });
+
+  test("a model service that sends nothing at all is a 504 that says it timed out", async () => {
+    behave = () => {}; // never answers
+    const reply = await call({ port: timedPort });
+    expect(reply.status).toBe(504);
+    expect(JSON.parse(reply.body)).toEqual({ error: "The model service timed out." });
+    expectNoKey(reply);
+  });
+
+  test("a model service that sends headers but never a chunk also times out on the first byte", async () => {
+    behave = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.flushHeaders();
+    };
+    const reply = await call({ port: timedPort });
+    expect(reply.status).toBe(200);
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The model service timed out.");
+  });
+
+  test("a model service that starts and then goes quiet is reported as timed out, after what it sent", async () => {
+    behave = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("root = Screen("));
+    };
+    const reply = await call({ port: timedPort });
+    expect(reply.status).toBe(200);
+    expect(reply.body).toContain('data: "root = Screen("');
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The model service timed out.");
+    expect(reply.body).not.toContain("event: done");
+    expect(reply.body).not.toContain("stopped answering");
+  });
+
+  test("the cap on the size of an answer still applies to a steady one", async () => {
+    behave = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const write = () => {
+        if (res.destroyed) return;
+        res.write(chunk("y".repeat(2000)));
+        setTimeout(write, 5);
+      };
+      write();
+    };
+    const reply = await call({ port: timedPort });
+    expect(reply.body).toContain("was cut");
+    expect(reply.body).not.toContain("timed out");
   });
 });
 

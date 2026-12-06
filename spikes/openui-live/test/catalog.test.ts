@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CATALOG, CRM_STAGES, check, checkColumn, findQuery } from "../src/catalog";
+import { CATALOG, CRM_STAGES, DEFAULT_LIMIT, check, checkColumn, findQuery } from "../src/catalog";
 import { numberConstant, queryArgs, queryNames, stages, tableFields } from "./template";
 
 const TABLES: Record<string, string> = {
@@ -40,6 +40,7 @@ describe("the catalog against templates/crm/scenes/crm.ts", () => {
     const limit = findQuery("crmCompaniesList")!.args[0]!;
     expect(limit.max).toBe(numberConstant("CRM_MAX_LIMIT"));
     expect(limit.min).toBe(1);
+    expect(DEFAULT_LIMIT).toBe(numberConstant("CRM_DEFAULT_LIMIT"));
   });
 
   test("every column is a field of the table the query reads", () => {

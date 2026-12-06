@@ -58,6 +58,13 @@ describe("readEvents", () => {
     expect(seen).toEqual(["root = Screen", "(1)"]);
   });
 
+  test("a stream that ends without `event: done` is not a finished answer", async () => {
+    const seen: string[] = [];
+    await expect(readEvents(stream(['data: "root = Screen(\\"A\\", ["\n\n']), (text) => void seen.push(text))).rejects.toThrow("The answer ended early.");
+    expect(seen).toEqual(['root = Screen("A", [']);
+    await expect(readEvents(stream([]), () => {})).rejects.toThrow("The answer ended early.");
+  });
+
   test("throws the proxy's message on an error event", async () => {
     await expect(readEvents(stream(['data: "a"\n\nevent: error\ndata: "cut short"\n\n']), () => {})).rejects.toThrow("cut short");
   });

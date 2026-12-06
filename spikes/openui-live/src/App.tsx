@@ -147,7 +147,7 @@ export function App() {
           ) : !isAuthenticated ? (
             <p>
               Not signed in. For development, set <code>VITE_VITRAL_DEV_TOKEN</code> in <code>.env.local</code> and restart{" "}
-              <code>npm run dev</code> (see README.md).
+              <code>bun run dev</code> (see README.md).
             </p>
           ) : (
             <TenantProvider tenantId={tenantId}>

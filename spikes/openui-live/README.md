@@ -34,9 +34,13 @@ It is a spike: small on purpose, not a product. See [what is not done](#what-is-
 ## Run it without an engine or a model (fixture mode)
 
 ```sh
-bun install      # or: npm install
-bun run dev      # or: npm run dev
+bun install
+bun run dev
 ```
+
+Use Bun: it installs exactly what `bun.lock` says and does not run `@openuidev/lang-core`'s install
+script (see [telemetry](#openui-telemetry-and-licenses)). Another installer is not pinned by the
+lockfile and must run with `OPENUI_TELEMETRY_DISABLED=1`.
 
 Open <http://127.0.0.1:5173>. Fixture mode is the default (`VITE_GENUI_MODE=fixture`): no engine, no
 model, no network.
@@ -80,7 +84,7 @@ OpenAI-compatible chat-completions endpoint with a key.
    read -rs LLM_API_KEY && export LLM_API_KEY      # type the key; it is not echoed or kept in a file
    export LLM_BASE_URL=https://api.openai.com/v1    # the root of any OpenAI-compatible API
    export LLM_MODEL=<model name>
-   bun run proxy                                    # or: npm run proxy   (node server/llm-proxy.mjs)
+   bun run proxy                                    # runs node server/llm-proxy.mjs
    ```
 
 4. **The page again:** `bun run dev`, open <http://127.0.0.1:5173> (the origin the development identity
@@ -92,7 +96,7 @@ OpenAI-compatible chat-completions endpoint with a key.
 | `VITE_GENUI_MODE` | page | `fixture` (default) or `live`; anything else is an error |
 | `VITE_VITRAL_URL` | page, live | The engine's WebSocket address (default `ws://127.0.0.1:8787`) |
 | `VITE_VITRAL_TENANT_ID` | page, live and fixture | The tenant every query runs for (default `acme`) |
-| `VITE_VITRAL_DEV_TOKEN` | page, live, `npm run dev` only | A development guest token for a local engine |
+| `VITE_VITRAL_DEV_TOKEN` | page, live, `bun run dev` only | A development guest token for a local engine |
 | `LLM_API_KEY` | proxy | The model's API key. Required; the proxy does not start without it |
 | `LLM_BASE_URL` | proxy | The API root; the proxy calls `<root>/chat/completions`. `https`, or `http` for this machine only |
 | `LLM_MODEL` | proxy | The model name |
@@ -120,7 +124,9 @@ The proxy needs Node 22.18 or later: it imports `src/prompt.ts` without a build 
   Vite dev origin (`http://localhost:5173` or `http://127.0.0.1:5173`) with a `Host` of this machine
   (so a page on another site, or a DNS-rebinding page, cannot use it); it sets no CORS header. It
   rejects a request longer than 1000 characters or a body over 8 KB, cuts an answer past 20 000
-  characters, and gives up on a model call after 60 seconds.
+  characters, and gives up on a model call that sends nothing for 60 seconds (the first byte) or that
+  goes silent for 30 seconds between two chunks. A long answer is fine while it keeps arriving, and a
+  timeout is reported as "The model service timed out."
 - **No browser secret.** Nothing in `src/` reads `LLM_*` or `process.env`; a test scans for it. Never put
   a server key (`vtk_...`) or an admin token in a `VITE_` variable.
 - **No third-party code in the page.** In development, `@openuidev/react-lang` mounts OpenUI's inspect
@@ -190,3 +196,6 @@ DOM tests use [happy-dom](https://github.com/capricorn86/happy-dom) (pinned), re
 - OpenUI is MIT-licensed. This folder's code follows the repository's license (see the `LICENSE` at the
   root; like the other spikes, this folder has none of its own). It imports `client/vitral.ts` and
   `client/react.tsx`, which are MIT (`client/LICENSE`).
+- Two transitive dependencies have other licenses (both in `bun.lock`): `lightningcss` (MPL-2.0, a
+  dependency of Vite, used at build time only) and `lucide-react` (ISC, a dependency of
+  `@openuidev/devtools`, which `@openuidev/react-lang` depends on).

@@ -47,10 +47,14 @@ const Stat = defineComponent({
     <Ready prepared={prepareStat(props)} name="Stat">
       {(stat) => (
         <LiveRows query={stat.query} requests={stat.requests}>
-          {(rows) => (
+          {(rows, capped) => (
             <div className="stat">
-              <div className="stat-value">{stat.aggregate === "sum" && stat.column ? formatTotal(sum(rows, stat.column.name), stat.column.type) : formatTotal(rows.length, "number")}</div>
+              <div className="stat-value">
+                {stat.aggregate === "sum" && stat.column ? formatTotal(sum(rows, stat.column.name), stat.column.type) : formatTotal(rows.length, "number")}
+                {capped && "+"}
+              </div>
               <div className="stat-label">{props.label}</div>
+              {capped && <div className="stat-hint muted">capped: read up to the row limit</div>}
             </div>
           )}
         </LiveRows>
@@ -109,7 +113,7 @@ const LiveChart = defineComponent({
     <Ready prepared={prepareChart(props)} name="LiveChart">
       {(chart) => (
         <LiveRows query={chart.query} requests={chart.requests}>
-          {(rows) => {
+          {(rows, capped) => {
             const data = points(rows, chart.category, chart.aggregate, chart.column?.name ?? null);
             const unit = chart.aggregate === "sum" && chart.column ? chart.column.type : "number";
             const title = chart.aggregate === "sum" && chart.column ? `${chart.column.label} by ${chart.category.label}` : `${chart.query.label} by ${chart.category.label}`;
@@ -117,6 +121,7 @@ const LiveChart = defineComponent({
               <figure>
                 <figcaption>{title}</figcaption>
                 <Chart kind={chart.kind} points={data} title={title} format={(value) => formatTotal(value, unit)} />
+                {capped && <p className="muted">Capped: read up to the row limit, so the values may be low.</p>}
               </figure>
             );
           }}
@@ -130,16 +135,25 @@ const LiveChart = defineComponent({
 const optionsOf = (options: readonly (string | undefined)[] | undefined): string[] =>
   (options ?? []).filter((option): option is string => typeof option === "string");
 
+/** What a `Select` shows for a variable that is not set: every value (a query that is not given the argument reads all of them). */
+const UNSET_LABEL = "All";
+
 const Select = defineComponent({
   ...schema.Select,
   component: ({ props }) => {
     const id = useId();
     const field = useStateField(props.label ?? "", props.value);
     const options = optionsOf(props.options);
+    const value = typeof field.value === "string" ? field.value : "";
+    // What is shown is what is queried: an unset variable has its own first option, and a value that
+    // is not in the list (the screen will say so) is shown as itself, never as the first option.
+    const odd = value !== "" && !options.includes(value);
     return (
       <div className="filter">
         <label htmlFor={id}>{props.label}</label>{" "}
-        <select id={id} value={field.value ?? ""} onChange={(event) => field.setValue(event.target.value)}>
+        <select id={id} value={value} onChange={(event) => field.setValue(event.target.value)}>
+          {value === "" && <option value="">{UNSET_LABEL}</option>}
+          {odd && <option value={value}>{value}</option>}
           {options.map((option) => (
             <option key={option} value={option}>
               {option}

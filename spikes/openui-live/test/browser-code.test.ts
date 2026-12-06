@@ -27,3 +27,22 @@ test("the example environment file has no secret in it and no value for the mode
   expect(assigned.every((line) => line.startsWith("VITE_"))).toBe(true);
   expect(assigned.find((line) => line.startsWith("VITE_VITRAL_DEV_TOKEN="))).toBe("VITE_VITRAL_DEV_TOKEN=");
 });
+
+test("the page sets the flag that keeps OpenUI's inspect widget (a script from a CDN) from loading", () => {
+  // src/no-devtools.ts sets the flag, so it must run before anything that imports @openuidev/react-lang.
+  const main = readFileSync(join(root, "src/main.tsx"), "utf8");
+  const first = /^\s*import\s[^;]*?["']([^"']+)["'];?/m.exec(main.replace(/^\s*\/\/.*$/gm, ""));
+  expect(
+    first?.[1],
+    "The first import of src/main.tsx must be \"./no-devtools\": it sets the flag that stops OpenUI's inspect widget from loading a script from a CDN. Put the import back at the top.",
+  ).toBe("./no-devtools");
+  expect(readFileSync(join(root, "src/no-devtools.ts"), "utf8")).toContain('Symbol.for("openui.devtools.autoMount")');
+
+  // The flag is the one @openuidev/react-lang checks before it mounts the widget. A new version may
+  // rename it, and then the widget would load from the CDN without anyone noticing.
+  const library = readFileSync(join(root, "node_modules/@openuidev/react-lang/dist/index.mjs"), "utf8");
+  expect(
+    library.includes('Symbol.for("openui.devtools.autoMount")'),
+    'node_modules/@openuidev/react-lang/dist/index.mjs no longer contains Symbol.for("openui.devtools.autoMount"). Read what the installed version checks before it mounts its inspect widget, update src/no-devtools.ts to set that, and update this test. Do not ship the version bump until then: the widget loads a script from cdn.jsdelivr.net.',
+  ).toBe(true);
+});

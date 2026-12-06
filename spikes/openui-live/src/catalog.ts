@@ -14,6 +14,8 @@ export const MAX_ROWS = 200;
 
 /** What the template's reads take as `limit`: 1 to 200, 100 by default. */
 const LIMIT_MAX = 200;
+/** The rows a read returns when `limit` is left out (`CRM_DEFAULT_LIMIT` in the template). */
+export const DEFAULT_LIMIT = 100;
 
 /** `cents` is a whole number of cents; `time` is milliseconds since the epoch. */
 export type ColumnType = "text" | "number" | "cents" | "time";
@@ -54,7 +56,7 @@ const limit: CatalogArg = {
   name: "limit",
   type: "number",
   optional: true,
-  description: `How many rows to read, 1 to ${LIMIT_MAX} (default 100)`,
+  description: `How many rows to read, 1 to ${LIMIT_MAX} (default ${DEFAULT_LIMIT})`,
   min: 1,
   max: LIMIT_MAX,
 };

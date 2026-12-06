@@ -3,10 +3,10 @@
 // calls live components, not OpenUI's `Query` or `Mutation`: tool calling is off, `$variables`
 // (filters) are on.
 //
-// Node runs this file without a build (the proxy and `npm run prompt` import it), so its imports
+// Node runs this file without a build (the proxy and `bun run prompt` import it), so its imports
 // name the `.ts` file.
 import { createLibrary, type PromptOptions } from "@openuidev/lang-core";
-import { CATALOG, CRM_STAGES, MAX_ROWS, type CatalogArg, type CatalogQuery } from "./catalog.ts";
+import { CATALOG, CRM_STAGES, DEFAULT_LIMIT, MAX_ROWS, type CatalogArg, type CatalogQuery } from "./catalog.ts";
 import { COMPONENT_GROUPS, DEFINITIONS, ROOT } from "./schemas.ts";
 
 /** The library of src/library.tsx without its renderers: same definitions, same prompt. */
@@ -58,6 +58,7 @@ const RULES = [
   "`args` is an object of literal values or $variables, for example {stage: $stage} or {}. Leave out what you do not need.",
   'Never write a tenant id or any other identifier of a team or user: the app adds the tenant itself, and no arg of any query takes one.',
   "The screen only reads. No mutations, no forms, no buttons that change data.",
+  `Counts and sums read at most \`limit\` rows per query (${DEFAULT_LIMIT} when \`limit\` is left out, at most ${MAX_ROWS}); a number or chart that reaches it is shown as capped ("${DEFAULT_LIMIT}+"). Do not present a capped count as a total.`,
   `Tables show at most ${MAX_ROWS} rows. Keep the screen small: a title, at most one or two filters and a few tables, charts and numbers.`,
   'A filter must be read: declare `$name = "default"`, pass `$name` as the last argument of Select or SegmentedFilter, and use `$name` in the args of a table, chart or number. The default must be one of the options.',
   'For a filter on a stage, offer "all" and the stages, and pass {stage: $stage}: "all" reads every stage.',

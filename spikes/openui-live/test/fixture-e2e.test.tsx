@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { act } from "react";
 import { SAMPLES } from "../src/fixtures/canned-screens";
 import { createFakeLlm } from "../src/fixtures/fake-llm";
+import type { Generate } from "../src/llm";
 import { library } from "../src/library";
 import { mount, useDom } from "./dom";
 
@@ -11,31 +12,28 @@ const alerts = (container: HTMLElement) => container.querySelectorAll('[role="al
 const titles = (container: HTMLElement) => [...container.querySelectorAll("tbody tr td:first-child")].map((cell) => cell.textContent);
 
 test("a canned screen streams through the fake model into the Renderer, shows the fixture rows, and redraws when the data changes, with no second generation", async () => {
+  // The model is wrapped in a spy: `generations` counts the calls that really reach it.
   let generations = 0;
-  const fake = createFakeLlm({ chunkChars: 9, delayMs: 0 });
+  const model = createFakeLlm({ chunkChars: 9, delayMs: 0 });
+  const generate: Generate = (request, options) => {
+    generations += 1;
+    return model(request, options);
+  };
   const page = await mount(null, { isStreaming: true });
 
-  // The page does this in src/App.tsx: ask once, append every piece, render again each time.
-  let written = "";
-  let renders = 0;
-  generations += 1;
-  await fake(SAMPLES[0]!.request, {
-    onText: (piece) => {
-      written += piece;
-      renders += 1;
-    },
-  });
-  expect(renders).toBeGreaterThan(5);
-  // Replay the pieces: no error may show at any point of the stream.
+  // The page does this in src/App.tsx: ask once and keep every piece.
   const pieces: string[] = [];
-  await fake(SAMPLES[0]!.request, { onText: (piece) => void pieces.push(piece) });
-  let prefix = "";
+  await generate(SAMPLES[0]!.request, { onText: (piece) => void pieces.push(piece) });
+  expect(generations).toBe(1);
+  expect(pieces.length).toBeGreaterThan(5);
+  // Render again after each piece: no error may show at any point of the stream.
+  let written = "";
   for (const piece of pieces) {
-    prefix += piece;
-    await page.show(prefix, true);
+    written += piece;
+    await page.show(written, true);
     expect(alerts(page.container)).toBe(0);
   }
-  expect(prefix).toBe(written);
+  expect(written).toBe(SAMPLES[0]!.screen);
   await page.show(written, false);
 
   // The table shows the fixture rows, newest move first within each stage.
@@ -49,6 +47,8 @@ test("a canned screen streams through the fake model into the Renderer, shows th
   await page.settle();
   expect(page.container.querySelectorAll("tbody tr")).toHaveLength(10);
   expect(titles(page.container)).toContain("Northwind pilot extension");
+  // The screen changed because the data did, not because the model was asked again.
+  expect(generations).toBe(1);
 
   // A stage move: the oldest "lead" deal goes to "qualified"; its row's stage cell follows.
   await act(async () => page.client.change());

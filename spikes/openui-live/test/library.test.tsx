@@ -95,6 +95,34 @@ total = Stat("Value", "crmDealsByStage", {}, "sum", "amountCents")
     await page.unmount();
   });
 
+  test("a count or a sum that reached the row limit says so: \"N+\" and a capped hint; below the limit it does not", async () => {
+    // The seed has 2 deals in "lead", 9 in all. limit 2 on "lead" is reached; limit 5 on "won" (2 deals) is not.
+    const page = await mount(`root = Screen("Test", [capped, sum, fanned, exact])
+capped = Stat("Lead deals", "crmDealsByStage", {stage: "lead", limit: 2}, "count")
+sum = Stat("Lead value", "crmDealsByStage", {stage: "lead", limit: 2}, "sum", "amountCents")
+fanned = Stat("All deals", "crmDealsByStage", {limit: 2}, "count")
+exact = Stat("Won deals", "crmDealsByStage", {stage: "won", limit: 5}, "count")
+`);
+    const stats = [...page.container.querySelectorAll(".stat")];
+    const shown = stats.map((stat) => [stat.querySelector(".stat-value")?.textContent, stat.querySelector(".stat-hint")?.textContent ?? null]);
+    expect(shown[0]).toEqual(["2+", "capped: read up to the row limit"]);
+    expect(shown[1]![0]).toBe("16,500.00+");
+    expect(shown[1]![1]).toContain("capped");
+    // Fan-out over every stage: lead, qualified, proposal and won have 2 deals each (capped), lost has 1: 9 rows.
+    expect(shown[2]![0]).toBe("9+");
+    expect(shown[3]).toEqual(["2", null]);
+    await page.unmount();
+  });
+
+  test("a chart that reached the row limit says so", async () => {
+    const capped = await mount(screen('LiveChart("bar", "crmDealsByStage", {limit: 2}, "stage", "count")'));
+    expect(capped.text()).toContain("Capped");
+    await capped.unmount();
+    const whole = await mount(screen('LiveChart("bar", "crmDealsByStage", {}, "stage", "count")'));
+    expect(whole.text()).not.toContain("Capped");
+    await whole.unmount();
+  });
+
   test("a chart is an SVG with a point per category and a text summary", async () => {
     const bar = await mount(screen('LiveChart("bar", "crmDealsByStage", {}, "stage", "sum", "amountCents")'));
     expect(bar.container.querySelectorAll("svg rect")).toHaveLength(5);
@@ -203,6 +231,35 @@ table = LiveTable("crmDealsByStage", {stage: $stage}, ["title", "stage"])
     await page.settle();
     const stagesShown = [...page.container.querySelectorAll("tbody tr td:nth-child(2)")].map((cell) => cell.textContent);
     expect(new Set(stagesShown)).toEqual(new Set(["lead"]));
+    await page.unmount();
+  });
+
+  test("a Select whose variable is not set shows an explicit \"All\" option, and what it shows is what is queried", async () => {
+    const page = await mount(`root = Screen("Deals", [filter, table])
+filter = Select("Stage", ["lead", "won"], $stage)
+table = LiveTable("crmDealsByStage", {stage: $stage}, ["title", "stage"])
+`);
+    const select = page.container.querySelector("select")!;
+    expect([...select.options].map((option) => option.value)).toEqual(["", "lead", "won"]);
+    expect(select.options[select.selectedIndex]!.textContent).toBe("All");
+    // The table reads every stage, which is what "All" says.
+    const stagesShown = () => new Set([...page.container.querySelectorAll("tbody tr td:nth-child(2)")].map((cell) => cell.textContent));
+    expect(stagesShown()).toEqual(new Set(["lead", "qualified", "proposal", "won", "lost"]));
+    await act(async () => {
+      select.value = "won";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.settle();
+    expect(stagesShown()).toEqual(new Set(["won"]));
+    expect(select.value).toBe("won");
+    await page.unmount();
+  });
+
+  test("a Select whose default is in its options adds no extra option", async () => {
+    const page = await mount(program.replace("SegmentedFilter", "Select"));
+    const select = page.container.querySelector("select")!;
+    expect([...select.options].map((option) => option.value)).toEqual(["all", "lead", "won"]);
+    expect(select.value).toBe("all");
     await page.unmount();
   });
 

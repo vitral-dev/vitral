@@ -62,5 +62,13 @@ jobs:
         run: bun run typecheck
       - name: Tests (catalog against the CRM template, prompt snapshot, components, fixture end to end, proxy)
         run: bun test
-      - name: Build
-        run: bun run vite build
+      - name: Build, and check that the development token is not in the bundle
+        env:
+          # A production build must not carry the development token (src/client.ts reads it only in
+          # development mode). Build with a canary in its place and look for it in the output. The grep
+          # must stay the last command: bash -e ignores a failed `!` command anywhere else.
+          VITE_GENUI_MODE: live
+          VITE_VITRAL_DEV_TOKEN: canary-not-a-token
+        run: |
+          bun run vite build
+          ! grep -r canary-not-a-token dist

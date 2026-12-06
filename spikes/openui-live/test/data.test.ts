@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { findColumn, findQuery } from "../src/catalog";
-import { formatCell, formatTotal, points, rowsOf, sum } from "../src/data";
+import { check, findColumn, findQuery } from "../src/catalog";
+import { formatCell, formatTotal, isCapped, points, rowsOf, sum } from "../src/data";
 import { prepareChart, prepareStat, prepareTable } from "../src/prepare";
 
 describe("rowsOf", () => {
@@ -74,5 +74,46 @@ describe("what a live component prepares from its props", () => {
     expect(prepareStat({ query: "crmDealsByStage", args: {}, aggregate: "sum", column: "amountCents" })).toMatchObject({ kind: "ready" });
     expect(prepareChart({ kind: "line", query: "crmDealsByStage", args: { stage: "won" }, categoryColumn: "stage", aggregate: "count" })).toMatchObject({ kind: "ready" });
     expect(findColumn(findQuery("crmDealsByStage")!, "amountCents")?.type).toBe("cents");
+  });
+});
+
+describe("isCapped", () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `r${i}` }));
+  const requests = (fn: string, args: unknown) => {
+    const checked = check(fn, args);
+    if (!checked.ok) throw new Error(checked.error);
+    return { query: checked.query, requests: checked.requests };
+  };
+
+  test("is true when a request returned as many rows as its limit, and false below it", () => {
+    const { query, requests: asked } = requests("crmCompaniesList", { limit: 3 });
+    expect(isCapped(query, asked, [rows(3)])).toBe(true);
+    expect(isCapped(query, asked, [rows(2)])).toBe(false);
+    expect(isCapped(query, asked, [rows(0)])).toBe(false);
+  });
+
+  test("reads the default limit (100) when none is given", () => {
+    const { query, requests: asked } = requests("crmCompaniesList", {});
+    expect(isCapped(query, asked, [rows(100)])).toBe(true);
+    expect(isCapped(query, asked, [rows(99)])).toBe(false);
+  });
+
+  test("with one request per stage, one capped stage is enough", () => {
+    const { query, requests: asked } = requests("crmDealsByStage", { limit: 2 });
+    expect(asked).toHaveLength(5);
+    expect(isCapped(query, asked, [rows(1), rows(2), rows(0), rows(0), rows(0)])).toBe(true);
+    expect(isCapped(query, asked, [rows(1), rows(1), rows(0), rows(0), rows(0)])).toBe(false);
+  });
+
+  test("checks each list of crmTasksDue on its own, since the template takes the limit of each", () => {
+    const { query, requests: asked } = requests("crmTasksDue", { limit: 2 });
+    expect(isCapped(query, asked, [{ overdue: rows(2), open: rows(0) }])).toBe(true);
+    expect(isCapped(query, asked, [{ overdue: rows(1), open: rows(2) }])).toBe(true);
+    expect(isCapped(query, asked, [{ overdue: rows(1), open: rows(1) }])).toBe(false);
+  });
+
+  test("does not trust the shape of an answer", () => {
+    const { query, requests: asked } = requests("crmTasksDue", { limit: 1 });
+    for (const result of [null, 3, "x", {}, { overdue: "no", open: 7 }, undefined]) expect(isCapped(query, asked, [result])).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import type { CatalogQuery, Request } from "./catalog";
-import { rowsOf, type Row } from "./data";
+import { isCapped, rowsOf, type Row } from "./data";
 
 /** The tenant the host runs every query for. A screen cannot choose it. */
 const TenantContext = createContext<string | null>(null);
@@ -116,7 +116,8 @@ function Frame({ results, children }: { results: Results; children: (results: Re
 /**
  * Shows `children(rows)` for the live rows of `query`. `requests` come from `check` in the catalog.
  * Until every request has answered it shows a skeleton; the engine refusing one shows an error with a
- * retry; an empty result is left to `children` (it gets `[]`).
+ * retry; an empty result is left to `children` (it gets `[]`). `capped` is true when a request
+ * returned as many rows as its `limit`: the rows may be only part of the data.
  */
 export function LiveRows({
   query,
@@ -125,7 +126,7 @@ export function LiveRows({
 }: {
   query: CatalogQuery;
   requests: readonly Request[];
-  children: (rows: Row[]) => ReactNode;
+  children: (rows: Row[], capped: boolean) => ReactNode;
 }) {
   const tenantId = useContext(TenantContext);
   if (tenantId === null) return <Problem>No tenant is set: wrap the screen in a TenantProvider.</Problem>;
@@ -137,7 +138,7 @@ export function LiveRows({
         requests={requests}
         tenantId={tenantId}
         done={[]}
-        render={(results) => <Frame results={results}>{(loaded) => children(rowsOf(query, loaded))}</Frame>}
+        render={(results) => <Frame results={results}>{(loaded) => children(rowsOf(query, loaded), isCapped(query, requests, loaded))}</Frame>}
       />
     </RefusedBoundary>
   );

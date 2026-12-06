@@ -44,7 +44,7 @@ describe("system prompt", () => {
     for (const pattern of secrets) expect(prompt).not.toMatch(pattern);
   });
 
-  test("matches prompt.snapshot.txt (regenerate with `npm run prompt:snapshot`)", () => {
+  test("matches prompt.snapshot.txt (regenerate with `bun run prompt:snapshot`)", () => {
     const snapshot = readFileSync(fileURLToPath(new URL("../prompt.snapshot.txt", import.meta.url)), "utf8");
     expect(`${prompt}\n`).toBe(snapshot);
   });
