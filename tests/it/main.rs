@@ -40,6 +40,7 @@ mod crypto;
 mod effects;
 mod external_writes;
 mod external_writes_delay;
+mod external_writes_edges;
 mod external_writes_reconcile;
 mod files;
 mod http_api;

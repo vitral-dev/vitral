@@ -128,6 +128,11 @@ impl WideGate {
         out
     }
 
+    /// `scope` has a table-wide change waiting for its wake.
+    pub fn is_held(&self, scope: &str) -> bool {
+        self.held.contains_key(scope)
+    }
+
     /// The wake of `scope` fired: its held change comes due at the next [`split`](Self::split),
     /// and the quiet period starts over from now.
     pub fn fire(&mut self, now: Instant, scope: &str) {

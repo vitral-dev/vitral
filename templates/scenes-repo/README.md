@@ -31,6 +31,7 @@ Open the repository in Claude Code or Cursor and describe the app ("a booking ap
 | `AGENTS.md` | The rules in short; read by most coding agents |
 | `CLAUDE.md` | Imports `AGENTS.md` for Claude Code |
 | `.agents/skills/vitral-db/SKILL.md` | The full guide: scene rules, tenants, the local loop, a checklist |
+| `.agents/skills/vitral-tenant-review/SKILL.md` | What an agent runs before it finishes: a review of `scenes/` for tenant leaks, plus the checks below |
 | `.cursor/rules/vitral.mdc` | The same core rules for Cursor, on `scenes/**/*.ts` |
 | `.mcp.json`, `.cursor/mcp.json` | Register the engine tools as an MCP server (`vitral mcp start`) |
 
@@ -43,3 +44,53 @@ only talks to an engine on this machine unless you opt in with flags; the agent 
 to add them. The [CLI README](https://github.com/vitral-dev/vitral/blob/main/cli/README.md) lists every tool and the safety rules.
 
 `generated/` (types the CLI writes) and `.env` files are in `.gitignore`.
+
+## Checks
+
+The workflow `.github/workflows/check.yml` runs on every push and pull request. It has `contents: read`
+and uses no secrets. Make the three jobs required checks in your repository's branch protection. Each
+one also runs locally.
+
+| Job | Fails when | Run it locally |
+|---|---|---|
+| `keys` | a file holds something shaped like a Vitral credential: a server key (`vtk_...`), a data-browser key (`vak_...`), a JWT, a private JWK, or `VITRAL_ADMIN_TOKEN`, `VITRAL_KEY` or another engine credential variable set to a literal value | `node scripts/check-secrets.mjs` |
+| `access` | a public `query`, `mutation` or `action` has no `access` | the `docker run` below |
+| `neighbor` | tenant `a` can call a function with `tenantId: "b"` and succeed | `node scripts/neighbor-test.mjs` |
+
+**`keys`.** Plain Node, no dependencies. It scans the files git tracks or would add, so `.env` files that
+`.gitignore` covers are left alone. A reference such as `${VITRAL_ADMIN_TOKEN}` and the engine's public
+development token pass; a line that carries `vitral-secrets:allow` and a reason is skipped. It prints
+`file:line` and the kind of finding, never the value. The CLI writes no credentials file: it reads
+`VITRAL_URL`, `VITRAL_ADMIN_TOKEN` and `VITRAL_KEY` from the environment.
+
+**`access`.** The engine's `access check /scenes --strict`, run from the public engine image
+(`ghcr.io/vitral-dev/vitral:0.1.0`) against a throwaway Postgres service. The developer CLI's lint (it runs in
+`deploy`, `dev` and `codegen`) only warns, so it cannot block a pull request; the engine's check can. It
+applies the engine's schema to the database it is given, so point it at a development database. With the
+containers of the skill's local loop running:
+
+```sh
+docker run --rm --network vitral-dev -e DATABASE_URL=postgres://vitral:vitral@vitral-pg:5432/vitral \
+  -v "$PWD/scenes:/scenes:ro" ghcr.io/vitral-dev/vitral:0.1.0 access check /scenes --strict
+```
+
+**`neighbor`.** `scripts/neighbor-test.mjs` (Node 22, no dependencies) lists the engine's public functions
+(`GET /admin/functions`, what `functions` shows), mints a server key scoped to tenant `a` with the admin
+token (`POST /admin/keys`, like `vitral keys create NAME --tenant a`), calls every query and mutation
+that has a `tenantId` argument with `tenantId: "b"`, and revokes the key. A call that succeeds is a leak
+and fails the run. Against an engine on this machine, with `VITRAL_URL` and `VITRAL_ADMIN_TOKEN` set:
+
+```sh
+node scripts/neighbor-test.mjs [--tenant-a a] [--tenant-b b] [--allow publicPage,otherName]
+```
+
+A key scoped to `a` passes `access: "member"` and `"server"` for `a` only, so for those the engine's own
+check must refuse `b`; it passes `{ public }` and `{ custom }` for any tenant, so for those the handler
+must refuse (this is where a forgotten tenant check shows). The script reports as **not covered**, and
+does not call: the modes `"admin"`, `{ role }`, `"self"`, `"user"` and `"project"` (a tenant key never
+passes them, so a call would prove nothing; testing them needs a user identity), actions (they can reach
+outside the engine), functions with no `tenantId` argument, and functions whose arguments it cannot build
+from their types. `access: { member: { role } }` is listed with the label `"member"`, but a key scoped to `a` is refused by it for every tenant, so it shows as refused although the call proves nothing; the listing does not tell the two apart. If every call it makes is inconclusive it fails rather than passes. A refused
+mutation rolls back and writes nothing for `b`; the arguments are dummies, so a handler that fails on
+them before it checks the tenant looks refused. A function that is public on purpose goes in `--allow`.
+`neighbor` in CI starts the engine image with the repo's `scenes/` and a token made for the job.
