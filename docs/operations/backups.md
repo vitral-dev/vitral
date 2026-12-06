@@ -209,9 +209,9 @@ For a new server: create the empty database (with `vector`), set the same variab
 
 If `VITRAL_EXTERNAL_WRITES` is on, read the next section before you restore.
 
-## Direct Postgres writes (experimental)
+## Direct Postgres writes (beta)
 
-This applies when the engine runs with [`VITRAL_EXTERNAL_WRITES`](external-writes.md) (experimental,
+This applies when the engine runs with [`VITRAL_EXTERNAL_WRITES`](external-writes.md) (beta,
 off by default). With it off there is nothing extra in a backup.
 
 ### What is in the dump

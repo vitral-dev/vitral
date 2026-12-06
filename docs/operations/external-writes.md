@@ -1,8 +1,18 @@
-# Writes made directly in Postgres (experimental, off by default)
+# Writes made directly in Postgres (beta, off by default)
 
-> **Experimental.** This is a spike: it is off unless you opt in, it has known gaps (see "What it
-> does not do"), and its behavior may change. With `VITRAL_EXTERNAL_WRITES` unset the engine behaves
-> exactly as before: nothing is installed and nothing changes for writers or readers.
+> **Beta.** This feature is opt-in and off by default, meant for self-hosted deployments whose
+> writers you trust. With `VITRAL_EXTERNAL_WRITES` unset the engine behaves exactly as before:
+> nothing is installed and nothing changes for writers or readers. Turned on, it has known limits
+> (see "What it does not do"), among them:
+>
+> - It covers rows of `documents` only, not physical tables you created yourself.
+> - Writers are trusted: a raw write skips the engine's schema checks, quotas and access rules.
+> - A write made while a trigger was off is repaired by the [watchdog](#the-watchdog) only if the
+>   watchdog sees it.
+> - The documented deployment is one engine replica.
+>
+> Live queries typically re-run a second or two after the write; table-wide changes can wait up to
+> `VITRAL_EXT_GLOBAL_MIN_SECS` more. Behavior may still change in minor releases.
 
 A live query normally re-runs when a Vitral mutation commits. A row of `documents` written some
 other way (psql, a worker, an import script) writes no change record, so a running subscription
@@ -24,7 +34,7 @@ VITRAL_EXTERNAL_WRITES='*'                # every table that is not reserved
 
 Names are document table names (`table_name`); `*` is a wildcard. The `_auth` tables and the other
 reserved names are never captured. The other variables are in
-[docs/configuration.md](../configuration.md#writes-made-directly-in-postgres-experimental).
+[docs/configuration.md](../configuration.md#writes-made-directly-in-postgres-beta).
 Every process that runs against the same schema (a separate worker, the old and the new process of
 a rolling deploy) must use the same `VITRAL_EXTERNAL_WRITES` and `VITRAL_EXT_*` settings and the
 same version: there is one install per schema. See
@@ -652,7 +662,7 @@ To go back: disable first, then downgrade. An older engine does not know the new
 record.
 
 Backups and restores of a deployment with the feature on are in
-[backups.md](backups.md#direct-postgres-writes-experimental).
+[backups.md](backups.md#direct-postgres-writes-beta).
 
 ## What it does not do
 

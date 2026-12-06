@@ -196,4 +196,4 @@ never put that `auth.config.json` or key in a deployment that is not on your mac
 - [docs/operations/effects.md](operations/effects.md): the recorded steps of actions and their
   retention.
 - [docs/operations/external-writes.md](operations/external-writes.md): live queries over rows
-  written straight to Postgres (experimental, off by default).
+  written straight to Postgres (beta, off by default).

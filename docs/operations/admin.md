@@ -1,6 +1,6 @@
 # Admin API: keys, data-browser keys, export, external writes, and development deploy
 
-`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/external-write` is the [experimental](external-writes.md) way to announce writes made directly in Postgres. `/admin/deploy`, `/admin/codegen`, `/admin/functions` and `/admin/components` are the development hot reload (see [Development deploy](#development-deploy) and [Components](#components)).
+`/admin/keys`, `/admin/admin-keys` and `/admin/export` do over HTTP what `vitral keys`, `vitral admin-keys` and `vitral export` do today, against the engine that is already running. They are generic: they work the same for anyone who self-hosts. `/admin/external-write` is the [beta](external-writes.md) way to announce writes made directly in Postgres. `/admin/deploy`, `/admin/codegen`, `/admin/functions` and `/admin/components` are the development hot reload (see [Development deploy](#development-deploy) and [Components](#components)).
 
 ## Auth
 
@@ -77,7 +77,7 @@ curl -sS -o export.zip -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
 
 There is no route for jobs: jobs that are overdue when a deployment is reactivated run as usual.
 
-## External writes (experimental)
+## External writes (beta)
 
 `POST /admin/external-write` tells the engine that rows of a document table changed in a way it did
 not see (a write made with the triggers disabled, a restore, a migration), so live queries re-run

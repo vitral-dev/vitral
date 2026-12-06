@@ -228,13 +228,13 @@ a cron.
 | `VITRAL_PG_DUMP` | `pg_dump` | `pg_dump` binary (client 17 or newer). |
 | `VITRAL_PG_RESTORE` | `pg_restore` | `pg_restore` binary. |
 
-### Writes made directly in Postgres (experimental)
+### Writes made directly in Postgres (beta)
 
 Off unless `VITRAL_EXTERNAL_WRITES` names tables. More in
 [docs/operations/external-writes.md](operations/external-writes.md). Every process on the same
 schema must use the same `VITRAL_EXTERNAL_WRITES` and `VITRAL_EXT_*` settings. With it on, `POST
 /admin/external-write` (admin token) announces writes the triggers did not see; with it off the
-route answers 409 (see [the admin API](operations/admin.md#external-writes-experimental)).
+route answers 409 (see [the admin API](operations/admin.md#external-writes-beta)).
 
 | variable | default | what it does |
 |---|---|---|
