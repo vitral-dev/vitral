@@ -48,6 +48,9 @@ const MISSING_OK = [
   "scenes/booking.ts",
   // Files of the engine repository that the front end's texts point at (the next test checks they exist there).
   ...["scripts/dev-identity.ts", "client/vitral.ts", "client/react.tsx", "client/http.ts", "client/LICENSE"],
+  "scenes/vitral.d.ts", // the editor types of the engine repository (the next test checks the file there)
+  "target/release/vitral", // the engine binary built from the engine repository
+  "./data/files", // where an engine started from source puts uploaded files, relative to where it runs
   ".vitral-dev/", // git ignores it; the development identity script writes it
   "dist/", // the front end's build output; git ignores it
   "web/.env.local", // made by the developer from web/.env.example; git ignores it
@@ -128,12 +131,15 @@ export function vitralCommands(text: string): Array<{ first: string; second: str
   return out;
 }
 
-/** The words after `exec <container> vitral` in code: commands of the engine binary, not of the developer CLI. */
+/**
+ * The words after `exec <container> vitral` or `target/release/vitral` in code: commands of the engine
+ * binary (the image's, or one built from source), not of the developer CLI.
+ */
 export function engineCommands(text: string): string[] {
   const { prose, fences } = splitFences(text);
   const code = [...fences, ...[...prose.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]!)];
   return code.flatMap((block) =>
-    [...block.matchAll(/\bexec \S+ vitral\s+([a-z][a-z-]*)(?![\w-])(?:\s+([a-z][a-z-]*)(?![\w-]))?/g)].map((m) =>
+    [...block.matchAll(/(?:\bexec \S+ |target\/release\/)vitral\s+([a-z][a-z-]*)(?![\w-])(?:\s+([a-z][a-z-]*)(?![\w-]))?/g)].map((m) =>
       // Only `keys` and `admin-keys` have a second word worth checking (`create`, `list`, ...).
       m[2] !== undefined && SUB_COMMANDS.includes(m[1]!) ? `${m[1]} ${m[2]}` : m[1]!,
     ),
@@ -265,7 +271,7 @@ describe("templates/scenes-repo agent files", () => {
 
   test("the engine files the texts name exist in the engine repository", () => {
     expect(existsSync(join(repo, "scenes/orgs/orgs.ts"))).toBe(true);
-    for (const f of ["scripts/dev-identity.ts", "client/vitral.ts", "client/react.tsx", "client/http.ts", "client/LICENSE"]) {
+    for (const f of ["scripts/dev-identity.ts", "client/vitral.ts", "client/react.tsx", "client/http.ts", "client/LICENSE", "scenes/vitral.d.ts"]) {
       expect({ f, exists: existsSync(join(repo, f)) }).toEqual({ f, exists: true });
     }
   });
@@ -347,9 +353,10 @@ describe("templates/scenes-repo agent files", () => {
   });
 
   test("the MCP files are JSON, point at the local engine and hold no token", () => {
-    for (const [file, ref] of [
-      [".mcp.json", "${VITRAL_ADMIN_TOKEN}"],
-      [".cursor/mcp.json", "${env:VITRAL_ADMIN_TOKEN}"],
+    for (const [file, ref, url] of [
+      [".mcp.json", "${VITRAL_ADMIN_TOKEN}", "${VITRAL_URL:-http://127.0.0.1:8787}"],
+      // Cursor's documented `${env:NAME}` is used for the token; the URL stays a literal.
+      [".cursor/mcp.json", "${env:VITRAL_ADMIN_TOKEN}", "http://127.0.0.1:8787"],
     ] as const) {
       const raw = read(file);
       const json = JSON.parse(raw) as { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> };
@@ -358,7 +365,11 @@ describe("templates/scenes-repo agent files", () => {
       // Pinned to the version of the engine image the skill starts, so the editor does not drift.
       expect(server.args.slice(0, 2)).toEqual(["-y", `@vitral-dev/cli@${cliVersion}`]);
       expect(server.args.slice(2)).toEqual(["mcp", "start"]);
-      expect(isLocalUrl(server.env.VITRAL_URL!)).toBe(true);
+      expect(server.env.VITRAL_URL).toBe(url);
+      // Claude Code expands `${VAR:-default}`; the default (or the literal) is the engine the skill starts.
+      const fallback = /^\$\{VITRAL_URL:-([^}]+)\}$/.exec(server.env.VITRAL_URL!)?.[1] ?? server.env.VITRAL_URL!;
+      expect(isLocalUrl(fallback)).toBe(true);
+      expect(fallback).toBe("http://127.0.0.1:8787");
       // The credential is a reference to the developer's environment, never a value.
       expect(server.env.VITRAL_ADMIN_TOKEN).toBe(ref);
       for (const [name, value] of Object.entries(server.env)) {
@@ -406,6 +417,190 @@ describe("templates/scenes-repo agent files", () => {
     ]) {
       expect({ needle, present: skill.includes(needle) }).toEqual({ needle, present: true });
     }
+  });
+});
+
+describe("templates/scenes-repo guidance: engine, access, reminders", () => {
+  const skill = () => read(".agents/skills/vitral-db/SKILL.md");
+  const review = () => read(".agents/skills/vitral-tenant-review/SKILL.md");
+  const engineSrc = () =>
+    readdirSync(join(repo, "src"))
+      .filter((f) => f.endsWith(".rs"))
+      .map((f) => readFileSync(join(repo, "src", f), "utf8"))
+      .join("\n");
+  const cliSrc = () => filesUnder(join(repo, "cli/src")).map((f) => readFileSync(f, "utf8")).join("\n");
+
+  test("the engine variables the texts name are read by the engine or the CLI", () => {
+    const engine = engineSrc();
+    const cli = cliSrc();
+    // The no-Docker block: the variables it sets, and that the engine binary starts with no argument.
+    for (const name of ["DATABASE_URL", "PORT", "VITRAL_BIND", "VITRAL_SCENES_SOURCE", "VITRAL_ACCESS", "VITRAL_ADMIN_TOKEN"]) {
+      expect({ name, read: engine.includes(`"${name}"`) || engine.includes(`${name}`) }).toEqual({ name, read: true });
+    }
+    expect(engine).toMatch(/env::var\("PORT"\)/);
+    expect(engine).toMatch(/env::var\("VITRAL_BIND"\)/);
+    expect(engine).toContain("None => serve().await");
+    // Every VITRAL_* name in the texts exists in the engine or the CLI.
+    for (const file of TEXTS) {
+      for (const m of read(file).matchAll(/\b(VITRAL_[A-Z][A-Z_]*[A-Z])\b/g)) {
+        const name = m[1]!;
+        expect({ file, name, known: engine.includes(name) || cli.includes(name) }).toEqual({ file, name, known: true });
+      }
+    }
+    // The binary the skill runs is the `vitral` bin of this crate.
+    expect(readFileSync(join(repo, "Cargo.toml"), "utf8")).toMatch(/\[\[bin\]\]\nname = "vitral"/);
+  });
+
+  test("the skill says VITRAL_BIND is a host and the port is PORT, and has a no-Docker start", () => {
+    const text = skill();
+    expect(text).toContain("`VITRAL_BIND` is a host only");
+    expect(text).toContain("the port is `PORT`");
+    expect(text).toMatch(/Without Docker/);
+    expect(text).toMatch(/VITRAL_SCENES_SOURCE=push[\s\S]*target\/release\/vitral/);
+    // The engine takes the bind as a host: `host:port` would be a lookup error.
+    expect(engineSrc()).toContain('&format!("{bind}:{port}")');
+  });
+
+  test("a second port is explained, and the MCP files and texts agree on how VITRAL_URL is used", () => {
+    expect(skill()).toContain("`-p 127.0.0.1:18787:8787`");
+    expect(skill()).toContain("VITRAL_URL=http://127.0.0.1:18787");
+    for (const file of [".agents/skills/vitral-db/SKILL.md", "README.md"]) {
+      expect({ file, status: /`status`/.test(read(file)) && /engine line is your URL/.test(read(file)) }).toEqual({ file, status: true });
+    }
+    expect(read("README.md")).toMatch(/`\.cursor\/mcp\.json` keeps the\s+literal/);
+  });
+
+  test("keys and access check without Docker are real engine commands, and the key is printed once", () => {
+    const mainRs = readFileSync(join(repo, "src/main.rs"), "utf8");
+    expect(engineSubcommands(mainRs).has("access")).toBe(true);
+    expect(engineSubSubcommands(mainRs, "keys").has("create")).toBe(true);
+    expect(mainRs).toContain("Copy it now: it will not be shown again");
+    expect(mainRs).toContain('Some("--tenant")');
+    expect(mainRs).toContain('println!("{}", issued.plaintext)');
+    for (const text of [skill(), review(), read("README.md"), read("web/README.md")]) {
+      expect(text).toContain("<path-to-vitral-checkout>/target/release/vitral");
+    }
+    expect(skill()).toContain("printed once");
+    // A relative `target/release/vitral` does not exist in the developer's repo: every command names the checkout.
+    for (const text of [skill(), review(), read("README.md"), read("web/README.md")]) {
+      expect(text).not.toMatch(/(?<!<path-to-vitral-checkout>\/)target\/release\/vitral\s+(?:access|keys)/);
+      expect(text).not.toMatch(/DATABASE_URL=\S+ target\/release\/vitral/);
+    }
+    expect(review()).toContain('access check "$PWD/scenes" --strict');
+    expect(skill()).toContain("keys create NAME --tenant T");
+    // The reconciled line: the CLI for the loop, the engine binary for start, keys and access check.
+    expect(skill()).not.toContain("never the engine binary");
+    expect(skill()).toMatch(/use it only to start the engine, for `keys` and for\s+`access check`/);
+    expect(review()).toContain("access check \"$PWD/scenes\" --strict");
+  });
+
+  test("a failed run is described the way the CLI prints it", () => {
+    expect(cliSrc()).toContain("`HTTP ${status}${code === \"\" ? \"\" : ` ${code}`}: ${full}`");
+    expect(skill()).toContain("HTTP 400: that time is taken");
+  });
+
+  test("the CRM and booking templates are said to be outside this repository, with the prefixes they use", () => {
+    for (const text of [skill(), read("AGENTS.md")]) {
+      expect(text).toMatch(/not in\s+this repository/);
+      expect(text).toMatch(/cannot fetch them, write the scenes yourself/);
+    }
+    // Prefixes: the booking template's functions and tables start with `res`, the CRM's with `crm`.
+    const booking = readFileSync(join(repo, "templates/booking/scenes/booking.ts"), "utf8");
+    const crm = readFileSync(join(repo, "templates/crm/scenes/crm.ts"), "utf8");
+    for (const name of ["resBook", "res_appointments", "resReminderSweep"]) expect(booking).toContain(name);
+    for (const name of ["crmTaskSweep", "crm_tasks"]) expect(crm).toContain(name);
+    expect(skill()).toMatch(/names start with `res`/);
+    expect(skill()).not.toContain("keep the `res` prefix on what you add.");
+    expect(skill()).toContain("your own file's name as the prefix");
+  });
+
+  test("tables share one flat namespace in the engine, and the texts say to prefix them", () => {
+    const registry = readFileSync(join(repo, "src/registry.rs"), "utf8");
+    // `tables` is keyed by the bare name; a second declaration inserts over the first.
+    expect(registry).toContain("self.tables.insert(name, schema);");
+    expect(registry).toContain("pub tables: BTreeMap<String, String>");
+    expect(skill()).toMatch(/\*\*Tables are global too\*\*/);
+    expect(review()).toContain("table name");
+    expect(read("AGENTS.md")).toContain("table names");
+    expect(read(".cursor/rules/vitral.mdc")).toContain("table names");
+  });
+
+  test("the end customers section matches access.md, the lint and the neighbor script", () => {
+    const text = skill();
+    const section = text.split("## End customers")[1]?.split("\n## ")[0] ?? "";
+    expect(section).toContain('`access: "server"`');
+    expect(section).toContain("only a server key passes it");
+    expect(section).toContain("{ public: \"reason\" }");
+    expect(section).toContain("`--allow name`");
+    expect(section).toContain("wide-access");
+    expect(section).toContain("// vitral:public — reason");
+    const access = readFileSync(join(repo, "docs/operations/access.md"), "utf8");
+    expect(access).toContain('| `"server"` (not in httpAction) |');
+    expect(access).toContain("`{ public: \"reason\" }`");
+    expect(readFileSync(join(repo, "cli/src/lint.ts"), "utf8")).toContain('const PUBLIC_TAG = "vitral:public"');
+    const neighbor = read("scripts/neighbor-test.mjs");
+    expect(neighbor).toContain("--allow");
+    // A tenant-scoped key passes `{ public }` anywhere, so the call succeeds for tenant b (a LEAK unless allowed).
+    expect(neighbor).toContain('if (result === "LEAK" && allow.includes(fn.name)) result = "allowed"');
+    // The CI job runs the script with no --allow: the developer adds it there too.
+    expect(read(WORKFLOW)).not.toContain("--allow");
+    expect(section).toContain(".github/workflows/check.yml");
+    // The httpAction has no "server" mode (the skill says so).
+    expect(section).toContain("`httpAction` cannot use `\"server\"`");
+    expect(readFileSync(join(repo, "scenes/vitral.d.ts"), "utf8")).toContain("type HttpAccess = \"user\" | \"project\" | { public: string };");
+  });
+
+  test("the reminders section names the pattern and its worked example", () => {
+    const section = skill().split("## Reminders and a live")[1]?.split("\n## ")[0] ?? "";
+    for (const needle of ["`now` argument gives a snapshot", "ctx.scheduler.runAt(remindAt", "internalMutation", "reminderDue: true", "resReminderSweep", "not provided by the template"]) {
+      expect({ needle, present: section.includes(needle) }).toEqual({ needle, present: true });
+    }
+    expect(section).toContain("https://github.com/vitral-dev/vitral/tree/main/templates/booking");
+  });
+
+  test("the tenant review states the role form and that { role } functions are not covered by the neighbor script", () => {
+    const text = review();
+    expect(text).toContain('access: { role: ["admin"] }');
+    expect(text).toContain('ctx.auth.requireMember(args.tenantId, { role: ["admin"] })');
+    expect(text).toMatch(/does not cover `\{ role \}` functions/);
+    // The same form is in the members scene the template ships.
+    expect(read("scenes/members.ts")).toContain('{ role: ["admin"] }');
+    expect(read("scenes/members.ts")).toMatch(/requireMember\(tenantId, MEMBERS_ADMIN\)/);
+  });
+
+  test("the scene API cheat sheet only names things that exist in scenes/vitral.d.ts", () => {
+    const dts = readFileSync(join(repo, "scenes/vitral.d.ts"), "utf8");
+    const section = skill().split("## Scene API cheat sheet")[1]?.split("\n## ")[0] ?? "";
+    expect(section.length).toBeGreaterThan(500);
+    const fence = /```ts\n([\s\S]*?)```/.exec(section)?.[1] ?? "";
+    expect(fence.split("\n").length).toBeLessThanOrEqual(25);
+    const isDeclared = (name: string) =>
+      new RegExp(String.raw`declare function ${name}\b`).test(dts) || new RegExp(String.raw`(^|[\s.])${name}\??\s*[(<:]`, "m").test(dts);
+    // Globals and members the sheet must show.
+    const required = [
+      "defineTable", "index", "searchIndex", "vectorIndex", "query", "mutation", "action", "internalQuery", "internalMutation", "internalAction",
+      "get", "insert", "patch", "delete", "where", "withIndex", "filter", "order", "take", "list", "first", "unique", "collect", "paginate",
+      "eq", "gt", "gte", "lt", "lte", "runAt", "getUserIdentity", "kind", "serverKey", "requireMember", "now", "newId", "fetch", "runMutation",
+      "scheduler", "db", "auth", "strict", "protected", "idempotencyKey", "tokenIdentifier", "tenantId",
+      "string", "number", "boolean", "int64", "any", "null", "id", "literal", "optional", "array", "union", "record",
+    ];
+    for (const name of required) {
+      expect({ name, inSheet: new RegExp(String.raw`\b${name}\b`).test(section) }).toEqual({ name, inSheet: true });
+      expect({ name, declared: isDeclared(name) }).toEqual({ name, declared: true });
+    }
+    // Every call the code block makes is declared, whatever it is (so a renamed or invented helper fails).
+    const calls = new Set([...fence.matchAll(/\b([A-Za-z_]\w*)(?=\()/g)].map((m) => m[1]!));
+    for (const name of calls) expect({ call: name, declared: isDeclared(name) }).toEqual({ call: name, declared: true });
+    // The claims under the block.
+    expect(dts).toContain("A table without `defineTable` is unconstrained");
+    expect(dts).toContain("The engine sets `id` and `tenantId`");
+    expect(engineSrc()).toContain("is set by the engine"); // defineTable refuses id and tenantId
+    expect(engineSrc()).toContain("the document has no id"); // insert needs both
+    expect(section).toContain("`defineTable` is optional");
+    expect(section).toContain("do not list them in `defineTable`");
+    // The range rule and the tenant option.
+    expect(dts).toContain("`eq` on a prefix of the index fields, in order; then at most one range");
+    expect(dts).toContain("opts?: TenantOpt");
   });
 });
 
@@ -543,6 +738,7 @@ describe("the checks catch what they are for", () => {
     const engine = engineSubcommands('Some("keys") => a,\n        Some("codegen") => b,\n        Some(cmd) => c,\n');
     expect([...engine].sort()).toEqual(["codegen", "keys"]);
     expect(engineCommands("`docker exec e vitral keys create d`\n```sh\ndocker exec e vitral frob x\n```\n").sort()).toEqual(["frob", "keys create"]);
+    expect(engineCommands("`DATABASE_URL=x <path-to-vitral-checkout>/target/release/vitral access check scenes --strict`\n`<path-to-vitral-checkout>/target/release/vitral keys zap`").sort()).toEqual(["access", "keys zap"]);
     const rs = 'Some("keys") => a,\nasync fn keys_cmd(x) {\n  Some("create") => 1,\n  Some("list") => 2,\n}\n\nasync fn other_cmd() {\n  Some("zap") => 3,\n}\n';
     expect([...engineSubSubcommands(rs, "keys")].sort()).toEqual(["create", "list"]);
     expect(engineSubSubcommands(rs, "admin-keys").size).toBe(0);

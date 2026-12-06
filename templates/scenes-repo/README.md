@@ -8,7 +8,9 @@ a Vitral engine runs them against Postgres and pushes live query results to your
 
 1. Start a development engine (push mode, local, Postgres 17 with pgvector). The commands are in
    [the skill](.agents/skills/vitral-db/SKILL.md#the-local-loop). Keep its admin token in your shell:
-   `export VITRAL_ADMIN_TOKEN=...` and `export VITRAL_URL=http://127.0.0.1:8787`.
+   `export VITRAL_ADMIN_TOKEN=...` and `export VITRAL_URL=http://127.0.0.1:8787`. If 8787 is taken, publish
+   another port and set `VITRAL_URL` to it. Without Docker, the skill shows how to run an engine binary
+   built from the Vitral repository (`VITRAL_BIND` is a host; the port is `PORT`).
 2. Push the scenes, and again on every save:
 
    ```sh
@@ -43,9 +45,11 @@ Open the repository in Claude Code or Cursor and describe the app ("a booking ap
 | `.cursor/rules/vitral.mdc` | The same core rules for Cursor, on `scenes/**/*.ts` |
 | `.mcp.json`, `.cursor/mcp.json` | Register the engine tools as an MCP server (`vitral mcp start`) |
 
-The MCP files point at a local engine (`http://127.0.0.1:8787`) and read the admin token from your
-environment (`VITRAL_ADMIN_TOKEN`); no token is stored in them. Export it before you open the editor.
-Edit `VITRAL_URL` in them if your engine is elsewhere. To also offer `run` and `metrics`, add
+The MCP files point at a local engine and read the admin token from your environment
+(`VITRAL_ADMIN_TOKEN`); no token is stored in them. Export it before you open the editor. `.mcp.json`
+(Claude Code) uses your `VITRAL_URL` and falls back to `http://127.0.0.1:8787`. `.cursor/mcp.json` keeps the
+literal `http://127.0.0.1:8787`: edit it if your engine is on another port. Either way, run `status` and
+check that its engine line is your URL, the admin token is accepted and the deployed line is your last deploy before you trust the MCP. To also offer `run` and `metrics`, add
 `VITRAL_KEY` (a server key) and `VITRAL_METRICS_TOKEN` to `env` the same way, as a reference to your
 environment, never the value. To leave tools out, add `--disable-tools run,env` to `args`. The CLI
 only talks to an engine on this machine unless you opt in with flags; the agent files tell agents not
@@ -80,6 +84,13 @@ containers of the skill's local loop running:
 ```sh
 docker run --rm --network vitral-dev -e DATABASE_URL=postgres://vitral:vitral@vitral-pg:5432/vitral \
   -v "$PWD/scenes:/scenes:ro" ghcr.io/vitral-dev/vitral:0.1.0 access check /scenes --strict
+```
+
+Without Docker, run the engine binary built from the Vitral repository against that database, from this
+repository so that `"$PWD/scenes"` is your scenes (the developer CLI has no `access check`):
+
+```sh
+DATABASE_URL=postgres://… <path-to-vitral-checkout>/target/release/vitral access check "$PWD/scenes" --strict
 ```
 
 **`neighbor`.** `scripts/neighbor-test.mjs` (Node 22, no dependencies) lists the engine's public functions
