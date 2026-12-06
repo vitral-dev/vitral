@@ -12,12 +12,13 @@ a Vitral engine runs them against Postgres and pushes live query results to your
 2. Push the scenes, and again on every save:
 
    ```sh
-   npx -y @vitral-dev/cli dev
+   npx -y @vitral-dev/cli@0.1.0 dev
    ```
 
    (`@vitral-dev/cli` is the developer CLI; the unscoped `vitral` on npm is a different package.)
 3. Replace `scenes/hello.ts` with your own scenes. Keep `scenes/members.ts`: it creates the `members`
-   table that `access: "member"` reads. It is a copy of the engine's members scene.
+   table that `access: "member"` reads. It is a copy of the engine's members scene; if you
+   adopt the engine's `scenes/orgs/orgs.ts` (invitations) or install the members component, delete it.
 4. For real users to sign in, configure the engine's auth (`auth.config.json` for an external
    provider, or native auth). See the [auth doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/auth-area.md).
 

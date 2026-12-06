@@ -13,21 +13,27 @@ local loop and the checklist. The essentials, in case you cannot load skills:
 - Every query reads with an equality `where` (or an index) that includes `tenantId`. Every index
   starts with `tenantId`. Choose the tenant first: the team or organization in a B2B app, the user's
   `tokenIdentifier` in a personal app.
-- Every public `query`, `mutation` and `action` declares `access` (`"member"`, `{ role: ["admin"] }`,
-  `"self"`, `"user"`, ...). Work only jobs run is `internalMutation` or `internalAction`.
+- Every public `query`, `mutation`, `action` and `httpAction` declares `access` (`"member"`,
+  `{ role: ["admin"] }`, `"self"`, `"user"`, ...). Call `ctx.auth.requireMember` only under `"member"`
+  and `{ role }`; with `"self"` and `"user"` there is no `members` row. Work only jobs run is
+  `internalMutation` or `internalAction`.
 - The network is for actions only (`ctx.fetch`). A mutation stores the intent and schedules the action
   with `ctx.scheduler.runAt(...)` and an `idempotencyKey`; the action records the result with
   `ctx.runMutation`.
-- No `Date`, `Math.random` or `fetch` in queries and mutations. A mutation has `ctx.now()` and
-  `ctx.newId()`; a query has no clock.
+- No `Date` or `Math.random` anywhere in a scene file (actions included). A mutation has `ctx.now()`
+  and `ctx.newId()` (pass times to actions as arguments); a query has no clock. The network only
+  through `ctx.fetch` in an action.
 - One flat namespace: prefix the function names and top-level helpers of each file with its own
   prefix, and do not import between files in `scenes/`.
 - `scenes/members.ts` is a copy of the engine's members scene (the `members` table behind
-  `access: "member"`). Do not edit it. `scenes/hello.ts` is an example to replace.
+  `access: "member"`). Do not edit it. For a B2B app with invitations the engine's `scenes/orgs/orgs.ts`
+  replaces it (they cannot load together), and so does installing `@vitral-dev/members/component`
+  (delete the copy); never hand-write an invitation flow that writes to `members`. `scenes/hello.ts`
+  is an example to replace.
 
 ## Commands
 
-Use `npx -y @vitral-dev/cli <command>` (never `npx vitral`, a different package): `deploy`, `dev`,
+Use `npx -y @vitral-dev/cli@0.1.0 <command>` (never `npx vitral`, a different package): `deploy`, `dev`,
 `codegen`, `status`, `functions`, `run`, `logs`, `tables`, `data`. They talk to a development engine
 (`VITRAL_URL`, `VITRAL_ADMIN_TOKEN`, and `VITRAL_KEY` for `run`, all from the environment). If an MCP
 client is configured (`.mcp.json`, `.cursor/mcp.json`) the same tools are MCP tools. The skill says

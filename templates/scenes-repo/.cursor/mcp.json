@@ -2,7 +2,7 @@
   "mcpServers": {
     "vitral": {
       "command": "npx",
-      "args": ["-y", "@vitral-dev/cli", "mcp", "start"],
+      "args": ["-y", "@vitral-dev/cli@0.1.0", "mcp", "start"],
       "env": {
         "VITRAL_URL": "http://127.0.0.1:8787",
         "VITRAL_ADMIN_TOKEN": "${env:VITRAL_ADMIN_TOKEN}"

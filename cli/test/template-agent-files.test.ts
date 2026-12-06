@@ -14,6 +14,7 @@ import { isLocalUrl } from "../src/tools/locality.ts";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const template = join(repo, "templates/scenes-repo");
+const cliVersion = (JSON.parse(readFileSync(join(repo, "cli/package.json"), "utf8")) as { version: string }).version;
 const read = (path: string) => readFileSync(join(template, path), "utf8");
 
 /** Files whose references are checked, relative to the template root. */
@@ -23,6 +24,7 @@ const TEXTS = ["AGENTS.md", "CLAUDE.md", "README.md", ".agents/skills/vitral-db/
 const MISSING_OK = [
   "generated/", // written by `deploy`, `dev` and `codegen`; gitignored
   "auth.config.json", // lives in the engine's scenes directory, not in this repo
+  "scenes/orgs/orgs.ts", // a file of the engine repository, named as the replacement for members.ts
 ];
 
 // ---- helpers (exercised on bad input below) ---------------------------------------------------
@@ -83,20 +85,54 @@ export function frontmatter(text: string): Record<string, string> | null {
 
 /**
  * What follows `vitral` or `@vitral-dev/cli` in code: the command words that can be checked.
- * `vitral` counts where a command starts (line start, after `;`, `&&`, `|`, `exec <container>`, or a
- * `.bin/` path); `@vitral-dev/cli` counts anywhere. A database or container called vitral is not a command.
+ * `vitral` counts where a command starts (line start, after `;`, `&&`, `|`, or a `.bin/` path);
+ * `@vitral-dev/cli` counts anywhere. A database or container called vitral is not a command, and
+ * `docker exec <container> vitral ...` runs the engine's binary, which `engineCommands` checks instead.
  */
 export function vitralCommands(text: string): Array<{ first: string; second: string | undefined }> {
   const { prose, fences } = splitFences(text);
   const code = [...fences.map((f) => f.split("\n").slice(1, -1).join("\n")), ...[...prose.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]!)];
   const words = String.raw`\s+([a-z][a-z-]*)(?![\w-])(?:\s+([a-z][a-z-]*)(?![\w-]))?`;
-  const start = String.raw`(?:^|[;&|(]\s*|\bexec \S+ |\.bin/)vitral`;
-  const re = new RegExp(String.raw`(?:${start}|@vitral-dev/cli)${words}`, "gm");
+  const start = String.raw`(?:^|[;&|(]\s*|\.bin/)vitral`;
+  const re = new RegExp(String.raw`(?:${start}|@vitral-dev/cli(?:@[\w.-]+)?)${words}`, "gm");
   const out: Array<{ first: string; second: string | undefined }> = [];
   for (const block of code) {
     for (const m of block.matchAll(re)) out.push({ first: m[1]!, second: m[2] });
   }
   return out;
+}
+
+/** The words after `exec <container> vitral` in code: commands of the engine binary, not of the developer CLI. */
+export function engineCommands(text: string): string[] {
+  const { prose, fences } = splitFences(text);
+  const code = [...fences, ...[...prose.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]!)];
+  return code.flatMap((block) => [...block.matchAll(/\bexec \S+ vitral\s+([a-z][a-z-]*)(?![\w-])/g)].map((m) => m[1]!));
+}
+
+/** The top-level subcommands of the engine binary, from the `Some("name") =>` arms of src/main.rs. */
+export function engineSubcommands(mainRs: string): Set<string> {
+  return new Set([...mainRs.matchAll(/^\s*Some\("([a-z][a-z-]*)"\)\s*=>/gm)].map((m) => m[1]!));
+}
+
+/**
+ * Bare command words in lists: the backticked `word` or `word word` items in a `## Commands` section
+ * and in paragraphs that start with "The CLI also has". Returns the ones that are not CLI commands.
+ */
+export function unknownBareWords(text: string, known = cliCommands()): string[] {
+  const { prose } = splitFences(text);
+  const section = /^## Commands\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(prose)?.[1] ?? "";
+  const paragraphs = prose.split(/\n\s*\n/).filter((p) => p.startsWith("The CLI also has"));
+  const bad: string[] = [];
+  for (const block of [section, ...paragraphs]) {
+    for (const m of block.matchAll(/`([a-z][a-z-]*(?: [a-z][a-z-]*)?)`/g)) {
+      const [first, second] = m[1]!.split(" ") as [string, string | undefined];
+      if (first === "npx") continue;
+      const seconds = known.get(first);
+      if (seconds === undefined) bad.push(m[1]!);
+      else if (seconds.size > 0 && second !== undefined && !seconds.has(second)) bad.push(m[1]!);
+    }
+  }
+  return bad;
 }
 
 /** The commands of the developer CLI, from its sources: `dev`, `deploy`, `codegen`, every tool's spellings, `mcp start`. */
@@ -168,6 +204,10 @@ describe("templates/scenes-repo agent files", () => {
     }
   });
 
+  test("the engine files the texts name exist in the engine repository", () => {
+    expect(existsSync(join(repo, "scenes/orgs/orgs.ts"))).toBe(true);
+  });
+
   test("CLAUDE.md imports AGENTS.md", () => {
     expect(read("CLAUDE.md").trim()).toBe("@AGENTS.md");
   });
@@ -193,6 +233,17 @@ describe("templates/scenes-repo agent files", () => {
     for (const file of TEXTS) {
       expect({ file, unknown: unknownCommands(read(file), known) }).toEqual({ file, unknown: [] });
     }
+    // Bare words in the command lists (`tables`, `keys list`, ...) are checked too.
+    for (const file of ["AGENTS.md", ".agents/skills/vitral-db/SKILL.md"]) {
+      expect({ file, unknown: unknownBareWords(read(file), known) }).toEqual({ file, unknown: [] });
+    }
+    // `docker exec <container> vitral <command>` is the engine's binary: checked against src/main.rs.
+    const engine = engineSubcommands(readFileSync(join(repo, "src/main.rs"), "utf8"));
+    expect(engine.has("keys") && engine.has("codegen")).toBe(true);
+    for (const file of TEXTS) {
+      const bad = engineCommands(read(file)).filter((c) => !engine.has(c));
+      expect({ file, notEngineCommands: bad }).toEqual({ file, notEngineCommands: [] });
+    }
     // The skill teaches at least the loop the task names.
     const shown = new Set(vitralCommands(read(".agents/skills/vitral-db/SKILL.md")).map((c) => c.first));
     for (const c of ["dev", "deploy", "codegen", "status", "functions", "run", "logs"]) expect(shown.has(c)).toBe(true);
@@ -207,7 +258,8 @@ describe("templates/scenes-repo agent files", () => {
       const json = JSON.parse(raw) as { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> };
       const server = json.mcpServers.vitral!;
       expect(server.command).toBe("npx");
-      expect(server.args.slice(0, 2)).toEqual(["-y", "@vitral-dev/cli"]);
+      // Pinned to the version of the engine image the skill starts, so the editor does not drift.
+      expect(server.args.slice(0, 2)).toEqual(["-y", `@vitral-dev/cli@${cliVersion}`]);
       expect(server.args.slice(2)).toEqual(["mcp", "start"]);
       expect(isLocalUrl(server.env.VITRAL_URL!)).toBe(true);
       // The credential is a reference to the developer's environment, never a value.
@@ -280,6 +332,16 @@ describe("the checks catch what they are for", () => {
   test("an invented subcommand is reported, real ones are not", () => {
     const text = "Run `vitral deploy`, then `npx -y @vitral-dev/cli frobnicate --now`.\n\n```sh\nvitral env set NAME -\nvitral env zap X\nvitral mcp start\ndocker exec c vitral keys list\nvitral run listNotes --args '{}'\n```\n";
     expect(unknownCommands(text).sort()).toEqual(["env zap", "frobnicate"]);
+  });
+
+  test("bare command words in lists and engine-binary commands are checked", () => {
+    const text = "## Commands\n\nUse `npx vitral`: `deploy`, `tables`, `frob`, `keys list`, `keys zap`, `VITRAL_URL`.\n\n## Safety\n\nNot a list: `nonsense`.\n";
+    expect(unknownBareWords(text).sort()).toEqual(["frob", "keys zap"]);
+    expect(unknownBareWords("The CLI also has `tables` and `zzz`.\n")).toEqual(["zzz"]);
+    const engine = engineSubcommands('Some("keys") => a,\n        Some("codegen") => b,\n        Some(cmd) => c,\n');
+    expect([...engine].sort()).toEqual(["codegen", "keys"]);
+    expect(engineCommands("`docker exec e vitral keys create d`\n```sh\ndocker exec e vitral frob x\n```\n").sort()).toEqual(["frob", "keys"]);
+    expect(unknownCommands("docker exec e vitral frob x\n")).toEqual([]);
   });
 
   test("the command list comes from the CLI sources", () => {

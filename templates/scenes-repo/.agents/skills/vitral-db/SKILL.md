@@ -26,20 +26,25 @@ and `generated/dataModel.d.ts`.
    (`ctx.db.query("bookings").where({ tenantId: args.tenantId }).list()`), or `withIndex` with
    `q.eq("tenantId", …)` first. Never read a table without it, and never read another tenant's rows.
 2. **Indexes start with `tenantId`:** `index("bookings", "by_tenant_start", ["tenantId", "startsAt"])`.
-3. **Every public `query`, `mutation` and `action` declares `access`** (`"member"`, `{ role: ["admin"] }`,
-   `"self"`, `"user"`, `"server"`, `"project"`, `{ public: "reason" }`). The engine checks it before
-   the handler. Tenant modes (`member`, `admin`, `self`, `{ role }`) need `tenantId: v.string()` in
-   `args`. Keep `await ctx.auth.requireMember(args.tenantId)` in the handler too. Work that only
-   jobs run is `internalMutation` or `internalAction`, which have no `access`.
+3. **Every public `query`, `mutation`, `action` and `httpAction` declares `access`** (`"member"`,
+   `{ role: ["admin"] }`, `"self"`, `"user"`, `"server"`, `"project"`, `{ public: "reason" }`; an
+   `httpAction` has no `args` and takes only `"user"`, `"project"` or `{ public }`). The engine checks
+   it before the handler. Tenant modes (`"member"`, `"admin"`, `"self"`, `{ role }`) need
+   `tenantId: v.string()` in `args`. With `"member"` and `{ role }` keep
+   `await ctx.auth.requireMember(args.tenantId)` in the handler too (it reads the `members` row). With
+   `"self"` and `"user"` there is no `members` row: never call `requireMember`; compare or derive the
+   tenant from `(await ctx.auth.getUserIdentity()).tokenIdentifier`. Work that only jobs run is
+   `internalMutation` or `internalAction`, which have no `access`.
 4. **The network is for actions only.** A query or a mutation never calls out. A mutation stores the
    intent and schedules the action; the action calls `ctx.fetch` and records the result with
    `ctx.runMutation`:
    `await ctx.scheduler.runAt(ctx.now(), "mailSend", { tenantId, bookingId }, { idempotencyKey: bookingId })`.
    A wait (a reminder) is a `ctx.scheduler.runAt(timestampMs, name, args)` in the mutation that
    creates the row, so both commit together.
-5. **No `Date`, `Math.random` or `fetch` in queries and mutations** (the engine throws). A mutation has
-   `ctx.now()` (ms) and `ctx.newId()` (a ULID; also usable as a secret token). A query has no clock:
-   take the time as an argument or compare stored fields.
+5. **No `Date` or `Math.random` anywhere in a scene file, actions included** (the engine throws), and
+   no global `fetch`. Use `ctx.now()` (ms) and `ctx.newId()` (a ULID; also usable as a secret token) in a
+   mutation, and pass times to actions as arguments. A query has no clock: take the time as an
+   argument or compare stored fields. The network goes only through `ctx.fetch` in an action.
 6. **One flat namespace.** Function names are global to the deployment and the production loader
    concatenates every file into one scope. Give each file its own prefix for its function names and
    file-level helpers (in a bookings file: `bookingsList`, `BOOKINGS_MAX`). Do not `import` between scene
@@ -48,18 +53,22 @@ and `generated/dataModel.d.ts`.
    from `VITRAL_ENV_<NAME>` container variables, or from `vitral env set <NAME>` when the engine has
    a `VITRAL_MASTER_KEY`; the developer sets them.
 
-`scenes/hello.ts` is the shape to copy. `scenes/members.ts` is a copy of the engine's members scene:
+`scenes/hello.ts` is an example of the call shapes; it uses unprefixed names, so name the functions
+of new files with a prefix (rule 6). `scenes/members.ts` is a copy of the engine's members scene:
 it creates the `members` table that `access: "member"` and `requireMember` read. Do not edit it; the
 [members doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/members.md) describes its
 four functions (`memberAdd`, `memberSetRole`, `memberRemove`, `membersList`) and how the first admin
-is created.
+is created. For a B2B app with invitations the engine has `scenes/orgs/orgs.ts`, which writes the same
+`members` rows and replaces this file (the two cannot load together); installing
+`@vitral-dev/members/component` also means deleting this copy. Do not hand-write an invitation flow
+that writes to `members`; ask the developer to switch to the orgs scene.
 
 ## Choose `tenantId` first
 
 | App | `tenantId` | `access` |
 |---|---|---|
 | Team, workspace, org (B2B) | the team or organization id | `"member"`, or `{ role: ["admin"] }` for admin actions |
-| Personal app | the user's `tokenIdentifier` | `"self"` with a `tenantId` argument, or `"user"` and derive it in the handler |
+| Personal app | the user's `tokenIdentifier` | `"self"` with a `tenantId` argument (no `members` row, no `requireMember`), or `"user"` and derive it in the handler |
 
 In a personal app derive the tenant from the verified identity, never trust one the client sends
 under `"user"`:
@@ -78,7 +87,7 @@ For a B2B app, ask the developer which object is the tenant before writing table
 
 ## The local loop
 
-`vitral` below is the developer CLI: always `npx -y @vitral-dev/cli <command>`. Never `npx vitral` (a
+`vitral` below is the developer CLI: always `npx -y @vitral-dev/cli@0.1.0 <command>`. Never `npx vitral` (a
 different, unrelated package) and never the engine binary, which has commands of the same name.
 Needs Node 22 or newer.
 
@@ -103,9 +112,9 @@ engine restarts; that is the owner's job.
 **2. Push the scenes.**
 
 ```sh
-npx -y @vitral-dev/cli deploy      # lint, bundle, deploy once, write generated/*.d.ts
-npx -y @vitral-dev/cli dev         # the same, again on every save (foreground; Ctrl-C to stop)
-npx -y @vitral-dev/cli codegen     # dry run: validate the bundle and write the types, apply nothing
+npx -y @vitral-dev/cli@0.1.0 deploy      # lint, bundle, deploy once, write generated/*.d.ts
+npx -y @vitral-dev/cli@0.1.0 dev         # the same, again on every save (foreground; Ctrl-C to stop)
+npx -y @vitral-dev/cli@0.1.0 codegen     # dry run: validate the bundle and write the types, apply nothing
 ```
 
 `deploy` and `codegen` print warnings from the access lint and errors from the engine (a missing
@@ -114,10 +123,10 @@ npx -y @vitral-dev/cli codegen     # dry run: validate the bundle and write the 
 **3. Inspect and try.**
 
 ```sh
-npx -y @vitral-dev/cli status                      # which engine, reachable, token accepted, what is deployed
-npx -y @vitral-dev/cli functions --json            # names, kinds, access, argument and result types
-npx -y @vitral-dev/cli run bookingsList --args '{"tenantId":"acme"}' --json
-npx -y @vitral-dev/cli logs --function bookingsList --json
+npx -y @vitral-dev/cli@0.1.0 status                      # which engine, reachable, token accepted, what is deployed
+npx -y @vitral-dev/cli@0.1.0 functions --json            # names, kinds, access, argument and result types
+npx -y @vitral-dev/cli@0.1.0 run bookingsList --args '{"tenantId":"acme"}' --json
+npx -y @vitral-dev/cli@0.1.0 logs --function bookingsList --json
 ```
 
 `run` calls a public query or mutation (not an action: call the mutation that schedules it) and needs
@@ -125,7 +134,7 @@ a server key in `VITRAL_KEY`. The developer creates it with the engine's own CLI
 (`docker exec vitral-engine vitral keys create dev`) and exports it. A project-wide key also creates the first
 admin of a tenant through `memberAdd`. A mutation changes data: say what you will run first.
 The CLI also has `tables`, `data`, `query` (read rows), `metrics`, `env` and `keys list`; see
-`npx -y @vitral-dev/cli --help`.
+`npx -y @vitral-dev/cli@0.1.0 --help`.
 
 If an MCP client is set up (`.mcp.json` or `.cursor/mcp.json`, started with `vitral mcp start`), the
 same tools are MCP tools (`status`, `functions`, `run`, `logs`, `data`, `env_list`, …) with the same
@@ -135,9 +144,11 @@ arguments and the same safety rules. Prefer them when present.
 
 Scenes do not sign users in. For `access: "member"` or `"user"` to work for real people the developer
 configures the engine: either an external OIDC provider in `auth.config.json`, or the engine's native
-auth; both are described in the [auth doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/auth-area.md).
+auth (which also needs `VITRAL_MASTER_KEY` on the engine, or it stays off); both are described in the [auth doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/auth-area.md).
 The `auth.config.json` file (not part of this repo) is read from the engine's scenes directory when
-it starts, and a `deploy` does not reload it. Until then
+it starts, and a `deploy` does not reload it. The push-mode `docker run` above mounts no scenes
+directory: adding `auth.config.json` takes a `-v "$PWD/.vitral-dev/scenes:/app/scenes:ro"` mount
+(its path is the developer's choice) and a restart of the engine. Until then
 only server keys can call functions, which is enough to test with `vitral run`. A user becomes a
 member of a tenant through a row in `members` (via `memberAdd` with a project key, or an admin).
 Say what is missing instead of writing a login of your own.
@@ -159,8 +170,9 @@ Say what is missing instead of writing a login of your own.
 - [ ] Every query's `where` or index has `tenantId` first; every index starts with `tenantId`.
 - [ ] Every public function declares `access`; internal work uses `internal*`.
 - [ ] Every file prefixes its function names and top-level helpers; no imports between scenes.
-- [ ] No `Date`, `Math.random` or `fetch` outside actions; the network call sits in an action
-      scheduled by a mutation, with an `idempotencyKey`.
+- [ ] No `Date` or `Math.random` anywhere in a scene file (actions included); times come from
+      `ctx.now()` in a mutation. The network call (`ctx.fetch`) sits in an action scheduled by a
+      mutation, with an `idempotencyKey`.
 - [ ] `deploy` is clean (no lint warnings, no engine errors) and `functions` lists what you expect.
 - [ ] Tenant isolation holds: with two tenants `a` and `b`, a change in `b` does not wake `a`'s
       query. With `run`: read `a`'s list, mutate `b`, read `a`'s list again (unchanged). If the repo
