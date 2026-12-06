@@ -65,6 +65,12 @@ is created. For a B2B app with invitations the engine has `scenes/orgs/orgs.ts`,
 `@vitral-dev/members/component` also means deleting this copy. Do not hand-write an invitation flow
 that writes to `members`; ask the developer to switch to the orgs scene.
 
+The Vitral repository has a tested example of a multi-tenant B2B app you can copy from instead of
+starting blank: [`templates/crm`](https://github.com/vitral-dev/vitral/tree/main/templates/crm)
+(companies, contacts, deals by stage, notes, tasks that a scheduled internal mutation marks overdue).
+Your repo may not contain it: copy its `scenes/crm.ts` next to `scenes/members.ts`, read its README for what
+it does not cover, and keep the `crm` prefix on what you add.
+
 ## Choose `tenantId` first
 
 | App | `tenantId` | `access` |

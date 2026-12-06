@@ -38,6 +38,10 @@ const MISSING_OK = [
   "generated/", // written by `deploy`, `dev` and `codegen`; gitignored
   "auth.config.json", // lives in the engine's scenes directory, not in this repo
   "scenes/orgs/orgs.ts", // a file of the engine repository, named as the replacement for members.ts
+  "templates/crm", // a template of the engine repository; the texts give its public URL (template-crm.test.ts checks it)
+  // The CRM template's scene, copied into the scenes folder by the developer. Allowed only in a
+  // paragraph that gives the template's public URL; the test "names scenes/crm.ts only ..." checks that.
+  "scenes/crm.ts",
 ];
 
 // ---- helpers (exercised on bad input below) ---------------------------------------------------
@@ -251,6 +255,15 @@ describe("templates/scenes-repo agent files", () => {
 
   test("the engine files the texts name exist in the engine repository", () => {
     expect(existsSync(join(repo, "scenes/orgs/orgs.ts"))).toBe(true);
+  });
+
+  test("scenes/crm.ts is named only in a paragraph or list item that has the CRM template's public URL, and the file exists in the engine repository", () => {
+    expect(existsSync(join(repo, "templates/crm/scenes/crm.ts"))).toBe(true);
+    for (const file of TEXTS) {
+      for (const paragraph of read(file).split(/\n\s*\n|\n(?=\s*(?:[-*]|\d+\.)\s)/).filter((p) => p.includes("scenes/crm.ts"))) {
+        expect({ file, url: paragraph.includes("https://github.com/vitral-dev/vitral/tree/main/templates/crm") }).toEqual({ file, url: true });
+      }
+    }
   });
 
   test("CLAUDE.md imports AGENTS.md", () => {

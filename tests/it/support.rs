@@ -32,6 +32,14 @@ pub fn only(dir: &str, names: &[&str]) -> Vec<PathBuf> {
     scene_files(dir).into_iter().filter(|p| names.contains(&p.file_name().unwrap().to_str().unwrap())).collect()
 }
 
+/// What the CRM template deploys with: `members.ts` of the scenes-repo template (what `access: "member"`
+/// reads) and the CRM scenes.
+pub fn crm_set() -> Vec<PathBuf> {
+    let mut files = only("templates/scenes-repo/scenes", &["members.ts"]);
+    files.extend(scene_files("templates/crm/scenes"));
+    files
+}
+
 /// What an orgs deployment loads: `scenes/orgs/orgs.ts` instead of `scenes/members.ts`,
 /// alongside the rest of the repo's scenes.
 pub fn orgs_set() -> Vec<PathBuf> {
