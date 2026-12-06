@@ -518,10 +518,12 @@ loads, cost little. So batch: put many rows in one statement, and many statement
 transaction, instead of one transaction per row. A statement over `VITRAL_EXT_STMT_ROW_CAP` rows
 (or a transaction over `VITRAL_EXT_TXN_ROW_CAP`) is recorded as one coarse change, which is cheap
 to capture but re-runs more subscriptions and rebuilds more derived data (see [What is
-captured](#what-is-captured)). The engine's own sessions pay nearly nothing. Turning the feature
-on also adds a smaller cost to small statements on tables that are not listed, because the
-change rows are collected before the trigger sees that the table is out of scope. Engine mutations
-are not slowed measurably unless the external writer is saturating the database.
+captured](#what-is-captured)). The engine's own sessions pay little: single-row engine writes show no measurable slowdown (within
+noise) unless an external writer saturates the database. Bulk engine writes still pay for the
+changed rows that Postgres collects before the trigger runs (only then can the trigger see that the
+session is the engine's); that cost is not quantified. Turning the feature on also adds a smaller
+cost to small statements on tables that are not listed: the trigger fires for them too and only
+then sees that the table is out of scope.
 
 ## Writer checklist
 
