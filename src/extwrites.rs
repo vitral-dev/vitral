@@ -35,6 +35,12 @@ pub const ENGINE_APP: &str = "vitral-engine";
 /// scope and tenant classes of `mutate.rs` (58234, 58235) and from `ADVISORY_LOCK_KEY`.
 const DDL_LOCK_CLASS: i32 = 58_236;
 
+/// Class of the advisory lock that serializes the external flushes that take the exclusive scope
+/// lock (its second key is a hash of the schema name). Taken before the scope lock, and never by
+/// an engine commit. A different space from the classes above and from the reconciler's lock
+/// (`extreconcile.rs`, 58237).
+const WIDE_GATE_CLASS: i32 = 58_238;
+
 /// `schema_state` row holding the fingerprint of the installed objects.
 const STATE_NAME: &str = "ext_capture";
 
@@ -59,6 +65,10 @@ const GLOBAL_MIN_SECS: u64 = 10;
 const GLOBAL_MIN_SECS_MAX: u64 = 300;
 /// Seconds between checks that the capture is still in place (`extwatchdog.rs`).
 const WATCHDOG_SECS: u64 = 60;
+/// Milliseconds between two table-wide external flushes taking the exclusive scope lock.
+const WIDE_LOCK_MIN_MS: u64 = 1_000;
+/// The largest `VITRAL_EXT_WIDE_LOCK_MIN_MS`: a larger value is clamped to it at start-up.
+const WIDE_LOCK_MIN_MS_MAX: u64 = 60_000;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +91,10 @@ pub struct Config {
     /// recorded and no other role can create objects in the schema (`extwatchdog.rs`). A
     /// broken capture is reinstalled by the check that finds it. 0 turns the checks off.
     pub watchdog_secs: u64,
+    /// A COMMIT that is about to take the exclusive scope lock (a table-wide external change)
+    /// first waits, without any scope lock, until this many milliseconds have passed since the
+    /// previous one took it. Part of the install text. 0 turns the limit off.
+    pub wide_lock_min_ms: u64,
 }
 
 impl Config {
@@ -93,6 +107,7 @@ impl Config {
             quarantine_after: QUARANTINE_AFTER,
             global_min_secs: GLOBAL_MIN_SECS,
             watchdog_secs: WATCHDOG_SECS,
+            wide_lock_min_ms: WIDE_LOCK_MIN_MS,
         }
     }
 
@@ -101,7 +116,8 @@ impl Config {
     /// empty or `off`: the feature is off. Caps: `VITRAL_EXT_STMT_ROW_CAP` (200),
     /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64),
     /// `VITRAL_EXT_QUARANTINE_AFTER` (5), `VITRAL_EXT_GLOBAL_MIN_SECS` (10; 0 turns the delay off,
-    /// more than 300 is clamped to 300), `VITRAL_EXT_WATCHDOG_SECS` (60; 0 turns the checks off).
+    /// more than 300 is clamped to 300), `VITRAL_EXT_WATCHDOG_SECS` (60; 0 turns the checks off),
+    /// `VITRAL_EXT_WIDE_LOCK_MIN_MS` (1000; 0 turns the limit off, more than 60000 is clamped).
     pub fn from_env() -> Result<Self, String> {
         let spec = std::env::var("VITRAL_EXTERNAL_WRITES").unwrap_or_default();
         let mut cfg = Self::parse(&spec)?;
@@ -116,6 +132,8 @@ impl Config {
             std::env::var("VITRAL_EXT_WATCHDOG_SECS").ok().as_deref(),
             WATCHDOG_SECS,
         );
+        cfg.wide_lock_min_ms =
+            wide_lock_min_ms(std::env::var("VITRAL_EXT_WIDE_LOCK_MIN_MS").ok().as_deref());
         Ok(cfg)
     }
 
@@ -216,6 +234,20 @@ fn global_min_secs(raw: Option<&str>) -> u64 {
         return GLOBAL_MIN_SECS_MAX;
     }
     secs
+}
+
+/// `VITRAL_EXT_WIDE_LOCK_MIN_MS`: the default when missing or not a whole number, and at most
+/// `WIDE_LOCK_MIN_MS_MAX` (a larger value is clamped, with a warning).
+fn wide_lock_min_ms(raw: Option<&str>) -> u64 {
+    let ms = parse_secs(raw, WIDE_LOCK_MIN_MS);
+    if ms > WIDE_LOCK_MIN_MS_MAX {
+        eprintln!(
+            "vitral: VITRAL_EXT_WIDE_LOCK_MIN_MS={ms} is above the maximum; \
+             using {WIDE_LOCK_MIN_MS_MAX}"
+        );
+        return WIDE_LOCK_MIN_MS_MAX;
+    }
+    ms
 }
 
 /// `orders*` -> `^orders.*$`; literal punctuation goes in a bracket so no escape is needed.
@@ -321,6 +353,14 @@ create table if not exists ext_reconcile_skipped (
   last_at timestamptz not null default now(),
   primary key (table_name, id)
 );
+-- State of the limit on table-wide flushes (`VITRAL_EXT_WIDE_LOCK_MIN_MS`). Sequences, not a table:
+-- a sequence is read and written outside the transaction's snapshot and never conflicts, so a
+-- writer on REPEATABLE READ or SERIALIZABLE cannot fail on a concurrent update of a state row.
+-- `ext_wide_last` holds the time, in milliseconds since the epoch, at which the last table-wide
+-- flush took the exclusive scope lock (never called: none did yet); `ext_wide_throttled` counts the
+-- flushes that had to wait. A rollback does not undo either: the lock was taken.
+create sequence if not exists ext_wide_last;
+create sequence if not exists ext_wide_throttled;
 "#;
 
 /// FNV-1a over the UTF-8 bytes, as a signed 32-bit integer: the same value as
@@ -426,6 +466,9 @@ declare
   v_wide boolean;
   v_origin text;
   k integer;
+  v_last bigint;
+  v_called boolean;
+  v_wait bigint;
 begin
   -- Disarm first: a later write in this transaction arms again and gets its own flush.
   perform set_config('vitral.ext_mark', '', true);
@@ -473,12 +516,36 @@ begin
 
   -- The engine's own lock protocol (mutate::lock_scope), so optimistic validation stays sound.
   if v_wide then
+    -- The limit on how often the exclusive scope lock is taken. Lock order: this gate, then the
+    -- scope lock; an engine commit never takes the gate. A writer that waits here (for the gate
+    -- or in the sleep) holds no scope lock, so engine commits go on. The sleep is at most the
+    -- setting. A transaction that already holds the scope lock from an earlier flush (`SET
+    -- CONSTRAINTS ALL IMMEDIATE`) skips the wait: asking for the gate while holding it would
+    -- invert the order and can deadlock with the writer that holds the gate.
+    if @WIDE_MIN_MS@ > 0 and current_setting('vitral.ext_scope', true) is distinct from x::text then
+      perform pg_advisory_xact_lock(@GATE_CLASS@, hashtext(@SCHEMA_LIT@));
+      select last_value, is_called into v_last, v_called from @SCHEMA@.ext_wide_last;
+      if v_called then
+        v_wait := v_last + @WIDE_MIN_MS@ - (extract(epoch from clock_timestamp()) * 1000)::bigint;
+        if v_wait > 0 then
+          perform nextval($q$@SCHEMA@.ext_wide_throttled$q$::regclass);
+          perform pg_sleep(least(v_wait, @WIDE_MIN_MS@) / 1000.0);
+        end if;
+      end if;
+    end if;
     perform pg_advisory_xact_lock(58234, 0);
+    if @WIDE_MIN_MS@ > 0 then
+      perform setval($q$@SCHEMA@.ext_wide_last$q$::regclass,
+                     (extract(epoch from clock_timestamp()) * 1000)::bigint);
+    end if;
   else
     perform pg_advisory_xact_lock_shared(58234, 0);
     for k in select distinct vitral_tenant_key(t) as kk from unnest(v_tenants) t order by kk loop
       perform pg_advisory_xact_lock(58235, k);
     end loop;
+  end if;
+  if @WIDE_MIN_MS@ > 0 then
+    perform set_config('vitral.ext_scope', x::text, true);
   end if;
   insert into @SCHEMA@.commits (changed, tenants, wide, origin, at)
   values (v_changes, v_tenants, v_wide, v_origin, clock_timestamp());
@@ -729,11 +796,15 @@ drop function if exists vitral_tenant_key(text);
 /// (what the parity probe needs), then everything else. The same text and settings give the same
 /// fingerprint, so a boot with an unchanged configuration runs no DDL.
 fn install_parts(schema: &str, cfg: &Config) -> (String, String) {
+    let raw_schema = schema;
     let schema = quote_ident(schema);
     let sub = |text: &str| {
         text.replace("@SCHEMA@", &schema)
             .replace("@TENANT_CAP@", &cfg.tenant_cap.to_string())
             .replace("@TXN_ROW_CAP@", &cfg.txn_row_cap.to_string())
+            .replace("@WIDE_MIN_MS@", &cfg.wide_lock_min_ms.to_string())
+            .replace("@GATE_CLASS@", &WIDE_GATE_CLASS.to_string())
+            .replace("@SCHEMA_LIT@", &lit(raw_schema))
             .replace("@MAX_TABLE@", &crate::exthint::MAX_TABLE.to_string())
             .replace("@MAX_TENANT@", &crate::exthint::MAX_TENANT.to_string())
             .replace("@MAX_ID@", &crate::exthint::MAX_ID.to_string())
@@ -1011,6 +1082,92 @@ async fn hint_function_problems<'e>(
         .collect())
 }
 
+/// The sequences that hold the state of the limit on table-wide flushes.
+const WIDE_SEQUENCES: [&str; 2] = ["ext_wide_last", "ext_wide_throttled"];
+
+/// One line for each of [`WIDE_SEQUENCES`] that `schema` does not have. Without them a table-wide
+/// flush fails at COMMIT (when the limit is on).
+async fn wide_state_problems<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    schema: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let names: Vec<String> = WIDE_SEQUENCES
+        .iter()
+        .map(|name| format!("{}.{name}", quote_ident(schema)))
+        .collect();
+    let found: Vec<bool> = sqlx::query_scalar(
+        "SELECT to_regclass(s.name) IS NOT NULL FROM unnest($1::text[]) WITH ORDINALITY s(name, n) \
+         ORDER BY s.n",
+    )
+    .bind(names)
+    .fetch_all(db)
+    .await?;
+    Ok(WIDE_SEQUENCES
+        .iter()
+        .zip(found)
+        .filter(|(_, present)| !present)
+        .map(|(name, _)| format!("sequence {name} is missing"))
+        .collect())
+}
+
+/// How many table-wide flushes had to wait for the limit (`VITRAL_EXT_WIDE_LOCK_MIN_MS`) since the
+/// install: the sequence the flush bumps.
+pub async fn wide_throttled(pool: &PgPool) -> Result<u64, String> {
+    let schema = current_schema(pool).await?;
+    let sql = format!(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {}.ext_wide_throttled",
+        quote_ident(&schema)
+    );
+    let n: i64 = sqlx::query_scalar(&sql)
+        .fetch_one(pool)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// A backend other than the engine's that holds the exclusive scope lock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WideHolder {
+    pub pid: i32,
+    pub application_name: String,
+    pub role: String,
+    /// Seconds since its transaction started.
+    pub xact_secs: f64,
+}
+
+/// The sessions that do not carry the engine's `application_name` and hold the exclusive scope
+/// lock (58234, 0) in a transaction that began more than `over_secs` ago. A catalog read: `pg_locks`
+/// lists every backend, but `pg_stat_activity` hides the other roles' sessions from a role that is
+/// neither a superuser nor a member of `pg_read_all_stats`, and such a session has no start time
+/// here, so it is not reported.
+pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<WideHolder>, String> {
+    let rows: Vec<(i32, String, String, f64)> = sqlx::query_as(
+        "SELECT a.pid, a.application_name::text, a.usename::text, \
+                EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 \
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock' \
+           AND l.classid = 58234 AND l.objid = 0 AND l.objsubid = 2 \
+           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+           AND a.xact_start IS NOT NULL AND a.application_name NOT LIKE $1 \
+           AND clock_timestamp() - a.xact_start > make_interval(secs => $2) \
+         ORDER BY a.xact_start",
+    )
+    .bind(format!("{ENGINE_APP}%"))
+    .bind(over_secs as f64)
+    .fetch_all(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(pid, application_name, role, xact_secs)| WideHolder {
+            pid,
+            application_name,
+            role,
+            xact_secs,
+        })
+        .collect())
+}
+
 /// How many of the functions of the SQL hint `schema` has (by name, whatever the arguments).
 async fn installed_hint_functions(pool: &PgPool, schema: &str) -> Result<i64, String> {
     sqlx::query_scalar(
@@ -1039,9 +1196,9 @@ pub struct Capture {
     /// What needs a reinstall, one line each: a trigger that is missing or not `ENABLE ALWAYS`, or
     /// no recorded fingerprint. Empty: the capture is working.
     pub problems: Vec<String>,
-    /// The functions of the SQL hint that are gone, one line each. They need a reinstall too, but
-    /// no write was missed because of them: a writer's call fails loudly, and the capture itself
-    /// went on.
+    /// The functions of the SQL hint and the sequences of the wide-flush limit that are gone, one
+    /// line each. They need a reinstall too, but no write was missed because of them: a writer's
+    /// call or table-wide COMMIT fails loudly, and the capture itself went on.
     pub missing_functions: Vec<String>,
     /// The recorded fingerprint, if there is one. A fingerprint that is not this configuration's
     /// is not a problem by itself (see `extwatchdog.rs`): another process may have installed its
@@ -1056,9 +1213,14 @@ pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, Strin
         .await
         .map_err(|err| format!("{err} in: external writes"))?;
     let mut problems = trigger_problems(&found);
-    let missing_functions = hint_function_problems(pool, &schema)
+    let mut missing_functions = hint_function_problems(pool, &schema)
         .await
         .map_err(|err| format!("{err} in: external writes"))?;
+    missing_functions.extend(
+        wide_state_problems(pool, &schema)
+            .await
+            .map_err(|err| format!("{err} in: external writes"))?,
+    );
     let row: Option<(String, i64)> = sqlx::query_as(
         "SELECT hash, (extract(epoch FROM applied_at) * 1000000)::bigint \
          FROM schema_state WHERE name = $1",
@@ -1223,7 +1385,8 @@ async fn install_once(
             .fetch_optional(&mut *tx)
             .await?;
     let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty()
-        && hint_function_problems(&mut *tx, schema).await?.is_empty();
+        && hint_function_problems(&mut *tx, schema).await?.is_empty()
+        && wide_state_problems(&mut *tx, schema).await?.is_empty();
     if current.as_deref() == Some(print) && healthy {
         tx.commit().await?;
         return Ok(false);
@@ -1382,6 +1545,42 @@ mod tests {
         assert_eq!(global_min_secs(Some("86400")), 300);
         // Too big for a u64 is not a number: the default, not the cap.
         assert_eq!(global_min_secs(Some("99999999999999999999999")), 10);
+    }
+
+    #[test]
+    fn wide_lock_min_ms_defaults_to_a_second_takes_zero_and_is_clamped() {
+        assert_eq!(Config::off().wide_lock_min_ms, 1_000);
+        assert_eq!(Config::parse("orders").unwrap().wide_lock_min_ms, 1_000);
+        assert_eq!(wide_lock_min_ms(None), 1_000);
+        assert_eq!(wide_lock_min_ms(Some("")), 1_000);
+        assert_eq!(wide_lock_min_ms(Some("0")), 0, "0 is a value, not unset");
+        assert_eq!(wide_lock_min_ms(Some(" 250 ")), 250);
+        assert_eq!(wide_lock_min_ms(Some("1")), 1);
+        assert_eq!(wide_lock_min_ms(Some("60000")), 60_000);
+        assert_eq!(wide_lock_min_ms(Some("60001")), 60_000);
+        assert_eq!(wide_lock_min_ms(Some("86400000")), 60_000);
+        for junk in ["-1", "1.5", "slow", "5s"] {
+            assert_eq!(wide_lock_min_ms(Some(junk)), 1_000, "{junk:?}");
+        }
+        // Too big for a u64 is not a number: the default, not the cap.
+        assert_eq!(wide_lock_min_ms(Some("99999999999999999999999")), 1_000);
+    }
+
+    #[test]
+    fn the_wide_lock_setting_is_part_of_the_install() {
+        let on = install_sql("s1", &Config::parse("orders").unwrap());
+        let mut cfg = Config::parse("orders").unwrap();
+        cfg.wide_lock_min_ms = 0;
+        let off = install_sql("s1", &cfg);
+        assert_ne!(fingerprint(&on), fingerprint(&off));
+        cfg.wide_lock_min_ms = 250;
+        assert!(install_sql("s1", &cfg).contains("if 250 > 0 and"));
+        assert!(on.contains("create sequence if not exists ext_wide_last;"));
+        // The gate sits before the scope lock in the flush, and the engine's lock classes differ.
+        let gate = on.find("pg_advisory_xact_lock(58238, hashtext('s1'))").unwrap();
+        let scope = on.find("perform pg_advisory_xact_lock(58234, 0);").unwrap();
+        assert!(gate < scope);
+        assert!(!on.contains('@'), "an unreplaced placeholder");
     }
 
     #[test]

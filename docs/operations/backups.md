@@ -222,7 +222,9 @@ whole database or only that schema:
 - the five triggers (four on `documents`, one on `ext_mark`) and the `vitral_*` functions;
 - the staging tables `ext_pending` and `ext_mark` (unlogged, and empty outside a transaction, so
   they hold no rows), `ext_reconcile_state` (the reconciler's cursor and the time of its last pass)
-  and `ext_reconcile_skipped` (failed documents);
+  and `ext_reconcile_skipped` (failed documents), and the sequences `ext_wide_last` and
+  `ext_wide_throttled` (the state of the limit on table-wide commits; a restored value is harmless:
+  at worst the next table-wide commit waits once);
 - the `ext_capture` row of `schema_state` (the fingerprint of the install), and `commits` with its
   `origin` and `wide` columns (the columns exist whether or not the feature is on) and the commit
   records of the last 24 hours.
@@ -252,7 +254,8 @@ role in `DATABASE_URL`:
   depend on it`. The restore runs in one transaction, so it rolls back and the database stays as it
   was. Before such a restore, remove what the backup lacks: start the engine once with the feature
   off (it drops the triggers and functions), then run `DROP TABLE ext_pending, ext_mark,
-  ext_reconcile_state, ext_reconcile_skipped` in the engine's schema. A restore of the whole
+  ext_reconcile_state, ext_reconcile_skipped` and `DROP SEQUENCE ext_wide_last,
+  ext_wide_throttled` in the engine's schema. A restore of the whole
   database (the engine in `public`) does not drop the schema and is not affected.
 - **Ownership.** `--no-owner` makes the role that runs `pg_restore` the owner of everything it
   creates, `documents` included. With `vitral backup restore` that is the engine's role, which is

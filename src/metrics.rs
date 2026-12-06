@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 55;
+const N_COUNTERS: usize = 57;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -363,9 +363,23 @@ pub enum Counter {
     /// A gauge, not a count: roles that can create objects in the engine's schema as of the last
     /// round (see `docs/operations/external-writes.md`). `reset()` leaves it alone.
     ExtSchemaCreateExposed = 54,
+    /// A gauge: table-wide external flushes that had to wait for the limit on the exclusive scope
+    /// lock (`VITRAL_EXT_WIDE_LOCK_MIN_MS`), as the database counts them since the install, read
+    /// at each watchdog round. `reset()` leaves it alone.
+    ExtWideThrottled = 55,
+    /// A gauge: sessions other than the engine's that held the exclusive scope lock in a
+    /// transaction older than 30 seconds at the last watchdog round. `reset()` leaves it alone.
+    ExtWideLockLongHolds = 56,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtSchemaCreateExposed as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtWideLockLongHolds as usize == N_COUNTERS - 1);
+
+/// The counters that a watchdog round rewrites instead of counting.
+const GAUGES: [usize; 3] = [
+    Counter::ExtSchemaCreateExposed as usize,
+    Counter::ExtWideThrottled as usize,
+    Counter::ExtWideLockLongHolds as usize,
+];
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -422,13 +436,15 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_watchdog_check_errors",
     "ext_watchdog_disagreements",
     "ext_schema_create_exposed",
+    "ext_wide_throttled",
+    "ext_wide_lock_long_holds",
 ];
 
 pub fn bump(counter: Counter, n: u64) {
     COUNTERS[counter as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Sets a counter that is a gauge (`ExtSchemaCreateExposed`).
+/// Sets a counter that is a gauge (see [`GAUGES`]).
 pub fn set(counter: Counter, n: u64) {
     COUNTERS[counter as usize].store(n, Ordering::Relaxed);
 }
@@ -538,10 +554,10 @@ pub fn reset() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    // The exposure gauge is only rewritten by the next watchdog round: zeroing it would resolve
-    // `ext_schema_exposed` for a whole interval while the grant is still there.
+    // The gauges are only rewritten by the next watchdog round: zeroing the exposure one would
+    // resolve `ext_schema_exposed` for a whole interval while the grant is still there.
     for (i, c) in COUNTERS.iter().enumerate() {
-        if i != Counter::ExtSchemaCreateExposed as usize {
+        if !GAUGES.contains(&i) {
             c.store(0, Ordering::Relaxed);
         }
     }

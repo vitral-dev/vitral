@@ -189,10 +189,18 @@ tick plus the re-run.
      to 24 hours of commit history; older triggers a full rebuild), not before.
 2. ~~No debounce, no engine-side delay for table-wide or global changes, no flood alert.~~
    **Done**: table-wide changes are spaced on the delivery side, with the `ext_wide_flood` alert.
-   **Still open**: each table-wide raw COMMIT takes the exclusive scope lock and stops all engine
-   commits while it is held, and nothing limits how often a writer does this; the spacing only
-   affects delivery. Tables with an index, a search index or a vector index get no relief from the
-   spacing, because the reconciler's own coarse change re-runs their subscribers.
+   **Also done**: how often a table-wide raw COMMIT can take the exclusive scope lock is limited
+   (`VITRAL_EXT_WIDE_LOCK_MIN_MS`, default 1000). The flush takes a gate of its own first, sleeps
+   out the rest of the interval without any scope lock, then takes the scope lock; engine commits
+   never take the gate. The state is two sequences; the watchdog reports the count of waits and a
+   writer that holds the lock for long.
+   **Still open**: how *long* the lock is held is not limited (a writer that stays in its
+   transaction after the flush, with `SET CONSTRAINTS ALL IMMEDIATE` or `PREPARE TRANSACTION`,
+   keeps it; the watchdog only logs it, and the writer role's timeouts are the fix). A
+   transaction that already holds the scope lock from an earlier flush skips the wait. Neither the
+   admin route nor an engine mutation over a whole table goes through the gate. Tables with an
+   index, a search index or a vector index get no relief from the delivery spacing, because the
+   reconciler's own coarse change re-runs their subscribers. Not measured under concurrent load.
 3. ~~No admin endpoint~~ (**done**: `POST /admin/external-write`) ~~and no SQL function to announce
    "this table changed" (useful after `DISABLE TRIGGER` imports)~~ (**done**: `vitral_ext_hint`, called
    in the writer's own transaction; it goes through the capture's staging and COMMIT-time flush, so it
