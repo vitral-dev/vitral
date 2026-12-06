@@ -14,8 +14,9 @@ local loop and the checklist. The essentials, in case you cannot load skills:
   starts with `tenantId`. Choose the tenant first: the team or organization in a B2B app, the user's
   `tokenIdentifier` in a personal app.
 - Every public `query`, `mutation`, `action` and `httpAction` declares `access` (`"member"`,
-  `{ role: ["admin"] }`, `"self"`, `"user"`, ...). Call `ctx.auth.requireMember` only under `"member"`
-  and `{ role }`; with `"self"` and `"user"` there is no `members` row. Work only jobs run is
+  `"admin"`, `{ role: ["admin"] }`, `"self"`, `"user"`, ...). Call `ctx.auth.requireMember` only under
+  `"member"`, `"admin"` and `{ role }`; with `"self"` and `"user"` there is no `members` row, and
+  under `"self"` the engine already checks the identity (never loosen it to make `vitral run` pass). Work only jobs run is
   `internalMutation` or `internalAction`.
 - The network is for actions only (`ctx.fetch`). A mutation stores the intent and schedules the action
   with `ctx.scheduler.runAt(...)` and an `idempotencyKey`; the action records the result with

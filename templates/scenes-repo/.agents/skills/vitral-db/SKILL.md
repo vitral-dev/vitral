@@ -27,14 +27,16 @@ and `generated/dataModel.d.ts`.
    `q.eq("tenantId", …)` first. Never read a table without it, and never read another tenant's rows.
 2. **Indexes start with `tenantId`:** `index("bookings", "by_tenant_start", ["tenantId", "startsAt"])`.
 3. **Every public `query`, `mutation`, `action` and `httpAction` declares `access`** (`"member"`,
-   `{ role: ["admin"] }`, `"self"`, `"user"`, `"server"`, `"project"`, `{ public: "reason" }`; an
-   `httpAction` has no `args` and takes only `"user"`, `"project"` or `{ public }`). The engine checks
+   `"admin"`, `{ role: ["admin"] }`, `"self"`, `"user"`, `"server"`, `"project"`, `{ public: "reason" }`;
+   an `httpAction` has no `args` and takes only `"user"`, `"project"` or `{ public }`). The engine checks
    it before the handler. Tenant modes (`"member"`, `"admin"`, `"self"`, `{ role }`) need
-   `tenantId: v.string()` in `args`. With `"member"` and `{ role }` keep
+   `tenantId: v.string()` in `args`. With `"member"`, `"admin"` and `{ role }` keep
    `await ctx.auth.requireMember(args.tenantId)` in the handler too (it reads the `members` row). With
-   `"self"` and `"user"` there is no `members` row: never call `requireMember`; compare or derive the
-   tenant from `(await ctx.auth.getUserIdentity()).tokenIdentifier`. Work that only jobs run is
-   `internalMutation` or `internalAction`, which have no `access`.
+   `"self"` and `"user"` there is no `members` row: never call `requireMember`. Under `"self"` the
+   engine itself checks `tokenIdentifier === tenantId`, so the handler does not compare it again (and
+   must not assume an identity: a project key passes the gate with a null one). Under `"user"` derive
+   the tenant in the handler from `(await ctx.auth.getUserIdentity()).tokenIdentifier`. Work that only
+   jobs run is `internalMutation` or `internalAction`, which have no `access`.
 4. **The network is for actions only.** A query or a mutation never calls out. A mutation stores the
    intent and schedules the action; the action calls `ctx.fetch` and records the result with
    `ctx.runMutation`:
@@ -80,6 +82,11 @@ async function notesTenant(ctx) {
   return identity.tokenIdentifier;
 }
 ```
+
+Testing this with `vitral run` is a limit, not a bug: `run` sends a server key, so the identity is
+null and a `"user"` function that derives the tenant throws "a user is required" by design. Prefer
+`"self"` functions in a personal app when you want to test with `run` (a project key passes the
+gate), or wait until end-user auth is configured. Never loosen the identity check to make `run` pass.
 
 A tenant is a partition and an isolation boundary, not access control by itself: the caller writes
 `tenantId`, so `access` is what protects it. Do not create a database or table per tenant.
@@ -149,8 +156,9 @@ The `auth.config.json` file (not part of this repo) is read from the engine's sc
 it starts, and a `deploy` does not reload it. The push-mode `docker run` above mounts no scenes
 directory: adding `auth.config.json` takes a `-v "$PWD/.vitral-dev/scenes:/app/scenes:ro"` mount
 (its path is the developer's choice) and a restart of the engine. Until then
-only server keys can call functions, which is enough to test with `vitral run`. A user becomes a
-member of a tenant through a row in `members` (via `memberAdd` with a project key, or an admin).
+only server keys can call functions: that is enough to test `"member"`, `{ role }` and `"self"`
+functions with `vitral run` (with a project key), but not a `"user"` function that needs an identity.
+A user becomes a member of a tenant through a row in `members` (via `memberAdd` with a project key, or an admin).
 Say what is missing instead of writing a login of your own.
 
 ## Safety

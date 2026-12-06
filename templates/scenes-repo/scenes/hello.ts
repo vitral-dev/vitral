@@ -1,5 +1,5 @@
 // Example scene for a scenes repo. Replace it with your own: the engine loads every *.ts in this
-// folder (not subfolders and not imports between files). See CONTRIBUTING.md and the docs.
+// folder (not subfolders and not imports between files). See AGENTS.md and .agents/skills/vitral-db/SKILL.md.
 query("listNotes", {
   args: { tenantId: v.string() },
   access: "member",

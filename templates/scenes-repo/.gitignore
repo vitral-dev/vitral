@@ -3,3 +3,5 @@ node_modules/
 generated/
 .env
 .env.*
+# Engine config the agent skill suggests mounting for local development.
+.vitral-dev/

@@ -106,7 +106,25 @@ export function vitralCommands(text: string): Array<{ first: string; second: str
 export function engineCommands(text: string): string[] {
   const { prose, fences } = splitFences(text);
   const code = [...fences, ...[...prose.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]!)];
-  return code.flatMap((block) => [...block.matchAll(/\bexec \S+ vitral\s+([a-z][a-z-]*)(?![\w-])/g)].map((m) => m[1]!));
+  return code.flatMap((block) =>
+    [...block.matchAll(/\bexec \S+ vitral\s+([a-z][a-z-]*)(?![\w-])(?:\s+([a-z][a-z-]*)(?![\w-]))?/g)].map((m) =>
+      // Only `keys` and `admin-keys` have a second word worth checking (`create`, `list`, ...).
+      m[2] !== undefined && SUB_COMMANDS.includes(m[1]!) ? `${m[1]} ${m[2]}` : m[1]!,
+    ),
+  );
+}
+
+const SUB_COMMANDS = ["keys", "admin-keys"];
+
+/** The words of the `Some("word") =>` arms inside `async fn <fn>_cmd` of src/main.rs: the sub-subcommands. */
+export function engineSubSubcommands(mainRs: string, command: string): Set<string> {
+  const name = `${command.replace(/-/g, "_")}_cmd`;
+  const start = mainRs.search(new RegExp(String.raw`^(?:async )?fn ${name}\b`, "m"));
+  if (start < 0) return new Set();
+  const rest = mainRs.slice(start + 1);
+  const end = rest.search(/^(?:pub )?(?:async )?fn /m);
+  const body = end < 0 ? rest : rest.slice(0, end);
+  return new Set([...body.matchAll(/^\s*Some\("([a-z][a-z-]*)"\)\s*=>/gm)].map((m) => m[1]!));
 }
 
 /** The top-level subcommands of the engine binary, from the `Some("name") =>` arms of src/main.rs. */
@@ -116,12 +134,14 @@ export function engineSubcommands(mainRs: string): Set<string> {
 
 /**
  * Bare command words in lists: the backticked `word` or `word word` items in a `## Commands` section
- * and in paragraphs that start with "The CLI also has". Returns the ones that are not CLI commands.
+ * and in the sentence that starts with "The CLI also has", wherever it sits. Returns the ones that
+ * are not CLI commands.
  */
 export function unknownBareWords(text: string, known = cliCommands()): string[] {
   const { prose } = splitFences(text);
   const section = /^## Commands\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(prose)?.[1] ?? "";
-  const paragraphs = prose.split(/\n\s*\n/).filter((p) => p.startsWith("The CLI also has"));
+  // From "The CLI also has" to the end of the sentence: a period followed by a space or the end.
+  const paragraphs = [...prose.matchAll(/The CLI also has[\s\S]*?\.(?=\s|$)/g)].map((m) => m[0]);
   const bad: string[] = [];
   for (const block of [section, ...paragraphs]) {
     for (const m of block.matchAll(/`([a-z][a-z-]*(?: [a-z][a-z-]*)?)`/g)) {
@@ -133,6 +153,13 @@ export function unknownBareWords(text: string, known = cliCommands()): string[] 
     }
   }
   return bad;
+}
+
+/** The backticked names in the parenthesis after "MCP tools" ("the same tools are MCP tools (`status`, ...)"). */
+export function mcpToolNames(text: string): string[] {
+  const { prose } = splitFences(text);
+  const list = /MCP tools \(([^)]*)\)/.exec(prose)?.[1] ?? "";
+  return [...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]!);
 }
 
 /** The commands of the developer CLI, from its sources: `dev`, `deploy`, `codegen`, every tool's spellings, `mcp start`. */
@@ -238,12 +265,26 @@ describe("templates/scenes-repo agent files", () => {
       expect({ file, unknown: unknownBareWords(read(file), known) }).toEqual({ file, unknown: [] });
     }
     // `docker exec <container> vitral <command>` is the engine's binary: checked against src/main.rs.
-    const engine = engineSubcommands(readFileSync(join(repo, "src/main.rs"), "utf8"));
+    const mainRs = readFileSync(join(repo, "src/main.rs"), "utf8");
+    const engine = engineSubcommands(mainRs);
     expect(engine.has("keys") && engine.has("codegen")).toBe(true);
+    const keysSub = engineSubSubcommands(mainRs, "keys");
+    expect(keysSub.has("create") && keysSub.has("list")).toBe(true);
+    const adminKeysSub = engineSubSubcommands(mainRs, "admin-keys");
     for (const file of TEXTS) {
-      const bad = engineCommands(read(file)).filter((c) => !engine.has(c));
+      const bad = engineCommands(read(file)).filter((c) => {
+        const [first, second] = c.split(" ") as [string, string | undefined];
+        if (!engine.has(first)) return true;
+        if (second === undefined) return false;
+        return !(first === "keys" ? keysSub : adminKeysSub).has(second);
+      });
       expect({ file, notEngineCommands: bad }).toEqual({ file, notEngineCommands: [] });
     }
+    // The MCP tool names the skill lists are tools of the registry.
+    const toolNames = TOOLS.map((t) => t.name);
+    const listed = mcpToolNames(read(".agents/skills/vitral-db/SKILL.md"));
+    expect(listed.length).toBeGreaterThan(3);
+    expect({ unknown: listed.filter((n) => !toolNames.includes(n)) }).toEqual({ unknown: [] });
     // The skill teaches at least the loop the task names.
     const shown = new Set(vitralCommands(read(".agents/skills/vitral-db/SKILL.md")).map((c) => c.first));
     for (const c of ["dev", "deploy", "codegen", "status", "functions", "run", "logs"]) expect(shown.has(c)).toBe(true);
@@ -338,9 +379,21 @@ describe("the checks catch what they are for", () => {
     const text = "## Commands\n\nUse `npx vitral`: `deploy`, `tables`, `frob`, `keys list`, `keys zap`, `VITRAL_URL`.\n\n## Safety\n\nNot a list: `nonsense`.\n";
     expect(unknownBareWords(text).sort()).toEqual(["frob", "keys zap"]);
     expect(unknownBareWords("The CLI also has `tables` and `zzz`.\n")).toEqual(["zzz"]);
+    // The sentence is found in the middle of a paragraph, and ends at its period (`npx ... 0.1.0` has dots inside).
+    const mid = "`run` calls a query with `nonsense`. The CLI also has `tables`, `tabels` and `keys list`; see\n`npx -y @vitral-dev/cli@0.1.0 --help`. After it, `other` is not checked.\n";
+    expect(unknownBareWords(mid)).toEqual(["tabels"]);
+    // The real skill's sentence is really being scanned.
+    const real = read(".agents/skills/vitral-db/SKILL.md");
+    expect(unknownBareWords(real.replace("`tables`,", "`tabels`,"))).toEqual(["tabels"]);
+    expect(unknownBareWords(real.replace("`keys list`", "`keys lisst`"))).toEqual(["keys lisst"]);
     const engine = engineSubcommands('Some("keys") => a,\n        Some("codegen") => b,\n        Some(cmd) => c,\n');
     expect([...engine].sort()).toEqual(["codegen", "keys"]);
-    expect(engineCommands("`docker exec e vitral keys create d`\n```sh\ndocker exec e vitral frob x\n```\n").sort()).toEqual(["frob", "keys"]);
+    expect(engineCommands("`docker exec e vitral keys create d`\n```sh\ndocker exec e vitral frob x\n```\n").sort()).toEqual(["frob", "keys create"]);
+    const rs = 'Some("keys") => a,\nasync fn keys_cmd(x) {\n  Some("create") => 1,\n  Some("list") => 2,\n}\n\nasync fn other_cmd() {\n  Some("zap") => 3,\n}\n';
+    expect([...engineSubSubcommands(rs, "keys")].sort()).toEqual(["create", "list"]);
+    expect(engineSubSubcommands(rs, "admin-keys").size).toBe(0);
+    expect(engineCommands("`docker exec e vitral keys crate d`")).toEqual(["keys crate"]);
+    expect(mcpToolNames("the same are MCP tools (`status`, `run`, …) with")).toEqual(["status", "run"]);
     expect(unknownCommands("docker exec e vitral frob x\n")).toEqual([]);
   });
 

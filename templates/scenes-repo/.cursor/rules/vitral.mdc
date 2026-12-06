@@ -11,7 +11,7 @@ not edit engine code or propose another backend. The full guide is in
 - Queries read with an equality `where` or an index that includes `tenantId`. Indexes start with
   `tenantId`. The tenant is the team or organization (B2B) or the user's `tokenIdentifier` (personal).
 - Every public `query`, `mutation`, `action` and `httpAction` declares `access`. Job-only work is
-  `internal*`. `ctx.auth.requireMember` only under `"member"` and `{ role }`, never under `"self"`
+  `internal*`. `ctx.auth.requireMember` only under `"member"`, `"admin"` and `{ role }`, never under `"self"`
   or `"user"`.
 - The network only from actions (`ctx.fetch`), scheduled by a mutation with `ctx.scheduler.runAt` and
   an `idempotencyKey`.
