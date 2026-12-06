@@ -135,7 +135,11 @@ const LiveChart = defineComponent({
 const optionsOf = (options: readonly (string | undefined)[] | undefined): string[] =>
   (options ?? []).filter((option): option is string => typeof option === "string");
 
-/** What a `Select` shows for a variable that is not set: every value (a query that is not given the argument reads all of them). */
+/**
+ * What a `Select` shows for a variable that is not set. lang-core declares a `$variable` the screen uses
+ * but never declares with a `null` default, so an unset variable arrives as `null`; a query given `null`
+ * for an argument reads every value, and "All" says so.
+ */
 const UNSET_LABEL = "All";
 
 const Select = defineComponent({

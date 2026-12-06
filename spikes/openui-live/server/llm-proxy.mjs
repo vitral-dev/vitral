@@ -36,6 +36,8 @@ export const ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"
 const TIMED_OUT = "The model service timed out.";
 const ENDED_EARLY = "The answer ended early.";
 const LENGTH_LIMIT = "The model stopped at its length limit.";
+/** Finish reasons that end a complete answer; any other one (`content_filter`, say) is an incomplete answer. */
+const COMPLETE_FINISH = new Set(["stop", "tool_calls"]);
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -264,13 +266,18 @@ export function createProxy({
       if (outcome === "done") outcome = error instanceof LimitError ? "oversized" : tooLong ? "too-long" : timedOut ? "timeout" : "failed";
     }
     stopTimers();
-    if (outcome === "done") outcome = state.finish === "length" ? "length" : state.done ? "done" : "early";
+    if (outcome === "done") {
+      if (state.finish === "length") outcome = "length";
+      else if (state.finish !== undefined && !COMPLETE_FINISH.has(state.finish)) outcome = "refused";
+      else outcome = state.done ? "done" : "early";
+    }
     if (outcome === "done") event(res, "done", "");
     else if (outcome === "cut") event(res, "error", `The answer was longer than ${responseChars} characters and was cut.`);
     else if (outcome === "oversized") event(res, "error", "The model service sent more than the proxy reads, and the answer was cut.");
     else if (outcome === "too-long") event(res, "error", "The answer took too long and was cut.");
     else if (outcome === "timeout") event(res, "error", TIMED_OUT);
     else if (outcome === "length") event(res, "error", LENGTH_LIMIT);
+    else if (outcome === "refused") event(res, "error", `The model stopped early (${state.finish.slice(0, 40)}).`);
     else if (outcome === "early") event(res, "error", ENDED_EARLY);
     else event(res, "error", "The model service stopped answering.");
     res.end();

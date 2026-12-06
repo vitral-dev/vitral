@@ -357,6 +357,33 @@ describe("an answer must end properly to be called done", () => {
     expect(reply.body).not.toContain("ended early");
   });
 
+  test('any other finish_reason, such as "content_filter", is an error that names it, even when [DONE] follows', async () => {
+    answer = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk("root = Screen("));
+      res.write(finish("content_filter"));
+      res.end("data: [DONE]\n\n");
+    };
+    const reply = await call();
+    expect(reply.body).toContain("event: error");
+    expect(reply.body).toContain("The model stopped early (content_filter).");
+    expect(reply.body).not.toContain("event: done");
+  });
+
+  test('finish_reason "tool_calls" and a null one are not errors', async () => {
+    for (const reason of ["tool_calls", null]) {
+      answer = (res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(chunk("ok"));
+        res.write(finish(reason));
+        res.end("data: [DONE]\n\n");
+      };
+      const reply = await call();
+      expect(reply.body).toContain("event: done");
+      expect(reply.body).not.toContain("event: error");
+    }
+  });
+
   test('finish_reason "stop" then [DONE] is done, and so is a final [DONE] line with no newline after it', async () => {
     answer = (res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });

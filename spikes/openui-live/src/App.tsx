@@ -41,6 +41,7 @@ export function App({ generate = defaultGenerate }: { generate?: Generate } = {}
   const [source, setSource] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const [stopped, setStopped] = useState(false);
   const [errors, setErrors] = useState<OpenUIError[]>([]);
   const controller = useRef<AbortController | null>(null);
 
@@ -53,6 +54,7 @@ export function App({ generate = defaultGenerate }: { generate?: Generate } = {}
     setRequest(text);
     setSource("");
     setFailure(null);
+    setStopped(false);
     setBusy(true);
     let written = "";
     try {
@@ -66,7 +68,10 @@ export function App({ generate = defaultGenerate }: { generate?: Generate } = {}
     } catch (error) {
       // A run that a newer one replaced says nothing. One that stopped for any other reason, the
       // Stop button included, leaves what arrived on screen, marked incomplete.
-      if (controller.current === mine) setFailure(mine.signal.aborted ? "You stopped it." : error instanceof Error ? error.message : String(error));
+      if (controller.current === mine) {
+        if (mine.signal.aborted) setStopped(true);
+        setFailure(mine.signal.aborted ? "You stopped it." : error instanceof Error ? error.message : String(error));
+      }
     } finally {
       if (controller.current === mine) {
         controller.current = null;
@@ -125,7 +130,7 @@ export function App({ generate = defaultGenerate }: { generate?: Generate } = {}
               </li>
             ))}
           </ul>
-          {failure !== null && source === "" && <p role="alert">Could not generate the screen: {failure}</p>}
+          {failure !== null && source === "" && (stopped ? <p role="status">Stopped.</p> : <p role="alert">Could not generate the screen: {failure}</p>)}
           <details>
             <summary>Source (what the model wrote)</summary>
             <pre aria-live="off">{source === "" ? "Nothing yet." : source}</pre>

@@ -171,7 +171,9 @@ The tests (`test/`):
 - `fixtures.test.ts`: fixture rows have the fields, order and `limit` rules of the template's handlers.
 - `proxy.test.ts`: starts `server/llm-proxy.mjs` under Node with a stub model service on `127.0.0.1` and
   a dummy key; the key is in no response, header or output; the origin, host, length and size checks; the
-  refusal to start without a key.
+  refusal to start without a key; an answer that ends early, and how each finish reason is handled (`stop`
+  and `tool_calls` end it, `length` and any other reason are errors); the caps on bytes read, line length
+  and total time.
 - `browser-code.test.ts`, `data.test.ts`, `llm.test.ts`: no secret in browser code, the data helpers,
   the fake model and the stream reader.
 

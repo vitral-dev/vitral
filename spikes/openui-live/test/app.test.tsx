@@ -145,3 +145,21 @@ test("the Stop button leaves what arrived, marked incomplete", async () => {
   expect(alertTexts(page.container).some((text) => text.includes("This screen is incomplete: You stopped it."))).toBe(true);
   await page.unmount();
 });
+
+test("Stop before anything arrived shows a neutral note, not a failure", async () => {
+  const page = await renderApp(
+    (_request, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+  );
+  await click(page.sample());
+  await settle();
+  const stop = [...page.container.querySelectorAll(".controls button")].find((button) => button.textContent === "Stop")!;
+  await click(stop);
+  await settle();
+  expect(page.container.textContent).toContain("Stopped.");
+  expect(alertTexts(page.container)).toEqual([]);
+  expect(page.container.textContent).not.toContain("Could not generate");
+  await page.unmount();
+});
