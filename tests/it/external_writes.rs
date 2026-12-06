@@ -65,7 +65,7 @@ async fn triggers(pool: &PgPool) -> i64 {
     .await
 }
 
-async fn functions(pool: &PgPool) -> i64 {
+pub(crate) async fn functions(pool: &PgPool) -> i64 {
     count(
         pool,
         "SELECT count(*) FROM pg_proc WHERE proname LIKE 'vitral\\_%' \
@@ -125,7 +125,7 @@ pub(crate) async fn quiesce(server: &TestServer, c: &WsClient) {
         let caught_up = count(
             server.pool(),
             "SELECT count(*) FROM ext_reconcile_state WHERE cursor = \
-             (SELECT coalesce(max(num), 0) FROM commits WHERE origin = 'ext')",
+             (SELECT coalesce(max(num), 0) FROM commits WHERE origin IN ('ext', 'ext-hint'))",
         )
         .await;
         let unnumbered = count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
@@ -931,12 +931,12 @@ async fn a_tenant_scoped_mutation_conflicts_with_a_table_wide_external_commit() 
 
 /// A role that is not the owner and holds only what its name says. `SET ROLE` on a plain
 /// connection makes the session act as it (the engine role stays the owner of every object).
-struct Low {
-    role: String,
+pub(crate) struct Low {
+    pub(crate) role: String,
 }
 
 impl Low {
-    async fn create(server: &TestServer, kind: &str, usage: bool, dml: bool) -> Self {
+    pub(crate) async fn create(server: &TestServer, kind: &str, usage: bool, dml: bool) -> Self {
         let role = format!("ext_{kind}_{}", server.schema());
         let q = |name: &str| format!("\"{name}\"");
         let mut sql = format!("CREATE ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE", q(&role));
@@ -960,11 +960,11 @@ impl Low {
         Self { role }
     }
 
-    async fn become_it(&self, conn: &mut PgConnection) {
+    pub(crate) async fn become_it(&self, conn: &mut PgConnection) {
         run(conn, &format!("SET ROLE \"{}\"", self.role)).await;
     }
 
-    async fn drop_it(self, pool: &PgPool) {
+    pub(crate) async fn drop_it(self, pool: &PgPool) {
         let role = format!("\"{}\"", self.role);
         sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
             .execute(pool)

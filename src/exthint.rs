@@ -32,9 +32,10 @@ use crate::mutate::StepErr;
 pub const MAX_IDS: usize = 1000;
 
 /// Longest table name, tenant and id, in bytes.
-const MAX_TABLE: usize = 128;
-const MAX_TENANT: usize = 256;
-const MAX_ID: usize = 256;
+/// (The SQL function `vitral_ext_hint` takes the same limits from here.)
+pub const MAX_TABLE: usize = 128;
+pub const MAX_TENANT: usize = 256;
+pub const MAX_ID: usize = 256;
 
 /// Attempts when the commit loses a deadlock to another writer.
 const ATTEMPTS: u32 = 3;

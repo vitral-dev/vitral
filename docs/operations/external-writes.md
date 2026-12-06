@@ -55,8 +55,10 @@ schema, under an advisory lock so that two engines starting together do not coll
 - two staging tables (`ext_pending`, `ext_mark`), unlogged and empty outside a transaction, and a
   one-row table (`ext_reconcile_state`) that remembers how far the rebuild of derived data got
   (see [Indexes, search and vectors](#indexes-search-and-vectors));
-- SQL functions, and four statement-level triggers on `documents` (insert, update, delete,
-  truncate; all `ENABLE ALWAYS`) plus one deferred constraint trigger on `ext_mark`;
+- SQL functions (one of them, `vitral_ext_hint`, is for writers to call: see [In the writer's own
+  transaction](#in-the-writers-own-transaction)), and four statement-level triggers on `documents`
+  (insert, update, delete, truncate; all `ENABLE ALWAYS`) plus one deferred constraint trigger on
+  `ext_mark`;
 - two columns on `commits` (`origin`, `wide`), added with constant defaults when the schema is
   applied, whether or not the feature is on.
 
@@ -82,7 +84,10 @@ function the install creates, so a role that can reach the schema cannot call th
 (it would write `commits` and take the engine's advisory locks as the owner). The trigger functions
 cannot be called as functions at all (`trigger functions can only be called as triggers`); the
 revoke on them is belt and braces. A writer needs only DML on `documents`: no grant on the staging
-tables or the functions.
+tables or the functions. The one exception is a writer that announces its own changes with
+`vitral_ext_hint`: it needs `EXECUTE` on that function, which you grant to it (see [In the writer's
+own transaction](#in-the-writers-own-transaction)). The install keeps such a grant when it replaces
+the function; turning the feature off drops the function, and its grant with it.
 
 No role other than the engine's (and the schema's owner) may hold `CREATE` on the engine's schema:
 the functions have that schema on their `search_path`, so a role that can create objects there
@@ -151,7 +156,7 @@ which has long values trimmed), under the same row lock an engine write takes, s
 overwrite a newer engine write with an older state and always ends at the latest row.
 
 - **What is rebuilt.** For every document an `origin = 'ext'` commit (or an `ext-hint` one, from
-  [the admin route](#telling-the-engine-about-a-change-it-did-not-see)) lists: its index keys, its
+  [the admin route or the SQL function](#telling-the-engine-about-a-change-it-did-not-see)) lists: its index keys, its
   search text and its vectors, for the tables that declare an index, a `searchIndex` or a
   `vectorIndex`. A row that no longer exists loses its entries. Tables that declare none are not
   touched. Work is done in short transactions of at most 100 documents, sorted by table and id.
@@ -255,7 +260,7 @@ table, by `VITRAL_EXT_GLOBAL_MIN_SECS` (default 10; `0` turns it off):
   is delivered up to N seconds late. A global change (`TRUNCATE`) is spaced the same way, as its
   own scope: it does not delay the table-wide changes of a table, and the other way round.
 - Only table-wide and global changes from raw writes (`origin = 'ext'`) and table-wide hints from
-  the [admin route](#telling-the-engine-about-a-change-it-did-not-see) wait. Row-level changes,
+  the [admin route or the SQL function](#telling-the-engine-about-a-change-it-did-not-see) wait. Row-level changes,
   coarse changes for one (table, tenant), engine commits and the reconciler's own commits are
   delivered at once.
 - **Tables with an index, a `searchIndex` or a `vectorIndex` get no relief from this.** The
@@ -407,6 +412,11 @@ of its rounds, every `VITRAL_EXT_WATCHDOG_SECS`. A load run as `DISABLE TRIGGER`
 TRIGGER` that finishes between two rounds is never seen, so always announce such a load yourself.
 To keep the triggers off for longer, run the engine with `VITRAL_EXT_WATCHDOG_SECS=0` meanwhile.)
 
+There are two ways to say so. A process that holds the admin token sends the request below. A
+writer that is already in a transaction on the database can instead
+[call a SQL function](#in-the-writers-own-transaction) next to its writes, so the announcement
+commits with them.
+
 ```sh
 curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
   -d '{"table":"orders","tenantId":"acme","ids":["o1","o2"]}' \
@@ -485,6 +495,73 @@ When to use it:
   reason (an interrupted run, a restore that skipped them) can be rebuilt with a `table` or
   `tenant` hint without writing any row.
 
+### In the writer's own transaction
+
+`vitral_ext_hint` does the same from SQL, for a writer that has a transaction open: a load made
+while the triggers are disabled (see above), or any write the triggers cannot see. Call it next to
+the writes:
+
+```sql
+BEGIN;
+-- ... writes the triggers do not see ...
+SELECT vitral_ext_hint('orders', 'acme', ARRAY['o1', 'o2']);   -- or just ('orders', 'acme')
+COMMIT;
+```
+
+```
+vitral_ext_hint(table_name text, tenant_id text default null,
+                ids text[] default null, rebuild boolean default true) returns void
+```
+
+The arguments mean what the route's fields mean (`table`, `tenantId`, `ids`, `rebuild`), with the
+same limits (a table of at most 128 bytes, a tenant or an id of at most 256, at most 1000 ids, no
+control characters) and the same scopes: `ids` and a tenant limit only the rebuild and re-run the
+whole tenant's subscribers, a tenant alone re-runs that tenant's, and a null tenant or `'*'` is
+table-wide (and `ids` then need a tenant; an empty `tenant_id` or an empty `ids` array is refused,
+as the route refuses them). A call that breaks a rule fails with SQLSTATE `22023` and stages
+nothing.
+
+- **It commits with your transaction.** The call only stages the announcement, in the same
+  staging tables the triggers use, and the COMMIT-time step writes it as one `commits` row, with
+  the locks of any other external commit (the tenant's, or the exclusive scope lock for a
+  table-wide hint). If the transaction rolls back, nothing was announced. A route request is sent
+  after the data has committed, and one sent too early re-runs subscribers against the old rows;
+  here the data and the announcement become visible together. The COMMIT-time step is the one
+  described in [What the writer must know](#what-the-writer-must-know): it can wait or fail on a
+  lock, and the transaction then rolls back.
+- **It is delivered like the route's hint.** The origin is `ext-hint`, or `ext-notify` with
+  `rebuild => false`. A transaction that also made captured writes has one commit, and its origin
+  is `ext`: the reconciler then rebuilds everything the commit lists, a hint that asked for no
+  rebuild included. A table-wide hint is spaced by `VITRAL_EXT_GLOBAL_MIN_SECS` and counts in
+  `ext_wide_commits`, and the caps apply as to any transaction: more tenants than
+  `VITRAL_EXT_TENANT_CAP` make it table-wide, and more staged changes than `VITRAL_EXT_TXN_ROW_CAP`
+  (a call with 600 ids, with the default cap) collapse to one change per tenant, so the rebuild
+  covers the tenant and not just the ids.
+- **The table must be in `VITRAL_EXTERNAL_WRITES`.** Unlike the route, which is for the operator
+  and accepts any document table, the function refuses a table that the setting does not name, and a
+  reserved one, and `*`. To announce another table, use the route.
+
+**Who may call it.** Nobody until you grant it: `EXECUTE` is revoked from `PUBLIC`, like every
+`vitral_*` function the install creates. Grant it to the roles that write and should announce, and
+give them `USAGE` on the engine's schema (a role that can write `documents` has it already):
+
+```sql
+GRANT USAGE ON SCHEMA <schema> TO loader;
+GRANT EXECUTE ON FUNCTION <schema>.vitral_ext_hint(text, text, text[], boolean) TO loader;
+```
+
+The function is `SECURITY DEFINER`, so the caller needs no rights on the staging tables and none on
+the staging function `vitral_ext_stage`, which stays closed to every other role (it accepts any list
+of changes). This function takes no change list: it checks its arguments, builds the only changes a
+hint can make (one coarse change for a tenant or table, or one per id) and stages those. Like the
+other `SECURITY DEFINER` functions here it pins `search_path = pg_catalog, <schema>, pg_temp`. So a
+role with `EXECUTE` can make subscribers re-run and derived entries be rebuilt, in any tenant of an
+allowed table, and nothing else: it cannot write or change a document, cannot read one, and cannot
+make a client receive anything it could not read. What it can cost is work: a re-run of every
+affected subscription and a rebuild of what it names, and, with a table-wide hint, the exclusive
+scope lock for the length of the commit (as for a table-wide raw write; see the limits at the top).
+Grant it to writers you already trust with `documents`.
+
 ## What the writer must know
 
 - Supply `version` on insert (`1`): the column has no default.
@@ -532,7 +609,8 @@ For anyone who writes to `documents` directly. Each line links to the text above
 - Insert with `version` `1`, and `tenantId` in `data` equal to the `tenant_id` column. A mismatch
   makes the change table-wide ([What the writer must know](#what-the-writer-must-know)).
 - Ask for DML on `documents` and nothing else. The staging tables and the `vitral_*` functions are
-  not for writers ([Privileges](#turn-it-on)).
+  not for writers ([Privileges](#turn-it-on)), except `vitral_ext_hint`, which the operator may
+  grant you.
 - Expect COMMIT to wait or fail on `lock_timeout`, `deadlock detected`, `statement_timeout` or
   `40001`, and retry the whole transaction ([What the writer must know](#what-the-writer-must-know)).
 - Write the captured tables last in a transaction that has deferred constraints. Do not use `SET
@@ -546,7 +624,9 @@ For anyone who writes to `documents` directly. Each line links to the text above
   late](#table-wide-changes-arrive-late)).
 - A write the triggers do not see (a table outside the allowlist, `DISABLE TRIGGER`, a restore, a
   migration) is announced after it commits ([Telling the engine about a change it did not
-  see](#telling-the-engine-about-a-change-it-did-not-see)).
+  see](#telling-the-engine-about-a-change-it-did-not-see)), or with `vitral_ext_hint` in the same
+  transaction, if the operator granted you `EXECUTE` on it ([In the writer's own
+  transaction](#in-the-writers-own-transaction)).
 - An index, search or vector read can show one result from stale entries just after your commit.
   A vector the engine would refuse gets no `vectors` row ([Indexes, search and
   vectors](#indexes-search-and-vectors)).
@@ -622,7 +702,9 @@ ORDER BY id DESC LIMIT 20;
 `origin = 'ext'` is a raw write. See [What is captured](#what-is-captured) for what makes one
 table-wide: a row with an empty or mismatched tenant, more tenants than `VITRAL_EXT_TENANT_CAP`, or
 `TRUNCATE`. Fix the writer's `tenantId`, or group its writes. `ext-hint` and `ext-notify` are calls
-to `POST /admin/external-write` with `*` or no tenant: send a tenant or ids, or fewer calls.
+to `POST /admin/external-write`, or to `vitral_ext_hint` in a writer's transaction, with `*` or no
+tenant: send a tenant or ids, or fewer calls. The commit does not say which of the two made it;
+look for the writers that were granted `EXECUTE` on the function.
 
 ### Find quarantined documents
 
@@ -653,7 +735,9 @@ example) counts towards quarantine.
 ### Turn it off and on
 
 - **Off:** unset `VITRAL_EXTERNAL_WRITES` (or set it to `off`) and restart. The next start drops
-  the triggers and functions. Nothing is captured or rebuilt while it is off.
+  the triggers and functions, `vitral_ext_hint` included, so a writer that calls it gets `function
+  does not exist` until the feature is on again, and the `GRANT` on it has to be made again.
+  Nothing is captured or rebuilt while it is off.
 - **Without a restart**, for a bulk load or an emergency: as the owner of `documents`, run `ALTER
   TABLE documents DISABLE TRIGGER vitral_ext_ins` (and `vitral_ext_upd`, `vitral_ext_del`,
   `vitral_ext_trunc`). The next start with the feature on installs again and re-arms them.
@@ -715,8 +799,8 @@ Backups and restores of a deployment with the feature on are in
   [Processes with different settings](#processes-with-different-settings)).
 - Not captured at all: rows applied by logical replication (it fires row triggers only), `files`,
   `auth_sessions` and the other engine tables. For the ones that write `documents`,
-  `POST /admin/external-write` makes subscribers and derived data catch up once you say what
-  changed.
+  `POST /admin/external-write`, or `vitral_ext_hint` in the writer's transaction, makes
+  subscribers and derived data catch up once you say what changed.
 - Not measured: a transaction that starts row-level and then widens (the shared scope lock becomes
   exclusive inside one transaction) can deadlock with another such writer and holds up new engine
   commits while it waits; deferred checks queued after the COMMIT-time step run under the tenant
