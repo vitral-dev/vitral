@@ -56,6 +56,7 @@ not "resolve" a full disk.
 | `backup_stale` | critical | the file in `VITRAL_ALERT_BACKUP_FILE` is > 26 h old (or missing) | `93600` (s) | 0 / 0 | mtime |
 | `tenant_hot_spot` | warning | one tenant uses > 50 % of call time, with ≥ 5 calls/s of its own and at least one other tenant active | `0.5` (fraction) | 300 s / 120 s | `tenants` |
 | `tenant_limited` | warning | a tenant is being rejected by its [limits](limits.md) | `0` (rejections in the window) | 60 s / 600 s | sum of `tenants.top.<tenant>.quota.limited` |
+| `ext_wide_flood` | warning | more than 30 table-wide changes per minute from [writes made directly in Postgres](external-writes.md#table-wide-changes-arrive-late) | `30` (changes/min) | 120 s / 300 s | `counters.ext_wide_commits` |
 
 Tenant rules carry the `tenantId` in the notification. For `tenant_hot_spot`, the "other tenant"
 must be a real tenant (`(no tenant)` and `(otros)` do not count), while the denominator is the
@@ -171,7 +172,7 @@ The tenant of a call is the tenant of a scoped server key or, otherwise, `args.t
 httpAction it is `?tenantId=`. It is used for metering, not for access control.
 
 With several processes, each one evaluates its own process-local rules (errors, latencies, CPU,
-tenants, `job_failed`, `cron_failed`, `tenant_limited`). The shared rules (`db_busy`,
+tenants, `job_failed`, `cron_failed`, `tenant_limited`, `ext_wide_flood`). The shared rules (`db_busy`,
 `job_backlog_growing`, `job_lag`, `cron_stalled`, `db_size`, `disk_free`, `backup_stale`) are
 evaluated only by the process with the job worker, so they are not reported twice.
 `VITRAL_ALERTS_SHARED=1` or `=0` forces shared evaluation on or off in a process. `cron_stalled`

@@ -258,6 +258,12 @@ fn is_global(change: &Change) -> bool {
     change.table == GLOBAL && coarse_tenant(change).is_some()
 }
 
+/// A coarse change for every tenant of its table (`TRUNCATE`, a tenant mismatch, too many
+/// tenants in a transaction). A global change is one, with table `*`.
+pub fn is_table_wide(change: &Change) -> bool {
+    coarse_tenant(change) == Some(ALL_TENANTS)
+}
+
 /// What a coarse change of `owner` (a tenant, or `*`) does to a read confined to `tenant`.
 /// A read whose tenant is not known is hit by every tenant's coarse change: over-invalidated,
 /// never missed.

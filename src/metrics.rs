@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 46;
+const N_COUNTERS: usize = 48;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -341,9 +341,14 @@ pub enum Counter {
     /// Documents set aside after repeated failures that did not classify them as invalid
     /// (`ext_reconcile_skipped`). Their derived entries are left as they were.
     ExtReconcileQuarantined = 45,
+    /// Table-wide and global changes of external commits that the drain saw (one per table of a
+    /// commit; `extwide.rs`), whether or not they were held back.
+    ExtWideCommits = 46,
+    /// Of those, the ones merged into a delayed wake (`VITRAL_EXT_GLOBAL_MIN_SECS`).
+    ExtWideDelayed = 47,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtReconcileQuarantined as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtWideDelayed as usize == N_COUNTERS - 1);
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -391,6 +396,8 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_reconcile_errors",
     "ext_reconcile_gaps",
     "ext_reconcile_quarantined",
+    "ext_wide_commits",
+    "ext_wide_delayed",
 ];
 
 pub fn bump(counter: Counter, n: u64) {
