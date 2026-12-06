@@ -182,6 +182,8 @@ Say what is missing instead of writing a login of your own.
       `ctx.now()` in a mutation. The network call (`ctx.fetch`) sits in an action scheduled by a
       mutation, with an `idempotencyKey`.
 - [ ] `deploy` is clean (no lint warnings, no engine errors) and `functions` lists what you expect.
+- [ ] The [tenant review](../vitral-tenant-review/SKILL.md) is done: no finding left in your code, and
+      `node scripts/check-secrets.mjs` and `node scripts/neighbor-test.mjs` pass.
 - [ ] Tenant isolation holds: with two tenants `a` and `b`, a change in `b` does not wake `a`'s
       query. With `run`: read `a`'s list, mutate `b`, read `a`'s list again (unchanged). If the repo
       has a test that subscribes, assert `a`'s subscription gets no update.

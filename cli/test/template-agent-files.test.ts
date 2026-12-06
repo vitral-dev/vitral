@@ -12,13 +12,26 @@ import { commandSpellings } from "../src/tools/args.ts";
 import { TOOLS } from "../src/tools/index.ts";
 import { isLocalUrl } from "../src/tools/locality.ts";
 
+// @ts-expect-error a plain .mjs file of the template, with no declarations
+import { CREDENTIAL_VARS } from "../../templates/scenes-repo/scripts/check-secrets.mjs";
+
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const template = join(repo, "templates/scenes-repo");
 const cliVersion = (JSON.parse(readFileSync(join(repo, "cli/package.json"), "utf8")) as { version: string }).version;
 const read = (path: string) => readFileSync(join(template, path), "utf8");
 
 /** Files whose references are checked, relative to the template root. */
-const TEXTS = ["AGENTS.md", "CLAUDE.md", "README.md", ".agents/skills/vitral-db/SKILL.md", ".cursor/rules/vitral.mdc"];
+const TEXTS = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  "README.md",
+  ".agents/skills/vitral-db/SKILL.md",
+  ".agents/skills/vitral-tenant-review/SKILL.md",
+  ".cursor/rules/vitral.mdc",
+];
+const SKILLS = ["vitral-db", "vitral-tenant-review"];
+const SCRIPTS = ["scripts/check-secrets.mjs", "scripts/neighbor-test.mjs"];
+const WORKFLOW = ".github/workflows/check.yml";
 
 /** Named in the texts but not expected to exist in the template. */
 const MISSING_OK = [
@@ -194,9 +207,14 @@ const TOKEN_PATTERNS: Array<[string, RegExp]> = [
   ["long base64-like string", /[A-Za-z0-9+/_-]{40,}={0,2}/],
 ];
 
-/** What in `text` looks like a literal credential. URLs are skipped (a path can be long). */
+/**
+ * What in `text` looks like a literal credential. URLs and repo paths are skipped, since either can be long:
+ * a path is a whole word (delimited by whitespace, quotes, backticks, brackets or commas) of lowercase
+ * directory names and a file name with a known extension, so a base64 secret that contains `/` is kept.
+ */
 export function tokenLike(text: string): string[] {
-  const noUrls = text.replace(/https?:\/\/\S+/g, "");
+  const path = /(?<![^\s`'"(\[,])(?:\.?[a-z][a-z0-9-]*\/)+[A-Za-z][A-Za-z0-9._-]*\.(?:md|mdc|ts|mjs|json|yml|yaml|sh)(?![^\s`'")\],.:;])/g;
+  const noUrls = text.replace(/https?:\/\/\S+/g, "").replace(path, "");
   return TOKEN_PATTERNS.filter(([, re]) => re.test(noUrls)).map(([name]) => name);
 }
 
@@ -214,7 +232,7 @@ function filesUnder(dir: string): string[] {
 
 describe("templates/scenes-repo agent files", () => {
   test("every file the task needs is there", () => {
-    for (const f of [...TEXTS, ".mcp.json", ".cursor/mcp.json", ".gitignore", "scenes/hello.ts", "scenes/members.ts"]) {
+    for (const f of [...TEXTS, ...SCRIPTS, WORKFLOW, ".mcp.json", ".cursor/mcp.json", ".gitignore", "scenes/hello.ts", "scenes/members.ts"]) {
       expect({ file: f, exists: existsSync(join(template, f)) }).toEqual({ file: f, exists: true });
     }
   });
@@ -239,11 +257,14 @@ describe("templates/scenes-repo agent files", () => {
     expect(read("CLAUDE.md").trim()).toBe("@AGENTS.md");
   });
 
-  test("the skill has a name and a description, and the name is its folder", () => {
-    const fm = frontmatter(read(".agents/skills/vitral-db/SKILL.md"));
-    expect(fm).not.toBeNull();
-    expect(fm!.name).toBe("vitral-db");
-    expect((fm!.description ?? "").length).toBeGreaterThan(40);
+  test("each skill has a name and a description, and the name is its folder", () => {
+    for (const name of SKILLS) {
+      const fm = frontmatter(read(`.agents/skills/${name}/SKILL.md`));
+      expect({ name, frontmatter: fm !== null }).toEqual({ name, frontmatter: true });
+      expect(fm!.name).toBe(name);
+      expect((fm!.description ?? "").length).toBeGreaterThan(40);
+      expect(Object.keys(fm!).sort()).toEqual(["description", "name"]);
+    }
   });
 
   test("the Cursor rule has description, globs and alwaysApply", () => {
@@ -261,7 +282,7 @@ describe("templates/scenes-repo agent files", () => {
       expect({ file, unknown: unknownCommands(read(file), known) }).toEqual({ file, unknown: [] });
     }
     // Bare words in the command lists (`tables`, `keys list`, ...) are checked too.
-    for (const file of ["AGENTS.md", ".agents/skills/vitral-db/SKILL.md"]) {
+    for (const file of ["AGENTS.md", ".agents/skills/vitral-db/SKILL.md", ".agents/skills/vitral-tenant-review/SKILL.md"]) {
       expect({ file, unknown: unknownBareWords(read(file), known) }).toEqual({ file, unknown: [] });
     }
     // `docker exec <container> vitral <command>` is the engine's binary: checked against src/main.rs.
@@ -322,9 +343,9 @@ describe("templates/scenes-repo agent files", () => {
     }
   });
 
-  test(".gitignore keeps dependencies, generated types and env files out", () => {
+  test(".gitignore keeps dependencies, generated types, env files and local identity keys out", () => {
     const lines = read(".gitignore").split("\n").map((l) => l.trim());
-    for (const l of ["node_modules/", "generated/", ".env", ".env.*"]) expect(lines).toContain(l);
+    for (const l of ["node_modules/", "generated/", ".env", ".env.*", "*.env", "dev-identity.json"]) expect(lines).toContain(l);
   });
 
   test("scenes/members.ts is the engine's scenes/members.ts byte for byte", () => {
@@ -349,6 +370,103 @@ describe("templates/scenes-repo agent files", () => {
     ]) {
       expect({ needle, present: skill.includes(needle) }).toEqual({ needle, present: true });
     }
+  });
+});
+
+describe("templates/scenes-repo tenant checks", () => {
+  const cargoVersion = /^version = "([^"]+)"/m.exec(readFileSync(join(repo, "Cargo.toml"), "utf8"))![1]!;
+  const workflow = () => read(WORKFLOW);
+
+  test("the reviewer skill names the rules it reviews and the checks it runs", () => {
+    const skill = read(".agents/skills/vitral-tenant-review/SKILL.md");
+    for (const needle of [
+      "tenantId",
+      "ctx.db.get",
+      "{ tenantId: args.tenantId }",
+      "requireMember",
+      "access",
+      "Date",
+      "Math.random",
+      "ctx.fetch",
+      "prefix",
+      "node scripts/check-secrets.mjs",
+      "node scripts/neighbor-test.mjs",
+      "deploy",
+      "access check /scenes --strict",
+      "file:line",
+      "NOT COVERED",
+    ]) {
+      expect({ needle, present: skill.includes(needle) }).toEqual({ needle, present: true });
+    }
+  });
+
+  test("AGENTS.md and the vitral-db checklist point at the reviewer skill and the scripts", () => {
+    expect(read("AGENTS.md")).toContain(".agents/skills/vitral-tenant-review/SKILL.md");
+    const checklist = read(".agents/skills/vitral-db/SKILL.md").split("## Before you finish")[1] ?? "";
+    expect(checklist).toContain("../vitral-tenant-review/SKILL.md");
+    for (const script of SCRIPTS) expect(read("AGENTS.md") + checklist).toContain(script);
+  });
+
+  test("the README has a Checks section that names every job and script", () => {
+    const section = read("README.md").split("\n## Checks\n")[1] ?? "";
+    for (const needle of ["`keys`", "`access`", "`neighbor`", ...SCRIPTS, WORKFLOW, "access check /scenes --strict", "contents: read"]) {
+      expect({ needle, present: section.includes(needle) }).toEqual({ needle, present: true });
+    }
+  });
+
+  test("the workflow has least privilege, no secrets and only real checks", () => {
+    const text = workflow();
+    // Parsed when this Bun can; the line checks below hold either way.
+    const yaml = (globalThis as { Bun?: { YAML?: { parse(s: string): any } } }).Bun?.YAML;
+    if (yaml !== undefined) {
+      const doc = yaml.parse(text);
+      expect(doc.permissions).toEqual({ contents: "read" });
+      expect(Object.keys(doc.on).sort()).toEqual(["pull_request", "push"]);
+      expect(Object.keys(doc.jobs).sort()).toEqual(["access", "keys", "neighbor"]);
+      for (const job of Object.values<any>(doc.jobs)) expect(job.permissions).toBeUndefined();
+    }
+    expect(text).toMatch(/^permissions:\n {2}contents: read$/m);
+    expect(text).not.toMatch(/\$\{\{\s*secrets\./);
+    expect(text).not.toContain("pull_request_target");
+    expect(text).not.toMatch(/self-hosted/);
+    expect(text).not.toMatch(/npx (-y )?vitral\b/);
+    for (const m of text.matchAll(/uses: (\S+)/g)) expect(m[1]).toMatch(/^actions\/(checkout|setup-node)@v\d+$/);
+    expect(text).toContain("persist-credentials: false");
+    expect(text).toContain("node-version: 22");
+    // The scripts and the strict flag it runs.
+    expect(text).toContain("node scripts/check-secrets.mjs");
+    expect(text).toContain("node scripts/neighbor-test.mjs");
+    expect(text).toMatch(/access check \/scenes --strict/);
+  });
+
+  test("the engine image the workflow and the texts use is the engine in this repository", () => {
+    const images = [workflow(), ...TEXTS.map(read)].flatMap((t) => [...t.matchAll(/ghcr\.io\/vitral-dev\/vitral:([\w.-]+)/g)].map((m) => m[1]));
+    expect(images.length).toBeGreaterThan(3);
+    expect([...new Set(images)]).toEqual([cargoVersion]);
+    expect(cliVersion).toBe(cargoVersion);
+  });
+
+  test("what the scripts rely on exists in the engine and the CLI", () => {
+    const engine = readdirSync(join(repo, "src"))
+      .filter((f) => f.endsWith(".rs"))
+      .map((f) => readFileSync(join(repo, "src", f), "utf8"))
+      .join("\n");
+    const cli = filesUnder(join(repo, "cli/src")).map((f) => readFileSync(f, "utf8")).join("\n");
+    // Key prefixes, routes and the strict flag.
+    expect(engine).toContain('pub const KEY_PREFIX: &str = "vtk_"');
+    expect(engine).toContain('pub const KEY_PREFIX: &str = "vak_"');
+    for (const route of ['"/admin/functions"', '"/admin/keys"', '"/admin/keys/{name_or_id}"', '"/api/query"', '"/api/mutation"']) {
+      expect({ route, found: engine.includes(route) }).toEqual({ route, found: true });
+    }
+    expect(engine).toContain('"--strict" => strict = true');
+    // Every named credential variable is read by the engine or the CLI; the others are patterns.
+    for (const name of (CREDENTIAL_VARS as string[]).filter((n) => !n.includes("["))) {
+      expect({ name, found: engine.includes(name) || cli.includes(name) }).toEqual({ name, found: true });
+    }
+    // A scoped key and the error text the neighbor test classifies come from the engine.
+    expect(engine).toContain("no access to this tenant");
+    expect(engine).toContain("argument {key} is required");
+    expect(engine).toContain("browser request");
   });
 });
 
@@ -411,5 +529,10 @@ describe("the checks catch what they are for", () => {
     expect(tokenLike(`k ${"Zx9_".repeat(12)}`)).toContain("long base64-like string");
     expect(tokenLike('"VITRAL_ADMIN_TOKEN": "${VITRAL_ADMIN_TOKEN}"')).toEqual([]);
     expect(tokenLike("https://github.com/vitral-dev/vitral/blob/main/docs/operations/access.md")).toEqual([]);
+    expect(tokenLike("`.agents/skills/vitral-tenant-review/SKILL.md` and ghcr.io/vitral-dev/vitral:0.1.0")).toEqual([]);
+    // A key with upper case or digits between slashes is still seen.
+    expect(tokenLike(`k/${"Zx9".repeat(16)}`)).toContain("long base64-like string");
+    // Lowercase words around a slash inside a secret are not mistaken for a path.
+    expect(tokenLike(`abcd/efgh/${"Zx9".repeat(16)}`)).toContain("long base64-like string");
   });
 });
