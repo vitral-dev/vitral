@@ -1,0 +1,5 @@
+node_modules/
+# Written by `vitral deploy`, `dev` and `codegen` from the engine's answer; regenerate, do not commit.
+generated/
+.env
+.env.*
