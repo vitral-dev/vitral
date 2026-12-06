@@ -40,10 +40,11 @@ physical tables you created yourself next to Vitral (a scene cannot read those).
 
 ## Turn it on
 
-**Where it runs.** Only on a Postgres you control, as in the note at the top. A role that does not
-own the objects fails at start-up; a role that owns them but lacks `CREATE` in the schema starts
-while nothing needs installing, and fails at the next upgrade (a refused start) or at a watchdog
-repair (logged and counted in `ext_watchdog_failures`).
+**Where it runs.** Only on a Postgres you control, as in the note at the top. The role in
+`DATABASE_URL` installs the capture objects and repairs them later, so it must own them and have
+`CREATE` in the engine's schema. Start-up does not check who owns the objects: with a wrong owner
+the problem shows up when an install or a watchdog repair has to change something (the DDL fails
+with `permission denied`), or earlier when the role cannot call the tenant-key function.
 
 ```sh
 VITRAL_EXTERNAL_WRITES=orders,imports_*   # these tables
