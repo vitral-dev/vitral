@@ -9,7 +9,7 @@ use vitral::extwrites::Config;
 use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{Counter, counter};
 
-use super::external_writes::{WAIT, count, dir, ids, raw, run, wait_ids};
+use super::external_writes::{WAIT, count, dir, ids, occ_run, occ_seed, raw, run, sub_list, wait_ids, wait_runs};
 
 /// The delay of the tests that wait for it.
 const DELAY: u64 = 5;
@@ -168,5 +168,45 @@ async fn zero_turns_the_delay_off() {
     c.wait_result("s", |m| ids(m) == ["n1", "n2"], Duration::from_secs(5))
         .await
         .unwrap();
+    server.shutdown().await;
+}
+
+/// Only the delivery waits: validation sees a table-wide commit the moment it is written, so a
+/// mutation that read the table conflicts and runs again while the re-run of subscribers is held.
+#[tokio::test]
+async fn a_held_table_wide_commit_still_makes_a_mutation_that_read_the_table_retry() {
+    let mut cfg = Config::parse("orders").unwrap();
+    cfg.global_min_secs = 600;
+    let server = start_with(cfg).await;
+    occ_seed(&server).await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "s", "orders", "A").await;
+    let mut psql = raw(&server).await;
+
+    // The first table-wide commit is delivered at once and starts the hold.
+    run(
+        &mut psql,
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('orders', 'skew', 'C', '{\"id\":\"skew\",\"tenantId\":\"D\"}', 1)",
+    )
+    .await;
+    wait_runs(&c, "s", 2).await;
+    numbered_and_drained(&server, &c).await;
+    let delayed_before = counter(Counter::ExtWideDelayed);
+
+    // The second one moves `o1` to another tenant, between the mutation's read and its commit.
+    // (`orders` has an index, so the reconciler's own commit re-runs its subscribers anyway; the
+    // subscriber cannot tell the held wake apart, and the counter says it was held.)
+    let out = occ_run(
+        &server,
+        "UPDATE documents SET data = jsonb_set(jsonb_set(data, '{n}', '2'), '{tenantId}', '\"B\"') \
+         WHERE table_name = 'orders' AND id = 'o1'",
+    )
+    .await;
+    assert_eq!(out.wide_commits, 2);
+    assert_eq!(out.read, 2, "validation saw the held commit and the mutation ran again");
+    numbered_and_drained(&server, &c).await;
+    // Wiring check only: the counter is process-wide and other tests only add to it.
+    assert!(counter(Counter::ExtWideDelayed) > delayed_before, "the commit was not held");
     server.shutdown().await;
 }

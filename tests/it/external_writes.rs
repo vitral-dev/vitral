@@ -37,7 +37,7 @@ pub(crate) async fn run(conn: &mut PgConnection, sql: &str) {
         .unwrap_or_else(|err| panic!("{err} in: {sql}"));
 }
 
-fn doc_sql(table: &str, id: &str, tenant: &str) -> String {
+pub(crate) fn doc_sql(table: &str, id: &str, tenant: &str) -> String {
     format!(
         "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
          ('{table}', '{id}', '{tenant}', \
@@ -73,7 +73,7 @@ async fn functions(pool: &PgPool) -> i64 {
 }
 
 /// Nothing staged is left behind, whatever the transaction did.
-async fn assert_staging_empty(pool: &PgPool) {
+pub(crate) async fn assert_staging_empty(pool: &PgPool) {
     assert_eq!(
         count(pool, "SELECT count(*) FROM ext_pending").await,
         0,
@@ -99,7 +99,7 @@ pub(crate) fn ids(msg: &Value) -> Vec<String> {
     out
 }
 
-async fn sub_list(c: &WsClient, id: &str, table: &str, tenant: &str) -> Value {
+pub(crate) async fn sub_list(c: &WsClient, id: &str, table: &str, tenant: &str) -> Value {
     let first = c
         .subscribe(id, "list", json!({"table": table, "tenantId": tenant}))
         .await
@@ -136,7 +136,7 @@ pub(crate) async fn quiesce(server: &TestServer, c: &WsClient) {
     harness::settle_fanout(&server.engine, c).await;
 }
 
-async fn wait_runs(c: &WsClient, id: &str, at_least: usize) {
+pub(crate) async fn wait_runs(c: &WsClient, id: &str, at_least: usize) {
     let deadline = tokio::time::Instant::now() + WAIT;
     while c.results(id).len() < at_least {
         assert!(
@@ -797,26 +797,37 @@ async fn a_second_flush_in_one_transaction_keeps_its_changes() {
     server.shutdown().await;
 }
 
-struct Occ {
+pub(crate) struct Occ {
     /// `n` of the order the mutation returned (1: the stale read, 2: it ran again after the write).
-    read: i64,
-    ext_commits: i64,
-    wide_commits: i64,
+    pub(crate) read: i64,
+    pub(crate) ext_commits: i64,
+    pub(crate) wide_commits: i64,
 }
 
-/// A mutation reads order `o1` of tenant A, then waits on a row lock; while it waits, `external`
-/// runs and commits from a plain connection; then the lock is released and the mutation tries to
-/// commit. If the external commit took part in validation the mutation runs again.
-async fn occ_scenario(spec: &str, external: &str) -> Occ {
-    let server = start(spec).await;
+/// The rows `occ_run` reads and waits on.
+pub(crate) async fn occ_seed(server: &TestServer) {
     harness::seed(server.pool(), "gates", "gate", "A", json!({"n": 0}))
         .await
         .unwrap();
     harness::seed(server.pool(), "orders", "o1", "A", json!({"n": 1}))
         .await
         .unwrap();
+}
+
+async fn occ_scenario(spec: &str, external: &str) -> Occ {
+    let server = start(spec).await;
+    occ_seed(&server).await;
+    let out = occ_run(&server, external).await;
+    server.shutdown().await;
+    out
+}
+
+/// A mutation reads order `o1` of tenant A, then waits on a row lock; while it waits, `external`
+/// runs and commits from a plain connection; then the lock is released and the mutation tries to
+/// commit. If the external commit took part in validation the mutation runs again.
+pub(crate) async fn occ_run(server: &TestServer, external: &str) -> Occ {
     // Holds the gate row: the mutation will read o1, then wait on the gate in `patch`.
-    let mut holder = raw(&server).await;
+    let mut holder = raw(server).await;
     let mut hold = holder.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM documents WHERE table_name = 'gates' AND id = 'gate' FOR UPDATE")
         .execute(&mut *hold)
@@ -835,12 +846,12 @@ async fn occ_scenario(spec: &str, external: &str) -> Occ {
     });
     wait_blocked_on(server.pool(), hold_pid).await;
     // The external write lands (and commits) between the mutation's read and its commit.
-    let mut psql = raw(&server).await;
+    let mut psql = raw(server).await;
     run(&mut psql, external).await;
     hold.commit().await.unwrap();
     let done = mutation.await.unwrap();
     assert_eq!(done["type"], "mutation_ok", "{done}");
-    let out = Occ {
+    Occ {
         read: harness::as_i64(&done["result"]["n"]),
         ext_commits: ext_commits(server.pool()).await,
         wide_commits: count(
@@ -848,9 +859,7 @@ async fn occ_scenario(spec: &str, external: &str) -> Occ {
             "SELECT count(*) FROM commits WHERE origin = 'ext' AND wide",
         )
         .await,
-    };
-    server.shutdown().await;
-    out
+    }
 }
 
 async fn wait_blocked_on(pool: &PgPool, hold_pid: i32) {

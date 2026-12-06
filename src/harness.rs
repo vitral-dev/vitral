@@ -209,6 +209,51 @@ impl TestServer {
         Engine::boot_with_source(pool, dir, false, self.file_root.clone(), access, source).await
     }
 
+    /// Restarts the engine on the same schema with the capture configured as given: the running
+    /// engine is stopped and its pool closed, then a new one boots on the same database and is
+    /// served at a new `url`. Clients of the old engine are cut off; connect again with
+    /// `WsClient::connect(&server.url)`. A test may call `engine.request_shutdown()` first to write
+    /// to the database while no engine is running.
+    pub async fn restart_ext(&mut self, dir: &Path, ext: crate::extwrites::Config) -> Result<(), String> {
+        let database_url =
+            std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
+        self.engine.request_shutdown();
+        self.serve.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.engine.pool().close().await;
+        let app = format!("{}-{}", crate::extwrites::ENGINE_APP, self.schema);
+        let (pool, _opts) = db::pool_for_app(&database_url, &self.schema, &app).await?;
+        let engine = Engine::boot_with_node(
+            pool,
+            dir,
+            false,
+            self.file_root.clone(),
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Dir,
+            ext,
+            NodeRuntime::off(),
+        )
+        .await?;
+        let listener = match server::serve(engine.clone(), "127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) => {
+                engine.request_shutdown();
+                return Err(err);
+            }
+        };
+        let url = format!("ws://127.0.0.1:{}/", listener.port);
+        // The key lives in the database, so the one issued at the first start still works.
+        let mut keys = ws_keys().lock().unwrap();
+        if let Some(key) = keys.get(&self.url).cloned() {
+            keys.insert(url.clone(), key);
+        }
+        drop(keys);
+        self.engine = engine;
+        self.serve = listener.handle;
+        self.url = url;
+        Ok(())
+    }
+
     pub async fn shutdown(self) {
         self.engine.request_shutdown();
         self.serve.abort();
