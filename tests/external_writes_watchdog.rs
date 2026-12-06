@@ -246,6 +246,28 @@ async fn a_dropped_trigger_is_created_again() {
 }
 
 #[tokio::test]
+async fn a_dropped_hint_function_is_created_again_and_no_change_is_announced() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    let repairs = counter(Counter::ExtWatchdogRepairs);
+    let hint_function = "SELECT count(*) FROM pg_proc WHERE proname = 'vitral_ext_hint' \
+                         AND pronamespace = current_schema()::regnamespace";
+
+    run(&mut psql, "DROP FUNCTION vitral_ext_hint(text, text, text[], boolean)").await;
+    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    assert_eq!(count(pool, hint_function).await, 1);
+    // Two more rounds after the repair: an announcement owed by it would have been made by now.
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+    assert_eq!(hint_commits(pool).await, 0, "no write was missed, so nothing is announced");
+    run(&mut psql, "SELECT vitral_ext_hint('orders', 'A')").await;
+    assert_eq!(hint_commits(pool).await, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
     let _one = ONE_AT_A_TIME.lock().await;
     let server = start("orders", 1).await;

@@ -268,8 +268,8 @@ tick plus the re-run.
    (`VITRAL_EXT_GLOBAL_MIN_SECS`), with the `ext_wide_flood` alert.
 3. ~~Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.~~ Done:
    `POST /admin/external-write` (through `write_commit_as`), and `vitral_ext_hint` for a writer's own
-   transaction (through the capture's `vitral_ext_stage` and flush, with an `ext-hint` or `ext-notify`
-   origin carried in `ext_pending`).
+   transaction (through `vitral_ext_stage_as`, a sibling of the capture's `vitral_ext_stage`, and the
+   same flush, with an `ext-hint` or `ext-notify` origin carried in `ext_pending`).
 4. Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership. Done
    except the owner check: the watchdog (triggers and fingerprint), the `ext_capture_broken`
    alert, and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.

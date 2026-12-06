@@ -57,12 +57,6 @@ async fn wait_count(pool: &PgPool, sql: &str, want: i64) {
     }
 }
 
-/// Long enough for the sequencer's tick (a second) to have numbered and delivered anything that
-/// was going to be.
-async fn a_while() {
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-}
-
 /// The commits written by `vitral_ext_hint` (or by the flush in its name), oldest first: origin,
 /// whether wide, tenants and the `changed` list.
 async fn hint_commits(pool: &PgPool) -> Vec<(String, bool, Vec<String>, Value)> {
@@ -101,7 +95,6 @@ async fn a_hint_in_a_committed_transaction_re_runs_the_tenant_it_names_and_no_ot
     .await;
     wait_ids(&c, "a", &["g1"]).await;
     quiesce(&server, &c).await;
-    a_while().await;
     assert_eq!(c.results("b").len(), 1, "tenant B read nothing of tenant A's");
     assert_staging_empty(server.pool()).await;
 
@@ -141,18 +134,19 @@ async fn a_transaction_that_rolls_back_announces_nothing() {
         ),
     )
     .await;
-    a_while().await;
     assert_eq!(count(server.pool(), "SELECT count(*) FROM commits").await, 0);
     assert_staging_empty(server.pool()).await;
-    assert_eq!(c.results("a").len(), 1, "no re-run: {:?}", c.messages("a"));
 
-    // The same transaction, committed: the control that the path works.
+    // The same transaction, committed: the control that the path works. The one re-run is its own;
+    // the rolled-back one made none.
     run(
         &mut psql,
         &format!("BEGIN; {}; SELECT vitral_ext_hint('gadgets', 'A'); COMMIT;", gadget_sql("g1", "A")),
     )
     .await;
     wait_ids(&c, "a", &["g1"]).await;
+    quiesce(&server, &c).await;
+    assert_eq!(c.results("a").len(), 2, "one re-run: {:?}", c.messages("a"));
 
     // An error raised after the hint (here a failed statement) rolls it back with the rest.
     let (state, _) = fails(
@@ -213,7 +207,6 @@ async fn ids_with_the_rebuild_make_a_write_the_triggers_did_not_see_visible_to_a
     )
     .await;
     quiesce(&server, &c).await;
-    a_while().await;
     assert_eq!(count(pool, ENTRIES).await, 1, "ext-notify rebuilds nothing");
     assert_eq!(hint_commits(pool).await.last().unwrap().0, "ext-notify");
 
@@ -243,22 +236,73 @@ async fn a_writer_mixing_raw_writes_and_a_hint_makes_one_commit_that_is_rebuilt(
     sub(&c, "x", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await;
     let mut psql = raw(&server).await;
 
-    // A write the triggers do see, and a hint that asked for no rebuild, in one transaction: one
-    // commit, and the reconciler rebuilds what it lists (the row the triggers saw, at least).
+    // A row written while the capture trigger for inserts is off, so only a hint can name it.
     run(
         &mut psql,
         &format!(
-            "BEGIN; {}; SELECT vitral_ext_hint('items', 'A', ARRAY['i1'], false); COMMIT;",
+            "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; {}; \
+             ALTER TABLE documents ENABLE ALWAYS TRIGGER vitral_ext_ins",
+            item_sql("i2", "A", "x", "manzana verde")
+        ),
+    )
+    .await;
+    assert!(hint_commits(pool).await.is_empty(), "the trigger was off");
+
+    // A write the triggers do see, and a hint that asked for no rebuild for the other row, in one
+    // transaction: one commit, with the origin of the triggers, and the reconciler rebuilds
+    // everything it lists, the row only the hint named included.
+    run(
+        &mut psql,
+        &format!(
+            "BEGIN; {}; SELECT vitral_ext_hint('items', 'A', ARRAY['i2'], false); COMMIT;",
             item_sql("i1", "A", "x", "manzana roja")
         ),
     )
     .await;
-    wait_ids(&c, "x", &["i1"]).await;
-    wait_count(pool, ENTRIES, 1).await;
-    let commits = hint_commits(pool).await;
-    assert_eq!(commits.iter().filter(|c| c.0 == "ext").count(), 1, "{commits:?}");
-    assert!(commits.iter().all(|c| c.0 != "ext-notify"), "{commits:?}");
+    wait_ids(&c, "x", &["i1", "i2"]).await;
+    wait_count(pool, ENTRIES, 2).await;
     quiesce(&server, &c).await;
+    let commits = hint_commits(pool).await;
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert_eq!(commits[0].0, "ext");
+    let mut named: Vec<&str> =
+        commits[0].3.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    named.sort();
+    assert_eq!(named, ["i1", "i2"], "{commits:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn hints_in_one_transaction_make_one_commit_and_a_rebuild_wins_over_none() {
+    let server = start("notes").await;
+    let mut psql = raw(&server).await;
+
+    // One that asked for the rebuild and one that did not: `ext-hint`, whatever the order.
+    run(
+        &mut psql,
+        "BEGIN; SELECT vitral_ext_hint('notes', 'A', ARRAY['n1'], false); \
+         SELECT vitral_ext_hint('notes', 'A', ARRAY['n2']); COMMIT;",
+    )
+    .await;
+    run(
+        &mut psql,
+        "BEGIN; SELECT vitral_ext_hint('notes', 'A', ARRAY['n3']); \
+         SELECT vitral_ext_hint('notes', 'A', ARRAY['n4'], false); COMMIT;",
+    )
+    .await;
+    // Only ones that asked for none: `ext-notify`.
+    run(
+        &mut psql,
+        "BEGIN; SELECT vitral_ext_hint('notes', 'A', ARRAY['n5'], false); \
+         SELECT vitral_ext_hint('notes', 'B', rebuild => false); COMMIT;",
+    )
+    .await;
+
+    let commits = hint_commits(server.pool()).await;
+    let shape: Vec<(&str, usize)> =
+        commits.iter().map(|c| (c.0.as_str(), c.3.as_array().unwrap().len())).collect();
+    assert_eq!(shape, [("ext-hint", 2), ("ext-hint", 2), ("ext-notify", 2)], "{commits:?}");
+    assert_staging_empty(server.pool()).await;
     server.shutdown().await;
 }
 
@@ -415,9 +459,13 @@ async fn a_role_needs_execute_on_the_function_and_keeps_it_across_a_reinstall() 
         assert!(message.contains("permission denied for function vitral_ext_hint"), "{call}: {message}");
     }
     // The staging function behind it stays closed: the hint is the only door.
-    let (state, _) = fails(&mut psql, "SELECT vitral_ext_stage('[]'::jsonb, '{}', true, 'ext-hint')").await;
-    assert_eq!(state, "42501");
-    a_while().await;
+    for stage in [
+        "SELECT vitral_ext_stage('[]'::jsonb, '{}', true)",
+        "SELECT vitral_ext_stage_as('[]'::jsonb, '{}', true, 'ext-hint')",
+    ] {
+        let (state, _) = fails(&mut psql, stage).await;
+        assert_eq!(state, "42501", "{stage}");
+    }
     assert_eq!(count(pool, "SELECT count(*) FROM commits").await, 0);
     assert_staging_empty(pool).await;
 
@@ -430,8 +478,13 @@ async fn a_role_needs_execute_on_the_function_and_keeps_it_across_a_reinstall() 
     sqlx::raw_sql(&grant).execute(pool).await.unwrap();
     run(&mut psql, "SELECT vitral_ext_hint('orders', 'A')").await;
     wait_runs(&c, "a", 2).await;
-    let (state, _) = fails(&mut psql, "SELECT vitral_ext_stage('[]'::jsonb, '{}', true, 'ext-hint')").await;
-    assert_eq!(state, "42501", "the grant covers the hint and nothing else");
+    for stage in [
+        "SELECT vitral_ext_stage('[]'::jsonb, '{}', true)",
+        "SELECT vitral_ext_stage_as('[]'::jsonb, '{}', true, 'ext-hint')",
+    ] {
+        let (state, _) = fails(&mut psql, stage).await;
+        assert_eq!(state, "42501", "the grant covers the hint and nothing else: {stage}");
+    }
     // Still nothing for PUBLIC.
     assert_eq!(
         count(
@@ -538,15 +591,27 @@ async fn a_table_the_allowlist_does_not_name_is_refused() {
     server.shutdown().await;
 }
 
-/// The catalog as an install made before the function existed left it: the staging function with
-/// three arguments, no `origin` column on `ext_pending`, no hint function, and a fingerprint that is
-/// not this version's. (The engine does not write while it is in this state.)
+/// The catalog as an install made before the function existed left it: no hint function, no
+/// function that stages with an origin, no `origin` column on `ext_pending`, and a fingerprint that
+/// is not this version's. (The engine does not write while it is in this state.)
 async fn become_the_previous_install(pool: &PgPool, schema: &str) {
     let s = format!("\"{schema}\"");
     let sql = format!(
         "DROP FUNCTION {s}.vitral_ext_hint(text, text, text[], boolean); \
-         DROP FUNCTION {s}.vitral_ext_stage(jsonb, text[], boolean, text); \
-         CREATE FUNCTION {s}.vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean) \
+         DROP FUNCTION {s}.vitral_ext_stage_as(jsonb, text[], boolean, text); \
+         ALTER TABLE {s}.ext_pending DROP COLUMN origin; \
+         UPDATE {s}.schema_state SET hash = 'previous' WHERE name = 'ext_capture'"
+    );
+    sqlx::raw_sql(&sql).execute(pool).await.unwrap();
+}
+
+/// What an install of the previous release does to an install of this one: it replaces the staging
+/// function and the flush by its own texts, and records its own fingerprint. It drops nothing, so
+/// the hint function, the function that stages with an origin and the `origin` column stay.
+async fn the_previous_release_installs_over_this_one(pool: &PgPool, schema: &str) {
+    let s = format!("\"{schema}\"");
+    let sql = format!(
+        "CREATE OR REPLACE FUNCTION {s}.vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean) \
          RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, {s}, pg_temp AS $fn$ \
          DECLARE x text := pg_current_xact_id()::text; \
          BEGIN \
@@ -556,15 +621,73 @@ async fn become_the_previous_install(pool: &PgPool, schema: &str) {
              INSERT INTO {s}.ext_mark DEFAULT VALUES; \
            END IF; \
          END $fn$; \
-         REVOKE EXECUTE ON FUNCTION {s}.vitral_ext_stage(jsonb, text[], boolean) FROM PUBLIC; \
-         ALTER TABLE {s}.ext_pending DROP COLUMN origin; \
-         UPDATE {s}.schema_state SET hash = 'previous' WHERE name = 'ext_capture'"
+         {} \
+         UPDATE {s}.schema_state SET hash = 'older', applied_at = clock_timestamp() \
+          WHERE name = 'ext_capture'",
+        PREVIOUS_FLUSH.replace("@SCHEMA@", &s)
     );
     sqlx::raw_sql(&sql).execute(pool).await.unwrap();
 }
 
-const STAGE_ARGS: &str = "SELECT coalesce(max(pronargs), 0)::bigint FROM pg_proc \
-    WHERE proname = 'vitral_ext_stage' AND pronamespace = current_schema()::regnamespace";
+/// The flush of the previous release (default tenant cap; the collapse for a transaction row cap
+/// is left out, the tests that use it stay far below it): it writes every commit with the origin
+/// `ext`.
+const PREVIOUS_FLUSH: &str = r#"
+create or replace function @SCHEMA@.vitral_ext_flush() returns trigger
+language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
+declare
+  x xid8 := pg_current_xact_id();
+  v_changes jsonb;
+  v_tenants text[];
+  v_wide boolean;
+  k integer;
+begin
+  perform set_config('vitral.ext_mark', '', true);
+  delete from @SCHEMA@.ext_mark where xid = x;
+  if exists (select 1 from @SCHEMA@.commits where xid = x and origin = 'engine') then
+    delete from @SCHEMA@.ext_pending where xid = x;
+    return null;
+  end if;
+  select bool_or(wide) into v_wide from @SCHEMA@.ext_pending where xid = x;
+  if v_wide is null then
+    return null;
+  end if;
+  select jsonb_agg(e.c order by p.seq, e.o) into v_changes
+    from @SCHEMA@.ext_pending p cross join lateral jsonb_array_elements(p.changes) with ordinality as e(c, o)
+   where p.xid = x;
+  select coalesce(array_agg(distinct t), '{}') into v_tenants
+    from @SCHEMA@.ext_pending p cross join lateral unnest(p.tenants) t where p.xid = x;
+  delete from @SCHEMA@.ext_pending where xid = x;
+  if not v_wide and cardinality(v_tenants) > 64 then
+    v_wide := true;
+  end if;
+  if v_wide then
+    select jsonb_agg(@SCHEMA@.vitral_ext_coarse(t, '*')) into v_changes
+      from (select distinct c ->> 'table' as t from jsonb_array_elements(v_changes) c) q;
+    v_tenants := '{}';
+  end if;
+  if v_wide then
+    perform pg_advisory_xact_lock(58234, 0);
+  else
+    perform pg_advisory_xact_lock_shared(58234, 0);
+    for k in select distinct @SCHEMA@.vitral_tenant_key(t) as kk from unnest(v_tenants) t order by kk loop
+      perform pg_advisory_xact_lock(58235, k);
+    end loop;
+  end if;
+  insert into @SCHEMA@.commits (changed, tenants, wide, origin, at)
+  values (v_changes, v_tenants, v_wide, 'ext', clock_timestamp());
+  return null;
+end $fn$;
+"#;
+
+/// How many functions of this name the schema has (an overload counts).
+fn function_count(name: &str) -> String {
+    format!(
+        "SELECT count(*) FROM pg_proc WHERE proname = '{name}' \
+         AND pronamespace = current_schema()::regnamespace"
+    )
+}
+
 const HINT_FUNCTIONS: &str = "SELECT count(*) FROM pg_proc WHERE proname = 'vitral_ext_hint' \
     AND pronamespace = current_schema()::regnamespace";
 const ORIGIN_COLUMN: &str = "SELECT count(*) FROM information_schema.columns \
@@ -575,8 +698,11 @@ async fn an_install_made_before_the_function_existed_gets_it_at_the_next_boot() 
     let mut server = start("gadgets").await;
     become_the_previous_install(server.pool(), server.schema()).await;
     assert_eq!(
-        (count(server.pool(), HINT_FUNCTIONS).await, count(server.pool(), STAGE_ARGS).await),
-        (0, 3)
+        (
+            count(server.pool(), HINT_FUNCTIONS).await,
+            count(server.pool(), &function_count("vitral_ext_stage_as")).await
+        ),
+        (0, 0)
     );
     assert_eq!(count(server.pool(), ORIGIN_COLUMN).await, 0);
 
@@ -586,7 +712,8 @@ async fn an_install_made_before_the_function_existed_gets_it_at_the_next_boot() 
 
     let pool = server.pool();
     assert_eq!(count(pool, HINT_FUNCTIONS).await, 1);
-    assert_eq!(count(pool, STAGE_ARGS).await, 4, "the old signature is gone, not left as an overload");
+    assert_eq!(count(pool, &function_count("vitral_ext_stage_as")).await, 1);
+    assert_eq!(count(pool, &function_count("vitral_ext_stage")).await, 1, "no overload of it");
     assert_eq!(count(pool, ORIGIN_COLUMN).await, 1);
     let open: i64 = count(
         pool,
@@ -623,10 +750,43 @@ async fn an_install_made_before_the_function_existed_gets_it_at_the_next_boot() 
 }
 
 #[tokio::test]
-async fn turning_the_feature_off_removes_the_function_and_an_older_staging_function() {
+async fn an_install_of_the_previous_release_over_this_one_leaves_raw_writes_captured() {
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "a", "gadgets", "A").await;
+    let mut psql = raw(&server).await;
+
+    // A rollback of the deploy, or an older process that boots (or repairs a disabled trigger):
+    // its install runs over this one and drops nothing.
+    the_previous_release_installs_over_this_one(pool, server.schema()).await;
+    assert_eq!(count(pool, &function_count("vitral_ext_stage")).await, 1, "no second overload");
+
+    // Every statement of a writer still works and is captured, as the previous release captured it.
+    run(&mut psql, &gadget_sql("g1", "A")).await;
+    wait_ids(&c, "a", &["g1"]).await;
+    run(&mut psql, "UPDATE documents SET version = 2 WHERE table_name = 'gadgets' AND id = 'g1'").await;
+    run(&mut psql, "DELETE FROM documents WHERE table_name = 'gadgets' AND id = 'g1'").await;
+    wait_ids(&c, "a", &[]).await;
+    run(&mut psql, "TRUNCATE documents").await;
+    let origins: Vec<String> = hint_commits(pool).await.into_iter().map(|c| c.0).collect();
+    assert_eq!(origins, ["ext", "ext", "ext", "ext"]);
+    assert_staging_empty(pool).await;
+
+    // The function that is left works too, and its commit takes the previous flush's origin: it
+    // does not read the staged origin.
+    run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+    assert_eq!(hint_commits(pool).await.len(), 5);
+    assert_staging_empty(pool).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn turning_the_feature_off_removes_the_hint_functions_and_the_staging_functions() {
     let server = start("gadgets").await;
     let pool = server.pool();
     assert_eq!(count(pool, HINT_FUNCTIONS).await, 1);
+    assert_eq!(count(pool, &function_count("vitral_ext_stage_as")).await, 1);
     vitral::extwrites::ensure(pool, &Config::off()).await.unwrap();
     assert_eq!(functions(pool).await, 0);
 
@@ -635,5 +795,62 @@ async fn turning_the_feature_off_removes_the_function_and_an_older_staging_funct
     become_the_previous_install(pool, server.schema()).await;
     vitral::extwrites::ensure(pool, &Config::off()).await.unwrap();
     assert_eq!(functions(pool).await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_hint_refuses_when_nothing_would_deliver_it() {
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+
+    // The flush trigger disabled, then dropped (what an older release's switch-off leaves: it drops
+    // the triggers and not the hint function): an error, and nothing piles up in the staging tables.
+    for break_it in [
+        "ALTER TABLE ext_mark DISABLE TRIGGER vitral_ext_flush",
+        "DROP TRIGGER vitral_ext_flush ON ext_mark",
+    ] {
+        run(&mut psql, break_it).await;
+        let (state, message) = fails(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+        assert_eq!(state, "55000", "{break_it}: {message}");
+        assert!(message.contains("flush trigger"), "{message}");
+        assert_staging_empty(pool).await;
+        // Mended for the next round: the repair of the watchdog.
+        vitral::extwrites::repair(pool, &Config::parse("gadgets").unwrap()).await.unwrap();
+        run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+    }
+    assert_eq!(hint_commits(pool).await.len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_health_check_reports_a_dropped_hint_function_and_the_repair_puts_it_back() {
+    let cfg = Config::parse("gadgets").unwrap();
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    let healthy = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+    assert!(healthy.problems.is_empty() && healthy.missing_functions.is_empty());
+
+    for name in ["vitral_ext_hint(text, text, text[], boolean)", "vitral_ext_stage_as(jsonb, text[], boolean, text)"]
+    {
+        sqlx::raw_sql(&format!("DROP FUNCTION {name}")).execute(pool).await.unwrap();
+        let state = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+        let short = name.split('(').next().unwrap();
+        assert!(
+            state.missing_functions.iter().any(|p| p.contains(short)),
+            "{short}: {:?}",
+            state.missing_functions
+        );
+        // The capture itself is fine, so no write was missed and nothing is to be announced.
+        assert!(state.problems.is_empty(), "{:?}", state.problems);
+
+        // The install that the watchdog runs puts it back, though the fingerprint is the right one.
+        assert!(vitral::extwrites::repair(pool, &cfg).await.unwrap());
+        let state = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+        assert!(state.problems.is_empty() && state.missing_functions.is_empty());
+    }
+    let mut psql = raw(&server).await;
+    run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
     server.shutdown().await;
 }

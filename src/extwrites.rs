@@ -370,9 +370,23 @@ $fn$;
 /// setting; setting it after the insert would leave it stuck and lose statements 2..n. The staging
 /// insert and the arming are outside any EXCEPTION block (no subtransaction per statement).
 const STAGE_SQL: &str = r#"
-drop function if exists @SCHEMA@.vitral_ext_stage(jsonb, text[], boolean);
-create or replace function vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean,
-                                            p_origin text default 'ext')
+create or replace function vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean)
+returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
+declare x text := pg_current_xact_id()::text;
+begin
+  insert into @SCHEMA@.ext_pending (changes, tenants, wide) values (p_changes, p_tenants, p_wide);
+  if coalesce(current_setting('vitral.ext_mark', true), '') <> x then
+    perform set_config('vitral.ext_mark', x, true);
+    insert into @SCHEMA@.ext_mark default values;
+  end if;
+end $fn$;
+
+-- The same for a row that carries its own `commits.origin` (`vitral_ext_hint` stages with it). A
+-- function of its own, not an overload of the one above that has a default: a process that
+-- installs the three-argument text above (an older engine, or a rollback) must not find a second
+-- function that a three-argument call also matches, which would make every capture call ambiguous.
+create or replace function vitral_ext_stage_as(p_changes jsonb, p_tenants text[], p_wide boolean,
+                                               p_origin text)
 returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare x text := pg_current_xact_id()::text;
 begin
@@ -525,11 +539,11 @@ end $fn$;
 /// What a writer calls in its own transaction to announce a change the triggers cannot see (a bulk
 /// load after `ALTER TABLE documents DISABLE TRIGGER`, say). The same request as
 /// `POST /admin/external-write` (`exthint.rs`: same checks, same limits, same scopes), staged with
-/// `vitral_ext_stage` and delivered by the flush at COMMIT, so it commits or rolls back with the
+/// `vitral_ext_stage_as` and delivered by the flush at COMMIT, so it commits or rolls back with the
 /// writer's own writes and takes the locks of any other external commit.
 ///
 /// `SECURITY DEFINER` because the caller has no rights on the staging tables and none on
-/// `vitral_ext_stage`, which accepts any change list. This function takes none: it checks its
+/// `vitral_ext_stage_as`, which accepts any change list. This function takes none: it checks its
 /// arguments and builds the only changes a hint can make (one coarse change per tenant or table,
 /// or one per id), so a caller can make subscribers re-run and derived data be rebuilt, and nothing
 /// else. It reads no data and writes no document. Not executable by PUBLIC (`REVOKE_SQL`): the
@@ -542,13 +556,24 @@ create or replace function vitral_ext_hint(table_name text, tenant_id text defau
                                            ids text[] default null, rebuild boolean default true)
 returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare
-  -- Control characters (Unicode category Cc), which the route refuses too.
+  -- Control characters (Unicode category Cc), which the route refuses too. This and the byte
+  -- limits (`octet_length`) assume a UTF8 database: the `\u0080` escapes are an error in
+  -- SQL_ASCII, and mean other bytes (and `octet_length` counts other bytes) in other encodings.
   c_ctl constant text := E'[\u0001-\u001f\u007f-\u009f]';
   v_tenant text := coalesce(tenant_id, '*');
   v_origin text := case when coalesce(rebuild, true) then 'ext-hint' else 'ext-notify' end;
   v_ids text[];
   v_changes jsonb;
 begin
+  -- Without the flush trigger (the feature turned off by an older engine, which leaves this
+  -- function behind, or the trigger dropped or disabled) nothing would deliver what is staged: it
+  -- would pile up in the unlogged staging tables and the caller would never know.
+  if not exists (select 1 from pg_catalog.pg_trigger
+                  where tgrelid = $q$@SCHEMA@.ext_mark$q$::regclass
+                    and tgname = 'vitral_ext_flush' and tgenabled = 'A' and not tgisinternal) then
+    raise exception 'vitral_ext_hint: the external-write capture is not installed or its flush trigger is not enabled'
+      using errcode = '55000';
+  end if;
   -- `*` as a table is the capture's marker for "every table": never a hint.
   if table_name is null or table_name = '' or table_name = '*'
      or octet_length(table_name) > @MAX_TABLE@ or table_name ~ c_ctl then
@@ -580,7 +605,8 @@ begin
       raise exception 'vitral_ext_hint: ids: each is 1 to @MAX_ID@ characters, without control characters'
         using errcode = '22023';
     end if;
-    select array_agg(distinct i order by i) into v_ids from unnest(ids) i;
+    -- Sorted by bytes, as the route sorts them.
+    select array_agg(distinct i collate "C" order by i collate "C") into v_ids from unnest(ids) i;
   end if;
 
   -- The shapes of `exthint.rs`: a coarse change of the (table, tenant) that also names one
@@ -588,14 +614,15 @@ begin
   if v_ids is not null then
     select jsonb_agg(jsonb_build_object('table', table_name, 'id', i, 'tenantId', v_tenant,
                                         'before', '{"$unknown": true}'::jsonb, 'after', null::jsonb)
-                     order by i)
+                     order by i collate "C")
       into v_changes from unnest(v_ids) i;
-    perform vitral_ext_stage(v_changes, array[v_tenant], false, v_origin);
+    perform vitral_ext_stage_as(v_changes, array[v_tenant], false, v_origin);
   elsif v_tenant = '*' then
-    perform vitral_ext_stage(jsonb_build_array(vitral_ext_coarse(table_name, '*')), '{}', true, v_origin);
+    perform vitral_ext_stage_as(jsonb_build_array(vitral_ext_coarse(table_name, '*')), '{}', true,
+                                v_origin);
   else
-    perform vitral_ext_stage(jsonb_build_array(vitral_ext_coarse(table_name, v_tenant)),
-                             array[v_tenant], false, v_origin);
+    perform vitral_ext_stage_as(jsonb_build_array(vitral_ext_coarse(table_name, v_tenant)),
+                                array[v_tenant], false, v_origin);
   end if;
 end $fn$;
 "#;
@@ -650,7 +677,8 @@ revoke execute on function @SCHEMA@.vitral_ext_slim(jsonb) from public;
 revoke execute on function @SCHEMA@.vitral_ext_untrusted(text, jsonb) from public;
 revoke execute on function @SCHEMA@.vitral_ext_coarse(text, text) from public;
 revoke execute on function @SCHEMA@.vitral_ext_allowed(text) from public;
-revoke execute on function @SCHEMA@.vitral_ext_stage(jsonb, text[], boolean, text) from public;
+revoke execute on function @SCHEMA@.vitral_ext_stage(jsonb, text[], boolean) from public;
+revoke execute on function @SCHEMA@.vitral_ext_stage_as(jsonb, text[], boolean, text) from public;
 revoke execute on function @SCHEMA@.vitral_ext_hint(text, text, text[], boolean) from public;
 revoke execute on function @SCHEMA@.vitral_ext_flush() from public;
 revoke execute on function @SCHEMA@.vitral_ext_capture_ins() from public;
@@ -671,8 +699,7 @@ drop function if exists vitral_ext_capture_del();
 drop function if exists vitral_ext_capture_trunc();
 drop function if exists vitral_ext_flush();
 drop function if exists vitral_ext_hint(text, text, text[], boolean);
-drop function if exists vitral_ext_stage(jsonb, text[], boolean, text);
--- The signature of an install made before a hint could carry its origin.
+drop function if exists vitral_ext_stage_as(jsonb, text[], boolean, text);
 drop function if exists vitral_ext_stage(jsonb, text[], boolean);
 drop function if exists vitral_ext_allowed(text);
 drop function if exists vitral_ext_slim(jsonb);
@@ -929,6 +956,29 @@ fn trigger_problems(found: &[(String, String, String)]) -> Vec<String> {
     problems
 }
 
+/// The functions of the SQL hint, which the triggers do not need but a writer's call does.
+const HINT_FUNCTIONS: [&str; 2] = ["vitral_ext_hint", "vitral_ext_stage_as"];
+
+/// One line for each of [`HINT_FUNCTIONS`] that `schema` does not have.
+async fn hint_function_problems<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    schema: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.proname = ANY($2)",
+    )
+    .bind(schema.to_string())
+    .bind(HINT_FUNCTIONS.map(String::from).to_vec())
+    .fetch_all(db)
+    .await?;
+    Ok(HINT_FUNCTIONS
+        .iter()
+        .filter(|name| !found.iter().any(|f| f == *name))
+        .map(|name| format!("function {name} is missing"))
+        .collect())
+}
+
 /// The fingerprint recorded in `schema_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recorded {
@@ -944,6 +994,10 @@ pub struct Capture {
     /// What needs a reinstall, one line each: a trigger that is missing or not `ENABLE ALWAYS`, or
     /// no recorded fingerprint. Empty: the capture is working.
     pub problems: Vec<String>,
+    /// The functions of the SQL hint that are gone, one line each. They need a reinstall too, but
+    /// no write was missed because of them: a writer's call fails loudly, and the capture itself
+    /// went on.
+    pub missing_functions: Vec<String>,
     /// The recorded fingerprint, if there is one. A fingerprint that is not this configuration's
     /// is not a problem by itself (see `extwatchdog.rs`): another process may have installed its
     /// own.
@@ -957,6 +1011,9 @@ pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, Strin
         .await
         .map_err(|err| format!("{err} in: external writes"))?;
     let mut problems = trigger_problems(&found);
+    let missing_functions = hint_function_problems(pool, &schema)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
     let row: Option<(String, i64)> = sqlx::query_as(
         "SELECT hash, (extract(epoch FROM applied_at) * 1000000)::bigint \
          FROM schema_state WHERE name = $1",
@@ -970,7 +1027,7 @@ pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, Strin
     if recorded.is_none() {
         problems.push("no install fingerprint is recorded".to_string());
     }
-    Ok(Capture { problems, recorded })
+    Ok(Capture { problems, missing_functions, recorded })
 }
 
 /// [`create_holders`] for the schema of `pool`.
@@ -1120,7 +1177,8 @@ async fn install_once(
             .bind(STATE_NAME)
             .fetch_optional(&mut *tx)
             .await?;
-    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty();
+    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty()
+        && hint_function_problems(&mut *tx, schema).await?.is_empty();
     if current.as_deref() == Some(print) && healthy {
         tx.commit().await?;
         return Ok(false);

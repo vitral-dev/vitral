@@ -11,6 +11,9 @@
 //!   `ext_watchdog_repairs`. A repair that fails (the objects belong to another role, for
 //!   example) is logged and counted in `ext_watchdog_failures`; the engine keeps running and the
 //!   next round tries again.
+//! - The functions of the SQL hint (`vitral_ext_hint`, `vitral_ext_stage_as`) must exist. A missing
+//!   one is logged and the capture is reinstalled the same way, but nothing is announced: no write
+//!   was missed because of it.
 //! - A recorded fingerprint that is not this configuration's, with every trigger in place, is not
 //!   repaired when another process installed it after this one did: that process runs another
 //!   configuration (a rolling deploy, a worker with a different environment), and reinstalling
@@ -221,6 +224,7 @@ impl Watchdog {
             }
         };
         let mut problems = state.problems;
+        let missing = state.missing_functions;
         match state.recorded {
             Some(recorded) if recorded.ours => {
                 self.installed = Some(recorded.applied_micros);
@@ -228,7 +232,7 @@ impl Watchdog {
             }
             // Every trigger is in place, so nothing was missed: only another process's install of
             // another configuration. Putting this one back would be undone by that process.
-            Some(recorded) if problems.is_empty() => {
+            Some(recorded) if problems.is_empty() && missing.is_empty() => {
                 if self.installed.is_none_or(|ours| recorded.applied_micros > ours) {
                     if self.other != Some(recorded.applied_micros) {
                         self.other = Some(recorded.applied_micros);
@@ -251,16 +255,24 @@ impl Watchdog {
             }
             _ => {}
         }
-        if !problems.is_empty() {
-            // Owed from here on, whatever the repair does: it may fail after its install
-            // committed (the check that follows needs a connection), and the next round then
-            // finds a healthy capture with nothing left to tell it that writes were missed.
-            self.owed = true;
-            eprintln!(
-                "vitral: external writes watchdog: the capture is broken ({}); writes made \
-                 meanwhile were not recorded. Reinstalling it",
-                problems.join("; ")
-            );
+        if !problems.is_empty() || !missing.is_empty() {
+            if problems.is_empty() {
+                // The capture itself went on: nothing was missed, so nothing is announced.
+                eprintln!(
+                    "vitral: external writes watchdog: {}. Reinstalling the capture",
+                    missing.join("; ")
+                );
+            } else {
+                // Owed from here on, whatever the repair does: it may fail after its install
+                // committed (the check that follows needs a connection), and the next round then
+                // finds a healthy capture with nothing left to tell it that writes were missed.
+                self.owed = true;
+                eprintln!(
+                    "vitral: external writes watchdog: the capture is broken ({}); writes made \
+                     meanwhile were not recorded. Reinstalling it",
+                    problems.join("; ")
+                );
+            }
             match extwrites::repair(&self.pool, &self.cfg).await {
                 Ok(ran) => {
                     // Not counted when another process put it back first: nothing was changed
@@ -330,6 +342,7 @@ mod tests {
     fn read(ours: bool) -> Result<Capture, String> {
         Ok(Capture {
             problems: Vec::new(),
+            missing_functions: Vec::new(),
             recorded: Some(Recorded { ours, applied_micros: 1_000 }),
         })
     }

@@ -298,6 +298,8 @@ the catalogs, on a connection of its own, and checks that:
 
 - the four statement triggers on `documents` and the constraint trigger on `ext_mark` exist and are
   `ENABLE ALWAYS`;
+- the functions `vitral_ext_hint` and `vitral_ext_stage_as` exist: a dropped one is logged and the
+  capture is reinstalled, but nothing is announced, because no write was missed;
 - a fingerprint is recorded for the install, and, if it is not the one this configuration
   produces, that it is not a different process's (see
   [Processes with different settings](#processes-with-different-settings));
@@ -551,16 +553,32 @@ GRANT EXECUTE ON FUNCTION <schema>.vitral_ext_hint(text, text, text[], boolean) 
 ```
 
 The function is `SECURITY DEFINER`, so the caller needs no rights on the staging tables and none on
-the staging function `vitral_ext_stage`, which stays closed to every other role (it accepts any list
-of changes). This function takes no change list: it checks its arguments, builds the only changes a
-hint can make (one coarse change for a tenant or table, or one per id) and stages those. Like the
-other `SECURITY DEFINER` functions here it pins `search_path = pg_catalog, <schema>, pg_temp`. So a
-role with `EXECUTE` can make subscribers re-run and derived entries be rebuilt, in any tenant of an
-allowed table, and nothing else: it cannot write or change a document, cannot read one, and cannot
-make a client receive anything it could not read. What it can cost is work: a re-run of every
-affected subscription and a rebuild of what it names, and, with a table-wide hint, the exclusive
-scope lock for the length of the commit (as for a table-wide raw write; see the limits at the top).
-Grant it to writers you already trust with `documents`.
+the staging functions `vitral_ext_stage` and `vitral_ext_stage_as`, which stay closed to every other
+role (they accept any list of changes). This function takes no change list: it checks its
+arguments, builds the only changes a hint can make (one coarse change for a tenant or table, or one
+per id) and stages those. Like the other `SECURITY DEFINER` functions here it pins `search_path =
+pg_catalog, <schema>, pg_temp`. So a role with `EXECUTE` can make subscribers re-run and derived
+entries be rebuilt, in any tenant of an allowed table, and nothing else: it cannot write or change a
+document, cannot read one, and cannot make a client receive anything it could not read.
+
+What it can cost is work, and time under a lock. A re-run of every affected subscription and a
+rebuild of what it names. And the scope locks of the COMMIT-time step, which the role decides how
+long to hold: it needs no rights on `documents`, so `BEGIN; SET CONSTRAINTS ALL IMMEDIATE; SELECT
+vitral_ext_hint('orders');` followed by nothing holds the exclusive scope lock of a table-wide hint
+until that transaction ends, and every engine commit waits for it. A tenant hint does the same to
+that tenant's commits (and a prepared transaction holds its locks until `COMMIT PREPARED`: see
+[What the writer must know](#what-the-writer-must-know)). Set `idle_in_transaction_session_timeout`
+and `lock_timeout` on the roles you grant it to, and grant it only to writers you already trust
+with `documents`.
+
+**When it refuses.** The hint only stages the announcement; the flush trigger on `ext_mark` delivers
+it. If that trigger is missing or not `ENABLE ALWAYS`, the call fails with SQLSTATE `55000` and
+stages nothing, so nothing piles up unseen. (An engine that is switched off by a release older than
+this function drops the triggers and leaves `vitral_ext_hint` behind. Drop it by hand before going
+back with the feature off, or leave it: it refuses.) The
+[watchdog](#the-watchdog) also checks that `vitral_ext_hint` and `vitral_ext_stage_as` exist, and
+reinstalls them if one was dropped. The checks of the arguments assume a database in UTF8 (the byte
+limits are UTF-8 bytes).
 
 ## What the writer must know
 
@@ -767,7 +785,9 @@ example) counts towards quarantine.
    the real writers at it. Watch `ext_reconcile_errors` and the `ext_wide_flood` alert for a day.
 
 To go back: disable first, then downgrade. An older engine does not know the new kinds of change
-record.
+record. If you go back with the feature on, the older engine's install replaces the staging function
+and the flush and leaves `vitral_ext_hint` and `vitral_ext_stage_as` where they are; the capture
+keeps working, and a hint then becomes an ordinary `ext` commit.
 
 Backups and restores of a deployment with the feature on are in
 [backups.md](backups.md#direct-postgres-writes-beta).
