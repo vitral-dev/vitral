@@ -277,6 +277,17 @@ pub fn default_rules() -> Vec<Rule> {
             "rejections",
             "rejections for the tenant limit in the window (docs/operations/limits.md)",
         ),
+        rule(
+            "ext_wide_flood",
+            Warning,
+            30.0,
+            120.0,
+            300.0,
+            0.0,
+            Above,
+            "changes/min",
+            "table-wide changes made directly in Postgres per minute (docs/operations/external-writes.md)",
+        ),
     ]
 }
 
@@ -302,6 +313,8 @@ pub struct Sample {
     pub oldest_due_ms: Option<f64>,
     pub jobs_failed: u64,
     pub crons_failed: u64,
+    /// External table-wide and global changes the drain saw (`ext_wide_commits`).
+    pub ext_wide: u64,
     pub cron_overdue_secs: Option<f64>,
     pub db_bytes: Option<f64>,
     pub disk_free: Option<f64>,
@@ -541,6 +554,10 @@ impl Evaluator {
             0.0,
             true,
         ));
+        if dt > 0.0 {
+            let d = now.ext_wide.saturating_sub(prev.ext_wide) as f64;
+            obs.push(("ext_wide_flood", g(), Some(d / dt * 60.0), 0.0, true));
+        }
         obs.push((
             "cron_stalled",
             g(),
@@ -1204,6 +1221,7 @@ impl Probe {
             oldest_due_ms: db.map(|r| r.1.unwrap_or(0.0)),
             jobs_failed: metrics::counter(Counter::JobFailed),
             crons_failed: metrics::counter(Counter::CronFailed),
+            ext_wide: metrics::counter(Counter::ExtWideCommits),
             // With no worker in this process the crons are not its own: another process runs them.
             cron_overdue_secs: if self.worker {
                 db.map(|r| r.2.unwrap_or(0.0))
@@ -1591,6 +1609,30 @@ mod tests {
             }
         }
         assert_eq!(resolved, Some(140.0));
+    }
+
+    #[test]
+    fn table_wide_flood_fires_on_the_rate_and_clears() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        e.eval(Sample { ext_wide: 0, ..base(0.0) });
+        let mut fired = None;
+        // 10 changes per 15 s window = 40 a minute, over the 30 threshold; for 120 s.
+        for i in 1..12 {
+            let ev = e.eval(Sample { ext_wide: i * 10, ..base(i as f64 * 15.0) });
+            if let Some(f) = firing(&ev, "ext_wide_flood") {
+                fired.get_or_insert((i, f.value));
+            }
+        }
+        assert_eq!(fired, Some((9, 40.0)));
+        // 5 per window = 20 a minute: under the threshold, resolved after the clear time.
+        let mut resolved = None;
+        for i in 12..40 {
+            let ev = e.eval(Sample { ext_wide: 110 + (i - 11) * 5, ..base(i as f64 * 15.0) });
+            if ev.iter().any(|x| x.rule == "ext_wide_flood" && x.status == "resolved") {
+                resolved.get_or_insert(i);
+            }
+        }
+        assert!(resolved.is_some());
     }
 
     #[test]

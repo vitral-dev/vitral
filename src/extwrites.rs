@@ -47,6 +47,10 @@ const TENANT_CAP: usize = 64;
 /// Passes in a row that fail on the same document, with an error that does not classify it as
 /// invalid, before the reconciler sets it aside (`extreconcile.rs`).
 const QUARANTINE_AFTER: usize = 5;
+/// Seconds a table's table-wide changes are held back after one was delivered (`extwide.rs`).
+const GLOBAL_MIN_SECS: u64 = 10;
+/// The largest `VITRAL_EXT_GLOBAL_MIN_SECS`: a larger value is clamped to it at start-up.
+const GLOBAL_MIN_SECS_MAX: u64 = 300;
 
 /// What to capture and how coarsely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +65,10 @@ pub struct Config {
     /// A document the reconciler fails to sync this many passes in a row, with an error that does
     /// not say the document itself is at fault, is set aside (`ext_reconcile_skipped`).
     pub quarantine_after: usize,
+    /// After a table-wide external change re-ran a table's subscribers, the next ones for that
+    /// table (and global ones, for the global scope) are merged into one re-run this many seconds
+    /// later. 0 delivers every one at once. Delivery only: validation sees them at once.
+    pub global_min_secs: u64,
 }
 
 impl Config {
@@ -71,6 +79,7 @@ impl Config {
             txn_row_cap: TXN_ROW_CAP,
             tenant_cap: TENANT_CAP,
             quarantine_after: QUARANTINE_AFTER,
+            global_min_secs: GLOBAL_MIN_SECS,
         }
     }
 
@@ -78,7 +87,8 @@ impl Config {
     /// alone) is a wildcard (`orders,imports_*`, or `*` for every non-reserved table). Unset,
     /// empty or `off`: the feature is off. Caps: `VITRAL_EXT_STMT_ROW_CAP` (200),
     /// `VITRAL_EXT_TXN_ROW_CAP` (500), `VITRAL_EXT_TENANT_CAP` (64),
-    /// `VITRAL_EXT_QUARANTINE_AFTER` (5).
+    /// `VITRAL_EXT_QUARANTINE_AFTER` (5), `VITRAL_EXT_GLOBAL_MIN_SECS` (10; 0 turns the delay off,
+    /// more than 300 is clamped to 300).
     pub fn from_env() -> Result<Self, String> {
         let spec = std::env::var("VITRAL_EXTERNAL_WRITES").unwrap_or_default();
         let mut cfg = Self::parse(&spec)?;
@@ -87,6 +97,8 @@ impl Config {
         cfg.tenant_cap = crate::limits::env_usize("VITRAL_EXT_TENANT_CAP", TENANT_CAP);
         cfg.quarantine_after =
             crate::limits::env_usize("VITRAL_EXT_QUARANTINE_AFTER", QUARANTINE_AFTER);
+        cfg.global_min_secs =
+            global_min_secs(std::env::var("VITRAL_EXT_GLOBAL_MIN_SECS").ok().as_deref());
         Ok(cfg)
     }
 
@@ -167,6 +179,26 @@ impl Config {
             parts.join(" or ")
         }
     }
+}
+
+/// A number of seconds, where 0 is a valid value (`env_usize` treats it as unset). Missing, empty
+/// or not a whole number: `default`.
+fn parse_secs(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// `VITRAL_EXT_GLOBAL_MIN_SECS`: the default when missing or not a whole number, and at most
+/// `GLOBAL_MIN_SECS_MAX` (a larger value is clamped, with a warning).
+fn global_min_secs(raw: Option<&str>) -> u64 {
+    let secs = parse_secs(raw, GLOBAL_MIN_SECS);
+    if secs > GLOBAL_MIN_SECS_MAX {
+        eprintln!(
+            "vitral: VITRAL_EXT_GLOBAL_MIN_SECS={secs} is above the maximum; \
+             using {GLOBAL_MIN_SECS_MAX}"
+        );
+        return GLOBAL_MIN_SECS_MAX;
+    }
+    secs
 }
 
 /// `orders*` -> `^orders.*$`; literal punctuation goes in a bracket so no escape is needed.
@@ -946,6 +978,29 @@ mod tests {
         for spec in ["a;b", "x'y", "a b", "orders%", "ñ"] {
             assert!(Config::parse(spec).is_err(), "{spec:?}");
         }
+    }
+
+    #[test]
+    fn global_min_secs_parses_zero_and_falls_back_on_junk() {
+        assert_eq!(Config::off().global_min_secs, 10);
+        assert_eq!(parse_secs(None, 10), 10);
+        assert_eq!(parse_secs(Some(""), 10), 10);
+        assert_eq!(parse_secs(Some("0"), 10), 0);
+        assert_eq!(parse_secs(Some(" 3 "), 10), 3);
+        for junk in ["-1", "1.5", "ten", "5s"] {
+            assert_eq!(parse_secs(Some(junk), 10), 10, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn global_min_secs_is_capped() {
+        assert_eq!(global_min_secs(None), 10);
+        assert_eq!(global_min_secs(Some("0")), 0);
+        assert_eq!(global_min_secs(Some("300")), 300);
+        assert_eq!(global_min_secs(Some("301")), 300);
+        assert_eq!(global_min_secs(Some("86400")), 300);
+        // Too big for a u64 is not a number: the default, not the cap.
+        assert_eq!(global_min_secs(Some("99999999999999999999999")), 10);
     }
 
     #[test]

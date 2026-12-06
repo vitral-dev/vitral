@@ -105,7 +105,8 @@ that row like any other commit and re-runs the subscriptions that read the affec
 A coarse change re-runs every subscription that read that table for that tenant, and also every
 read that did not record a tenant (a `get` without a tenant that found nothing, for example): it
 over-invalidates, it never misses. A table-wide change re-runs every subscription that read the
-table, for every tenant. Re-runs always execute under the subscriber's own identity and `access`
+table, for every tenant (and may arrive late: see [Table-wide changes arrive
+late](#table-wide-changes-arrive-late)). Re-runs always execute under the subscriber's own identity and `access`
 rules; the change itself is never sent to a client.
 
 The engine's own writes are not captured again: its sessions carry `application_name`
@@ -207,8 +208,49 @@ Counters in `/metrics`: `ext_reconciled_docs`, `ext_reconcile_invalid_docs`, `ex
   lock and waits for any engine commit.
 - **Latency.** The change is numbered by the sequencer's one-second tick, then the subscriptions
   re-run: typically under about a second plus the re-run. There is no `NOTIFY` in the trigger.
+  Table-wide changes can wait up to `VITRAL_EXT_GLOBAL_MIN_SECS` more (see below).
   Subscribers that read through an index, a search or a vector re-run once more after the entries
   are rebuilt (see above).
+
+## Table-wide changes arrive late
+
+A table-wide change re-runs every subscriber of its table, for every tenant, so a writer that keeps
+committing them would keep all of them busy. The engine therefore spaces their **delivery**, per
+table, by `VITRAL_EXT_GLOBAL_MIN_SECS` (default 10; `0` turns it off):
+
+- The first table-wide change after a quiet period re-runs the subscribers at once.
+- Another one for the same table within the next N seconds is held. Everything that arrives
+  meanwhile is merged into **one** re-run, N seconds after the last delivery. Nothing is dropped; it
+  is delivered up to N seconds late. A global change (`TRUNCATE`) is spaced the same way, as its
+  own scope: it does not delay the table-wide changes of a table, and the other way round.
+- Only table-wide and global changes from raw writes (`origin = 'ext'`) wait. Row-level changes,
+  coarse changes for one (table, tenant), engine commits and the reconciler's own commits are
+  delivered at once.
+- **Tables with an index, a `searchIndex` or a `vectorIndex` get no relief from this.** The
+  reconciler announces its rebuild with its own change (a coarse change for the whole table, never
+  delayed), and that re-runs every subscriber of the table once the rebuild finishes. So there the
+  spacing does not reduce the number of re-runs.
+- The re-run reads the data as it is when it runs. A subscriber that re-ran for any other reason in
+  the meantime already has the newer data and is not re-run again for the held change.
+- A subscription created while a change is held reads the current data when it subscribes, and is
+  not re-run by the wake.
+
+Only the delivery waits. The change is written and numbered as always, so a mutation that read the
+table before it conflicts and runs again at once, exactly as without the delay. The state is in
+memory: after a restart every subscription starts over anyway.
+
+A writer that does batch work should group its table-wide writes into as few transactions as it can:
+one wide commit costs the same as many, and a writer that commits one every few seconds is
+re-running every subscriber of the table each time the delay allows.
+
+`/metrics` has two counters. `ext_wide_commits` counts the table-wide and global changes of raw
+writes the engine has seen: one per table of a commit (each table of a transaction that went
+table-wide counts), and one for a global change. `ext_wide_delayed` counts, of those, the ones that
+arrived within the delay of their scope's last delivery and so were held for a later wake, whether
+they started the hold or joined one already waiting. A held change that a newer one supersedes still
+counts, and the one delivered when the wake fires is not counted again. With the delay off it stays
+at 0. The `ext_wide_flood` [alert](alerts.md) warns when more than 30 arrive per minute for two
+minutes.
 
 ## What the writer must know
 
@@ -249,8 +291,9 @@ Counters in `/metrics`: `ext_reconciled_docs`, `ext_reconcile_invalid_docs`, `ex
   commits while it waits; deferred checks queued after the COMMIT-time step run under the tenant
   locks; `SET CONSTRAINTS ALL IMMEDIATE` holds the locks until COMMIT. None loses data silently
   (the writer's transaction aborts and rolls back), but they are failure modes a writer can see.
-- No debounce and no limit on table-wide changes: a writer that keeps committing table-wide changes
-  re-runs every subscriber of that table each time, and each one stops all engine commits while it
-  holds the scope lock.
+- No limit on how often a writer can commit table-wide changes. Their delivery is spaced (see
+  [Table-wide changes arrive late](#table-wide-changes-arrive-late)), but each one still takes the
+  exclusive scope lock, which stops all engine commits while it is held, and each one still
+  conflicts with the mutations that read the table.
 - No admin endpoint or SQL function to say "this table changed" yet.
 - One engine replica, as everywhere else in Vitral.

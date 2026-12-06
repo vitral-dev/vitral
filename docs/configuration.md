@@ -239,6 +239,7 @@ Off unless `VITRAL_EXTERNAL_WRITES` names tables. More in
 | `VITRAL_EXT_STMT_ROW_CAP` | `200` | A statement that changes more rows than this is recorded as one coarse change per (table, tenant) instead of one change per row. |
 | `VITRAL_EXT_TXN_ROW_CAP` | `500` | A transaction whose row-level changes add up to more than this is collapsed the same way at COMMIT. |
 | `VITRAL_EXT_TENANT_CAP` | `64` | A transaction that touches more tenants than this is recorded as table-wide. |
+| `VITRAL_EXT_GLOBAL_MIN_SECS` | `10` | After a table-wide change (or a global one, `TRUNCATE`) re-ran a table's subscribers, the next ones for that table are merged into one re-run this many seconds later, so they can arrive up to this late. `0` delivers every one at once. Only delivery waits: mutations still conflict with the change at once. At most `300`: a larger value is clamped to 300, with a warning in the log at start-up. Not a whole number: the default. |
 
 ### Per-tenant limits
 

@@ -81,6 +81,8 @@ struct Live {
     subs: HashMap<String, Sub>,
     draining: bool,
     pending: bool,
+    /// Which table-wide external changes wait for a later wake (`extwide.rs`).
+    wide: crate::extwide::WideGate,
 }
 
 /// The external caller (HTTP or WebSocket).
@@ -439,6 +441,7 @@ impl Engine {
                 subs: HashMap::new(),
                 draining: false,
                 pending: false,
+                wide: crate::extwide::WideGate::new(ext.global_min_secs),
             }),
             fanout_counts: Mutex::new(HashMap::new()),
             kick: Arc::new(Kick::new()),
@@ -1409,6 +1412,25 @@ impl Engine {
         }));
     }
 
+    /// Wakes the drain for a scope's held table-wide change once its time is up (`extwide.rs`).
+    fn arm_wide(self: &Arc<Self>, scope: String, wait: std::time::Duration) {
+        let engine = Arc::clone(self);
+        let mut stop = engine.cancel.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = stop.wait_for(|stopped| *stopped) => return,
+            }
+            engine
+                .live
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .wide
+                .fire(std::time::Instant::now(), &scope);
+            engine.schedule_drain();
+        });
+    }
+
     async fn drain_loop(self: Arc<Self>) {
         loop {
             if *self.cancel.borrow() {
@@ -1444,32 +1466,40 @@ impl Engine {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .ultimo_visto;
-        let rows: Vec<(i64, Value)> =
-            sqlx::query_as("SELECT num, changed FROM commits WHERE num > $1 ORDER BY num")
-                .bind(ultimo)
-                .fetch_all(&self.fanout_pool)
-                .await
-                .map_err(|err| err.to_string())?;
+        let rows: Vec<(i64, Value, String)> = sqlx::query_as(
+            "SELECT num, changed, origin FROM commits WHERE num > $1 ORDER BY num",
+        )
+        .bind(ultimo)
+        .fetch_all(&self.fanout_pool)
+        .await
+        .map_err(|err| err.to_string())?;
 
         // One batch: every commit since the last seen one, indexed by table only once.
-        let mut batch: Vec<(i64, Vec<anno::Change>)> = Vec::with_capacity(rows.len());
+        let mut parsed: Vec<crate::extwide::Row> = Vec::with_capacity(rows.len());
         let mut last = None;
         {
             let _cpu = crate::cpu::Scope::new(crate::cpu::Area::DrainParse);
-            for (num, changed) in rows {
+            for (num, changed, origin) in rows {
                 last = Some(num);
                 if let Ok(changes) = db::changes_from(&changed) {
-                    batch.push((num, changes));
+                    parsed.push((num, origin, changes));
                 }
             }
         }
-        crate::metrics::bump(crate::metrics::Counter::DrainCommits, batch.len() as u64);
-        let groups = {
+        crate::metrics::bump(crate::metrics::Counter::DrainCommits, parsed.len() as u64);
+        let (groups, timers) = {
             let _cpu = crate::cpu::Scope::new(crate::cpu::Area::DrainMatch);
+            let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
+            // Table-wide external changes that come too soon after the last one are held for a
+            // later wake. The ones that came due since the last drain join this batch with their
+            // own numbers, so a subscriber that has re-run past them is left alone.
+            let split = live.wide.split(std::time::Instant::now(), parsed);
+            crate::metrics::bump(crate::metrics::Counter::ExtWideCommits, split.wide);
+            crate::metrics::bump(crate::metrics::Counter::ExtWideDelayed, split.delayed);
+            let batch = split.now;
             // Inside the block: the index memoizes keys and does not cross an await.
             let index = anno::ChangeIndex::new(&batch);
             let env_gen = self.scenes.generation();
-            let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
             for sub in live.subs.values_mut() {
                 if !sub.dirty && sub.env_gen != env_gen {
                     // A different `process.env` version: the result may differ. With no commit
@@ -1493,8 +1523,11 @@ impl Engine {
                     groups.entry(key).or_default().push(sub.id.clone());
                 }
             }
-            groups
+            (groups, split.timers)
         };
+        for (scope, wait) in timers {
+            self.arm_wide(scope, wait);
+        }
 
         // Groups re-run concurrently, with a cap: each one holds an isolate and a connection.
         // Groups are independent of each other and only one fanout runs at a time, so a
