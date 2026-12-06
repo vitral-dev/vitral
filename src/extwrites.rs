@@ -1372,8 +1372,9 @@ impl WideHolder {
 /// `pg_locks` lists every backend, but `pg_stat_activity` hides the other roles' sessions from a
 /// role that is neither a superuser nor a member of `pg_read_all_stats`, and such a session has no
 /// start time here, so it is not reported (see [`sees_all_sessions`]). The lock of a prepared
-/// transaction has no `pid`; it is found through `pg_prepared_xacts`, whose transaction id is the
-/// local part of the lock's `virtualtransaction` (`-1/<xid>`).
+/// transaction has no `pid`; it is found through `pg_prepared_xacts`: the lock and the
+/// transaction's own transaction id lock share a `virtualtransaction` (its form differs between
+/// Postgres versions, so it is only compared, never parsed).
 pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<WideHolder>, String> {
     // (pid, gid of a prepared transaction, application_name, role, age in seconds, start of the
     // transaction in microseconds since the epoch, holds the shared lock only)
@@ -1402,7 +1403,10 @@ pub async fn wide_lock_holders(pool: &PgPool, over_secs: u64) -> Result<Vec<Wide
          SELECT NULL::int, p.gid::text, '', COALESCE(p.owner::text, ''), \
                 EXTRACT(EPOCH FROM clock_timestamp() - p.prepared)::float8, \
                 (EXTRACT(EPOCH FROM p.prepared) * 1000000)::bigint, h.shared \
-         FROM held h JOIN pg_prepared_xacts p ON h.vxid = '-1/' || p.transaction::text \
+         FROM held h \
+           JOIN pg_locks t ON t.locktype = 'transactionid' AND t.granted \
+                          AND t.virtualtransaction = h.vxid \
+           JOIN pg_prepared_xacts p ON p.transaction = t.transactionid \
          WHERE h.pid IS NULL AND clock_timestamp() - p.prepared > make_interval(secs => $2) \
          ORDER BY age DESC",
     )
