@@ -566,8 +566,8 @@ async fn the_cursor_persists_and_a_restarted_engine_catches_up_and_replays_harml
 }
 
 /// The whole restart, as a deployment sees it: external commits are written while no engine runs,
-/// a new engine starts on the same database and serves a new subscriber, and the reconciler
-/// resumes after the stored cursor.
+/// a new engine starts on the same database, numbers them, and the reconciler brings the derived
+/// entries up to date for a new subscriber.
 #[tokio::test]
 async fn external_commits_written_while_the_engine_is_down_are_delivered_after_a_restart() {
     let mut server = start("items").await;
@@ -581,7 +581,8 @@ async fn external_commits_written_while_the_engine_is_down_are_delivered_after_a
         .await
         .unwrap();
 
-    // No engine: the triggers stay and the writes are recorded, but nothing numbers or rebuilds them.
+    // No engine: the triggers stay and the writes are recorded, but nothing numbers them or
+    // updates the entries.
     server.engine.request_shutdown();
     wait_leader(server.pool(), server.schema(), 0).await;
     run(&mut psql, &item_sql("r2", "A", "x", "dos")).await;
@@ -594,6 +595,11 @@ async fn external_commits_written_while_the_engine_is_down_are_delivered_after_a
     run(&mut psql, "DELETE FROM documents WHERE table_name = 'items' AND id = 'r0'").await;
     assert_eq!(ext_commits(server.pool()).await, 5);
     assert_eq!(count(server.pool(), ENTRIES).await, 2, "nobody is reconciling");
+    assert_eq!(
+        count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await,
+        3,
+        "the three writes wait for a number"
+    );
 
     server.restart_ext(&dir(), Config::parse("items").unwrap()).await.unwrap();
     // A subscriber of the new engine first reads what the old entries say, then converges.

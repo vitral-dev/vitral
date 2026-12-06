@@ -901,6 +901,13 @@ impl Engine {
         live.draining || live.pending
     }
 
+    /// A table-wide external change of `table` is held back for a later wake (`extwide.rs`).
+    /// Tests use it to show that this engine held a commit.
+    pub fn wide_held(&self, table: &str) -> bool {
+        let live = self.live.lock().unwrap_or_else(|err| err.into_inner());
+        live.wide.is_held(table)
+    }
+
     /// An internal mutation (migrations). Not a client call: an `internalMutation` may run here.
     pub async fn internal_mutation(&self, name: &str, args: &Value) -> Result<Value, String> {
         mutate::commit(

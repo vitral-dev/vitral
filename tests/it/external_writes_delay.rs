@@ -192,11 +192,11 @@ async fn a_held_table_wide_commit_still_makes_a_mutation_that_read_the_table_ret
     .await;
     wait_runs(&c, "s", 2).await;
     numbered_and_drained(&server, &c).await;
-    let delayed_before = counter(Counter::ExtWideDelayed);
+    assert!(!server.wide_held("orders"), "nothing is held yet");
 
     // The second one moves `o1` to another tenant, between the mutation's read and its commit.
     // (`orders` has an index, so the reconciler's own commit re-runs its subscribers anyway; the
-    // subscriber cannot tell the held wake apart, and the counter says it was held.)
+    // subscriber cannot tell the held wake apart, so the engine is asked whether it holds one.)
     let out = occ_run(
         &server,
         "UPDATE documents SET data = jsonb_set(jsonb_set(data, '{n}', '2'), '{tenantId}', '\"B\"') \
@@ -206,7 +206,6 @@ async fn a_held_table_wide_commit_still_makes_a_mutation_that_read_the_table_ret
     assert_eq!(out.wide_commits, 2);
     assert_eq!(out.read, 2, "validation saw the held commit and the mutation ran again");
     numbered_and_drained(&server, &c).await;
-    // Wiring check only: the counter is process-wide and other tests only add to it.
-    assert!(counter(Counter::ExtWideDelayed) > delayed_before, "the commit was not held");
+    assert!(server.wide_held("orders"), "the second table-wide commit was not held");
     server.shutdown().await;
 }

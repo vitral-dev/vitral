@@ -39,9 +39,9 @@ async fn a_session_without_the_marker_that_writes_an_engine_commit_is_not_captur
     let commits_before = count(pool, "SELECT count(*) FROM commits").await;
 
     // `raw` carries no `vitral-engine` application name, so the triggers stage every statement.
-    // The commit row comes first here (the other test has it last), and the transaction writes
-    // two tenants over several statements: the COMMIT-time step finds the engine row for its
-    // transaction and discards everything staged.
+    // The commit row comes first here (`engine_writes_are_not_captured_twice` has it last), and
+    // the transaction writes two tenants over several statements: the COMMIT-time step finds the
+    // engine row for its transaction and discards everything staged.
     let mut psql = raw(&server).await;
     let mut tx = psql.begin().await.unwrap();
     for sql in [
@@ -72,8 +72,9 @@ async fn an_external_transactions_own_earlier_commit_is_not_taken_for_an_engine_
     let c = WsClient::connect(&server.url).await.unwrap();
     sub_list(&c, "s", "orders", "A").await;
 
-    // Every statement flushes at once and writes its own `ext` row; the second and third flush
-    // find the earlier ones under their transaction's id and must still keep their changes.
+    // Pins the `origin = 'engine'` filter of the flush: every statement flushes at once and writes
+    // its own `ext` row, and the second and third flush find the earlier ones under their
+    // transaction's id. Only an engine row may make a flush discard what is staged.
     let mut psql = raw(&server).await;
     let mut tx = psql.begin().await.unwrap();
     sqlx::raw_sql("SET CONSTRAINTS ALL IMMEDIATE")
@@ -158,19 +159,27 @@ async fn coarse_changes_of_tenant_a_leave_tenant_b_reads_alone() {
     assert_eq!(listed(&changed), ["*"], "{changed}");
     assert_eq!((tenants, wide), (vec!["A".to_string()], false));
     let any_after_insert = c.results("any").len();
-    assert!(any_after_insert >= 2, "re-run by the coarse change");
+    assert!(any_after_insert >= 2, "re-run (coarse change or its reconcile)");
 
     // One statement over the statement cap (3): a coarse change again, this time for a delete.
     run(&mut psql, "DELETE FROM documents WHERE table_name = 'orders' AND tenant_id = 'A'").await;
     wait_ids(&c, "a", &[]).await;
     wait_runs(&c, "any", any_after_insert + 1).await;
     quiesce(&server, &c).await;
+    let (changed, tenants): (Value, Vec<String>) = sqlx::query_as(
+        "SELECT changed, tenants FROM commits WHERE origin = 'ext' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    assert_eq!(listed(&changed), ["*"], "the delete was one coarse change: {changed}");
+    assert_eq!(tenants, ["A"]);
 
     for id in ["b-list", "b-index", "b-get"] {
         assert_eq!(c.results(id).len(), 1, "{id} was re-run by tenant A: {:?}", c.messages(id));
     }
     for id in ["b-list", "b-index", "b-get", "any"] {
-        assert!(!transcript(&c, id).contains("oa"), "{id} was sent a row of tenant A");
+        assert!(!transcript(&c, id).contains("\"oa"), "{id} was sent a row of tenant A");
     }
     let last = c.results("any").pop().unwrap();
     assert!(last["result"].is_null(), "{last}");
@@ -233,8 +242,9 @@ async fn a_bulk_copy_is_one_commit_and_a_few_reruns() {
     assert_eq!(c.results("b-list").len(), 1, "another tenant is not re-run");
     let entries = count(pool, "SELECT count(*) FROM index_entries WHERE table_name = 'orders'").await;
     assert_eq!(entries, ROWS as i64);
-    assert!(
-        count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext-reconcile'").await <= 2,
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext-reconcile'").await,
+        1,
         "the rebuild announces itself once, not once per batch"
     );
     server.shutdown().await;

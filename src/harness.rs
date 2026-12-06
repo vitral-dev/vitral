@@ -189,6 +189,11 @@ impl TestServer {
         self.engine.fanout_count(name)
     }
 
+    /// A table-wide external change of `table` is held back by this engine.
+    pub fn wide_held(&self, table: &str) -> bool {
+        self.engine.wide_held(table)
+    }
+
     pub async fn tick_job(&self) -> Result<crate::jobs::JobTick, String> {
         self.engine.tick_job().await
     }
@@ -213,10 +218,13 @@ impl TestServer {
     /// engine is stopped and its pool closed, then a new one boots on the same database and is
     /// served at a new `url`. Clients of the old engine are cut off; connect again with
     /// `WsClient::connect(&server.url)`. A test may call `engine.request_shutdown()` first to write
-    /// to the database while no engine is running.
+    /// to the database while no engine is running. The new engine enforces access, reads its scenes
+    /// from `dir` and runs no worker, whatever the first one did.
     pub async fn restart_ext(&mut self, dir: &Path, ext: crate::extwrites::Config) -> Result<(), String> {
         let database_url =
             std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
+        // Take the key before the port is freed: another server may bind the same port after that.
+        let key = ws_keys().lock().unwrap().remove(&self.url);
         self.engine.request_shutdown();
         self.serve.abort();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -238,16 +246,15 @@ impl TestServer {
             Ok(listener) => listener,
             Err(err) => {
                 engine.request_shutdown();
+                engine.pool().close().await;
                 return Err(err);
             }
         };
         let url = format!("ws://127.0.0.1:{}/", listener.port);
         // The key lives in the database, so the one issued at the first start still works.
-        let mut keys = ws_keys().lock().unwrap();
-        if let Some(key) = keys.get(&self.url).cloned() {
-            keys.insert(url.clone(), key);
+        if let Some(key) = key {
+            ws_keys().lock().unwrap().insert(url.clone(), key);
         }
-        drop(keys);
         self.engine = engine;
         self.serve = listener.handle;
         self.url = url;
