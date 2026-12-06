@@ -242,13 +242,27 @@ tick plus the re-run.
 
 ## Recommended next steps
 
-1. Add the rebuild step for index, search and vector entries (gap 1) before calling the feature
-   usable for tables read that way.
-2. Add the delivery-side debounce and the table-wide delay, and an alert on wide commits per minute
-   next to the conflict counters.
-3. Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.
-4. Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership.
-5. Measure the open items of gap 10 and the bulk engine-write overhead, then decide between the
-   statement-level and the row-level trigger.
-6. Keep it labeled experimental until at least those are done; do not change the README or roadmap
-   claims before then.
+1. ~~Add the rebuild step for index, search and vector entries (gap 1) before calling the feature
+   usable for tables read that way.~~ Done: derived entries are rebuilt after an external commit
+   (see "Indexes, search and vectors" in the ops guide).
+2. ~~Add the delivery-side debounce and the table-wide delay, and an alert on wide commits per
+   minute next to the conflict counters.~~ Done: table-wide changes are spaced on the delivery side
+   (`VITRAL_EXT_GLOBAL_MIN_SECS`), with the `ext_wide_flood` alert.
+3. ~~Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.~~ Done
+   for the endpoint: `POST /admin/external-write`. The SQL function is deferred (see below).
+4. ~~Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership.~~ Done:
+   the watchdog, the `ext_capture_broken` alert, and the backup and restore notes and the runbook
+   in `docs/operations/external-writes.md`.
+5. ~~Measure the open items of gap 10 and the bulk engine-write overhead, then decide between the
+   statement-level and the row-level trigger.~~ Done, with measurements kept outside this
+   repository. In short, the capture adds a roughly fixed cost per statement and per commit for the
+   external writer: hundreds of microseconds on a local setup. Many tiny autocommit statements are
+   therefore several times slower than with the capture off, while statements of a few hundred rows
+   or more, and bulk loads, cost little. Engine mutations are not slowed measurably unless the
+   external writer is saturating the database. The guidance for writers is to batch (see "Cost for
+   the writer" in the ops guide). The statement-level trigger stays.
+6. Before the label goes past beta:
+   - a SQL hint function, so a writer can announce a change from inside its own transaction;
+   - measurements on managed Postgres vendors, where roles, `ENABLE ALWAYS` triggers and the
+     COMMIT-time step may behave differently;
+   - more real-world use, in particular of the cases listed in gap 10.

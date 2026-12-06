@@ -1,5 +1,5 @@
 //! Checks, while the engine runs, that the capture of `extwrites.rs` is still in place, and puts
-//! it back when it is not. Experimental; only runs with `VITRAL_EXTERNAL_WRITES` on and
+//! it back when it is not. Beta; only runs with `VITRAL_EXTERNAL_WRITES` on and
 //! `VITRAL_EXT_WATCHDOG_SECS` above 0. See `docs/operations/external-writes.md`.
 //!
 //! Every interval the task reads the catalogs (a few cheap queries, on a connection of its own):
