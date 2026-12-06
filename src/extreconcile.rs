@@ -3,9 +3,11 @@
 //!
 //! The capture records an external write as a `commits` row with `origin = 'ext'`, which re-runs
 //! live queries, but the engine's own write path is what maintains the derived tables, and a raw
-//! `INSERT` does not run it. This background task does that work afterwards:
+//! `INSERT` does not run it. This background task does that work afterwards. `POST
+//! /admin/external-write` (`exthint.rs`) writes the same kind of commit, with `origin =
+//! 'ext-hint'`, for a write the triggers did not see; it is handled exactly like an `ext` commit:
 //!
-//! - It walks the numbered `ext` commits after a persisted cursor (`ext_reconcile_state`) and uses
+//! - It walks the numbered `ext` and `ext-hint` commits after a persisted cursor (`ext_reconcile_state`) and uses
 //!   them only as a list of `(table, id)`: `commits.changed` is slimmed (values over 128 bytes
 //!   become `{"$omitted": true}`, which covers every vector and most searchable text), so the
 //!   derived entries are always rebuilt from the **current** row, never from the commit.
@@ -317,7 +319,7 @@ impl Worker {
         }
         let rows: Vec<(i64, Value, f64)> = sqlx::query_as(
             "SELECT num, changed, (extract(epoch FROM clock_timestamp() - at) * 1000)::float8 \
-             FROM commits WHERE origin = 'ext' AND num > $1 ORDER BY num LIMIT $2",
+             FROM commits WHERE origin IN ('ext', 'ext-hint') AND num > $1 ORDER BY num LIMIT $2",
         )
         .bind(cursor)
         .bind(COMMITS_PER_PASS)

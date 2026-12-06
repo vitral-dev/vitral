@@ -231,7 +231,9 @@ a cron.
 ### Writes made directly in Postgres (experimental)
 
 Off unless `VITRAL_EXTERNAL_WRITES` names tables. More in
-[docs/operations/external-writes.md](operations/external-writes.md).
+[docs/operations/external-writes.md](operations/external-writes.md). With it on, `POST
+/admin/external-write` (admin token) announces writes the triggers did not see; with it off the
+route answers 409 (see [the admin API](operations/admin.md#external-writes-experimental)).
 
 | variable | default | what it does |
 |---|---|---|

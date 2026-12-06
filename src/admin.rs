@@ -780,6 +780,50 @@ pub async fn export(
     res
 }
 
+/// `POST /admin/external-write` with `{"table", "tenantId"?, "ids"?, "rebuild"?}`: says that rows
+/// of a document table changed without the capture seeing it (`exthint.rs`). 200
+/// `{"commit", "scope"}`; 409 when `VITRAL_EXTERNAL_WRITES` is off. Experimental.
+pub async fn external_write(
+    State(engine): State<Arc<Engine>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err(res) = allowed(&headers) {
+        return *res;
+    }
+    if !engine.ext_enabled() {
+        return fail(
+            StatusCode::CONFLICT,
+            "writes made directly in Postgres are off (set VITRAL_EXTERNAL_WRITES)",
+        );
+    }
+    let bytes = match crate::http_api::read_limited(&headers, body).await {
+        Ok(bytes) => bytes,
+        Err(crate::http_api::ReadFail::TooLarge) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+        Err(crate::http_api::ReadFail::Bad) => return fail(StatusCode::BAD_REQUEST, "invalid body"),
+    };
+    let request = match crate::exthint::parse(&bytes) {
+        Ok(request) => request,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, &message),
+    };
+    match crate::exthint::announce(engine.pool(), engine.live_notify(), &request).await {
+        Ok(written) => {
+            // The table name and the scope only: never ids or document contents.
+            eprintln!(
+                "vitral: external write announced: table {} scope {}",
+                crate::envvars::logged(&request.table),
+                written.reach.as_str()
+            );
+            Json(json!({ "commit": written.commit, "scope": written.reach.as_str() })).into_response()
+        }
+        Err(crate::exthint::Failure::Busy) => fail(StatusCode::SERVICE_UNAVAILABLE, "busy, try again"),
+        Err(crate::exthint::Failure::Internal(err)) => {
+            eprintln!("admin external-write: {err}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
 #[cfg(test)]
 mod dev_admin_bind {
     use super::{DEV_ADMIN_TOKEN, bind_is_loopback, check_dev_admin_bind};

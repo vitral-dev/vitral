@@ -123,7 +123,8 @@ rows external commits changed. It always reads the row **as it is now** (never t
 which has long values trimmed), under the same row lock an engine write takes, so it cannot
 overwrite a newer engine write with an older state and always ends at the latest row.
 
-- **What is rebuilt.** For every document an `origin = 'ext'` commit lists: its index keys, its
+- **What is rebuilt.** For every document an `origin = 'ext'` commit (or an `ext-hint` one, from
+  [the admin route](#telling-the-engine-about-a-change-it-did-not-see)) lists: its index keys, its
   search text and its vectors, for the tables that declare an index, a `searchIndex` or a
   `vectorIndex`. A row that no longer exists loses its entries. Tables that declare none are not
   touched. Work is done in short transactions of at most 100 documents, sorted by table and id.
@@ -223,7 +224,8 @@ table, by `VITRAL_EXT_GLOBAL_MIN_SECS` (default 10; `0` turns it off):
   meanwhile is merged into **one** re-run, N seconds after the last delivery. Nothing is dropped; it
   is delivered up to N seconds late. A global change (`TRUNCATE`) is spaced the same way, as its
   own scope: it does not delay the table-wide changes of a table, and the other way round.
-- Only table-wide and global changes from raw writes (`origin = 'ext'`) wait. Row-level changes,
+- Only table-wide and global changes from raw writes (`origin = 'ext'`) and table-wide hints from
+  the [admin route](#telling-the-engine-about-a-change-it-did-not-see) wait. Row-level changes,
   coarse changes for one (table, tenant), engine commits and the reconciler's own commits are
   delivered at once.
 - **Tables with an index, a `searchIndex` or a `vectorIndex` get no relief from this.** The
@@ -251,6 +253,80 @@ they started the hold or joined one already waiting. A held change that a newer 
 counts, and the one delivered when the wake fires is not counted again. With the delay off it stays
 at 0. The `ext_wide_flood` [alert](alerts.md) warns when more than 30 arrive per minute for two
 minutes.
+
+## Telling the engine about a change it did not see
+
+Some writes never reach the triggers: a bulk load run after `ALTER TABLE documents DISABLE
+TRIGGER`, a restore, a migration, a table that is not in `VITRAL_EXTERNAL_WRITES`. Subscribers keep
+their old result and the index, search and vector entries stay as they were. Once the write is
+done, say so with one request:
+
+```sh
+curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \
+  -d '{"table":"orders","tenantId":"acme","ids":["o1","o2"]}' \
+  https://<deployment>/admin/external-write
+# {"commit": 4821, "scope": "rows"}
+```
+
+`POST /admin/external-write`, with the same admin token as the other [`/admin/*`
+routes](admin.md#auth) (`Authorization: Bearer <VITRAL_ADMIN_TOKEN>`; without a token configured
+the route does not exist). Body, up to 1 MiB:
+
+| field | what it is |
+|---|---|
+| `table` | Required. A document table name (`table_name`), at most 128 characters. It does **not** have to be in `VITRAL_EXTERNAL_WRITES`: the point is writes the triggers did not see. A reserved name (`_auth…`, `auth_sessions`) and `*` are refused. |
+| `tenantId` | Optional, default `*`. A tenant, or `*` for every tenant of the table. At most 256 characters. |
+| `ids` | Optional. Document ids of that table and tenant, at most 1000 per request, each at most 256 characters. Needs a `tenantId` other than `*`. |
+| `rebuild` | Optional, default `true`. Rebuild the derived entries for what the request names (see below). |
+
+The scope is what the request names:
+
+| request | `scope` | what re-runs | lock |
+|---|---|---|---|
+| `ids` and a tenant | `rows` | Subscriptions that read one of those rows, or the table through a `where`, an index or a search, for that tenant. | The tenant's, as for a raw write. |
+| a tenant, no `ids` | `tenant` | Every subscription that read the table for that tenant (and every read that did not record a tenant). | The tenant's. |
+| `*` or no tenant | `table` | Every subscription that read the table, for every tenant. | The exclusive scope lock, like a table-wide raw write. |
+
+The request writes **one** row of `commits`, as the COMMIT-time step of a raw write does, with
+`origin = 'ext-hint'` (`'ext-notify'` with `rebuild: false`). The engine numbers it like any other
+commit and re-runs subscribers as for an external change: under their own identity and `access`
+rules, and the hint itself is never sent to a client. The response is `{"commit": <commits.id>,
+"scope": "rows" | "tenant" | "table"}`; the commit has its number within about a second. The log
+gets one line with the table and the scope (never ids or contents).
+
+A hint cannot know what a row looked like before the write, so a `rows` hint treats every field of
+the row as changed. An id with no row (it was deleted) cannot be described that way: it is
+announced as a change to the whole (table, tenant), which re-runs more.
+
+With `rebuild` on, a table that declares an `index`, a `searchIndex` or a `vectorIndex` has its
+derived entries rebuilt from the current rows for exactly that scope: those ids, that tenant or the
+whole table. It is the same work, under the same rules, as for an `ext` commit (see [Indexes,
+search and vectors](#indexes-search-and-vectors)): a row that no longer exists loses its entries,
+quarantined documents are tried again, and the subscribers re-run once more when it is done. A
+table that declares none has nothing to rebuild. With `rebuild: false` only the re-run happens;
+use it when you know the derived data is already right.
+
+A `table` hint counts as a table-wide change: its delivery is spaced by
+`VITRAL_EXT_GLOBAL_MIN_SECS` like the ones from raw writes (see [Table-wide changes arrive
+late](#table-wide-changes-arrive-late)), and it counts in `ext_wide_commits`. Prefer `ids` or a
+tenant when you know them.
+
+Errors, as `{"error": "…"}`: 400 for a body that is not valid (not JSON, an unknown field, a wrong
+type, a reserved or empty `table`, more than 1000 ids, `ids` with `tenantId: "*"`); 401 for a
+missing or wrong token; 409 when `VITRAL_EXTERNAL_WRITES` is off (the route needs the feature on,
+because the rebuild runs in its task); 413 for a body over the limit; 503 if the commit lost a
+deadlock three times in a row (send it again).
+
+When to use it:
+
+- **After a write made with the triggers disabled**: announce the tables (or tenants, or ids) you
+  touched, once the transaction has committed. A hint sent before the data is visible re-runs
+  subscribers against the old rows.
+- **After a restore or a migration** that wrote `documents` directly: one `table` hint per table
+  that live queries read.
+- **To repair derived data**: a table whose index, search or vector entries are wrong for any
+  reason (an interrupted run, a restore that skipped them) can be rebuilt with a `table` or
+  `tenant` hint without writing any row.
 
 ## What the writer must know
 
@@ -281,11 +357,13 @@ minutes.
 - **Derived data lags a little and is rebuilt after the fact** (above): between the external commit
   and the rebuild, an index, search or vector read returns the old entries. A write that is not
   captured (a table outside the allowlist, or one made after `ALTER TABLE ... DISABLE TRIGGER`) is
-  not rebuilt either, and there is no endpoint yet to say "rebuild this table". The rebuild does not
-  re-check the engine's other rules (schema validation, quotas, `access`): the row stays as written.
+  not rebuilt until you [announce it](#telling-the-engine-about-a-change-it-did-not-see). The
+  rebuild does not re-check the engine's other rules (schema validation, quotas, `access`): the row stays as written.
 - Not captured: `ALTER TABLE ... DISABLE TRIGGER`, a superuser dropping the triggers, a migration
   that recreates `documents` (the next start reinstalls), rows applied by logical replication
-  (it fires row triggers only), `files`, `auth_sessions` and the other engine tables.
+  (it fires row triggers only), `files`, `auth_sessions` and the other engine tables. For the
+  ones that write `documents`, `POST /admin/external-write` makes subscribers and derived data
+  catch up once you say what changed.
 - Not measured: a transaction that starts row-level and then widens (the shared scope lock becomes
   exclusive inside one transaction) can deadlock with another such writer and holds up new engine
   commits while it waits; deferred checks queued after the COMMIT-time step run under the tenant
@@ -295,5 +373,4 @@ minutes.
   [Table-wide changes arrive late](#table-wide-changes-arrive-late)), but each one still takes the
   exclusive scope lock, which stops all engine commits while it is held, and each one still
   conflicts with the mutations that read the table.
-- No admin endpoint or SQL function to say "this table changed" yet.
 - One engine replica, as everywhere else in Vitral.

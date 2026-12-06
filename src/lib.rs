@@ -36,6 +36,7 @@ pub mod db;
 pub mod direct;
 pub mod envvars;
 pub mod exec;
+pub mod exthint;
 pub mod extreconcile;
 pub mod extwide;
 pub mod extwrites;

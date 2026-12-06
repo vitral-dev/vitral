@@ -218,6 +218,7 @@ fn admin_routes() -> Router<Arc<Engine>> {
             axum::routing::put(crate::admin::sql_readers_allow),
         )
         .route("/admin/export", get(crate::admin::export))
+        .route("/admin/external-write", post(crate::admin::external_write))
         // Development hot reload (push mode only; `deploy.rs`).
         .route("/admin/deploy", post(crate::deploy::http_deploy))
         .route("/admin/codegen", post(crate::deploy::http_codegen))

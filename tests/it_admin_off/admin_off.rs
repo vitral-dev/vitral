@@ -45,6 +45,14 @@ async fn admin_routes_do_not_exist_without_token() {
         .await
         .unwrap();
     assert_eq!(export.status(), 404);
+    let external = http
+        .post(format!("{base}/admin/external-write"))
+        .bearer_auth(bearer)
+        .body(json!({ "table": "orders" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(external.status(), 404);
     // Nothing was created or revoked.
     let keys = vitral::apikeys::list(server.pool()).await.unwrap();
     assert!(
