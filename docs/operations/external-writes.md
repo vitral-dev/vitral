@@ -9,6 +9,9 @@ other way (psql, a worker, an import script) writes no change record, so a runni
 keeps showing the old result. With this feature on, such writes to the tables you name are recorded
 too, and the subscriptions that read them re-run.
 
+The capture uses triggers on `documents` in the same Postgres. It is not logical replication and does
+not read the WAL.
+
 It covers **rows of `documents`**, which is where every scene table lives. It does not cover
 physical tables you created yourself next to Vitral (a scene cannot read those).
 

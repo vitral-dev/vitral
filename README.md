@@ -27,6 +27,8 @@ infrastructure.
 - Reactive queries that update live on Postgres
 - Queries and mutations written in TypeScript
 - No Redis or pub/sub to operate
+- Your jobs and scripts can write straight to Postgres and connected apps update live (experimental,
+  opt-in, scene tables only: [docs/operations/external-writes.md](docs/operations/external-writes.md))
 - A scheduler for delayed and recurring work
 - Auth built in
 - A self-host console: data browser, logs, env vars, API keys, SQL readers, and metrics
@@ -105,9 +107,10 @@ flowchart LR
   Vitral -->|re-run query and push| App
 ```
 
-Live queries re-run only when a Vitral mutation commits. A worker or import job that writes
-directly to your tables with raw SQL will not show up for subscribed clients until a later
-mutation. To have those writes appear live, call a mutation over the HTTP API:
+By default, live queries re-run only when a Vitral mutation commits. A worker or import job that
+writes directly to your tables with raw SQL will not show up for subscribed clients until a later
+mutation. To have those writes appear live, call a mutation over the HTTP API. This is the stable
+path:
 
 ```bash
 curl -s https://api.example.com/api/mutation \
@@ -116,6 +119,15 @@ curl -s https://api.example.com/api/mutation \
 ```
 
 The full request form is in [HTTP API](docs/architecture.md#http-api).
+
+Experimental and off by default: set `VITRAL_EXTERNAL_WRITES` to the document tables you name (or
+`*` for every non-reserved table), and rows of `documents` (the table every scene table lives in)
+written outside a mutation (psql, a worker, an import script) also re-run the live queries that read
+those tables. Capture uses triggers in the same Postgres; it is not logical replication. A background
+task then rebuilds `index_entries`, `search_index` and `vectors` from the current rows, so a
+subscriber that reads through an index, a search or a vector can see one stale result before it
+converges. It covers rows of `documents` only, not physical tables you created yourself. See
+[docs/operations/external-writes.md](docs/operations/external-writes.md).
 
 ## Compared to Postgres, Redis and Socket.io
 
@@ -135,6 +147,8 @@ In this repo:
   tenants and access, clients, the WebSocket protocol and the HTTP API
 - [docs/self-host.md](docs/self-host.md): running it locally, deploying it, and the operations
   guides in [docs/operations/](docs/operations)
+- [docs/operations/external-writes.md](docs/operations/external-writes.md): live queries over rows
+  written straight to Postgres (experimental, off by default)
 - [ui/console-core/README.md](ui/console-core/README.md): the self-host console (data browser, logs,
   env vars, API keys, SQL readers, and metrics)
 - [docs/configuration.md](docs/configuration.md): environment variables
