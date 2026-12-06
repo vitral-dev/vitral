@@ -230,7 +230,9 @@ a cron.
 
 ### Writes made directly in Postgres (beta)
 
-Off unless `VITRAL_EXTERNAL_WRITES` names tables. More in
+Off unless `VITRAL_EXTERNAL_WRITES` names tables. Supported only on a Postgres you run yourself,
+with a role that owns the engine's objects (not a limited role); managed Postgres services are not
+supported for now. More in
 [docs/operations/external-writes.md](operations/external-writes.md). Every process on the same
 schema must use the same `VITRAL_EXTERNAL_WRITES` and `VITRAL_EXT_*` settings. With it on, `POST
 /admin/external-write` (admin token) announces writes the triggers did not see; with it off the
