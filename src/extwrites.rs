@@ -21,6 +21,10 @@
 //! The objects live in the engine's own schema and are created by [`ensure`] at boot, only when
 //! the feature is on. When it is off, [`ensure`] removes them if a previous run left them. While
 //! the engine runs, `extwatchdog.rs` checks that they are still there and reinstalls them.
+//!
+//! The capture functions run as their owner, so who owns them, who may call them and who may write
+//! the staging tables matter as much as their text: [`ensure`] refuses to start, and the watchdog
+//! reports, when another role owns or can use them (`ownership_problems`).
 
 use std::collections::BTreeSet;
 
@@ -78,8 +82,9 @@ pub struct Config {
     /// later. 0 delivers every one at once. Delivery only: validation sees them at once.
     pub global_min_secs: u64,
     /// Seconds between checks that the triggers are still installed and enabled, a fingerprint is
-    /// recorded and no other role can create objects in the schema (`extwatchdog.rs`). A
-    /// broken capture is reinstalled by the check that finds it. 0 turns the checks off.
+    /// recorded, no other role can create objects in the schema and the capture objects are owned
+    /// and protected as the install leaves them (`extwatchdog.rs`). A broken capture is
+    /// reinstalled by the check that finds it. 0 turns the checks off.
     pub watchdog_secs: u64,
 }
 
@@ -827,7 +832,7 @@ pub async fn ensure_with(
                     "vitral: external writes are off, but the capture objects are still installed \
                      and this role cannot drop them ({}); starting anyway. Drop the `vitral_ext_*` \
                      triggers and functions as their owner, or fix their ownership",
-                    fail.msg
+                    explain_denied(pool, &schema, fail.msg).await
                 );
                 Ok(())
             }
@@ -849,9 +854,32 @@ pub async fn ensure_with(
              `REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC` (and from the other roles listed)"
         ));
     }
-    install_checked(pool, cfg, &schema, rust_key, false)
-        .await
-        .map(|_| ())
+    install_checked(pool, cfg, &schema, rust_key, false).await?;
+    // After the install, not before: it puts back the revokes and the `SECURITY DEFINER` settings
+    // it owns, so what is left is what it cannot fix. An install that finds the fingerprint it
+    // wants runs no DDL, and so does not look at any of this: a restore by another role, or a grant
+    // made since, is caught here.
+    let facts = owner_facts(pool, &schema).await?;
+    let problems = judge(&schema, &facts);
+    if !problems.is_empty() {
+        return Err(format!(
+            "external writes: the capture objects are not owned or protected as the capture \
+             needs (its functions run as their owner, so no other role may own them, call them \
+             or write its tables); refusing to enable the capture. Run the statements below:{}",
+            problem_list(&problems)
+        ));
+    }
+    // Not a refusal: the capture works, but this role cannot reinstall or repair these.
+    let foreign = foreign_owners(&facts);
+    if !foreign.is_empty() {
+        eprintln!(
+            "vitral: external writes: warning: some capture objects belong to a role this one \
+             cannot act as, so a later install with other settings, an upgrade or a watchdog \
+             repair will fail:{}",
+            problem_list(&foreign)
+        );
+    }
+    Ok(())
 }
 
 /// The install of [`ensure`] after the privilege check: the idempotent install under the advisory
@@ -874,7 +902,13 @@ async fn install_checked(
         rest,
         print,
     };
-    let ran = run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
+    let ran = match run_locked(pool, &job, rust_key).await {
+        Ok(ran) => ran,
+        Err(fail) if fail.code.as_deref() == Some("42501") => {
+            return Err(explain_denied(pool, schema, fail.msg).await);
+        }
+        Err(fail) => return Err(fail.msg),
+    };
     // An unchanged install skips the check above, but the Rust key may have changed since: check
     // again. A mismatch takes the capture out rather than leave it running on mismatched locks; any
     // other error (a pool timeout, a dropped connection, a missing function) fails the start but
@@ -895,7 +929,15 @@ async fn install_checked(
                 fail.msg
             )),
         },
-        Err(JobError::Db(err)) => Err(format!("{err} in: external writes")),
+        Err(JobError::Db(err)) => {
+            let msg = format!("{err} in: external writes");
+            // A function this role may not call (another role owns it): say whose it is.
+            if err.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501") {
+                Err(explain_denied(pool, schema, msg).await)
+            } else {
+                Err(msg)
+            }
+        }
     }
 }
 
@@ -1096,6 +1138,509 @@ async fn create_holders(pool: &PgPool, schema: &str) -> Result<Vec<String>, Stri
     .fetch_one(pool)
     .await
     .map_err(|err| format!("{err} in: external writes"))
+}
+
+/// The `vitral_*` functions the install creates, by name (the ones `REVOKE_SQL` closes to PUBLIC).
+const FUNCTIONS: [&str; 12] = [
+    "vitral_tenant_key",
+    "vitral_ext_slim",
+    "vitral_ext_untrusted",
+    "vitral_ext_coarse",
+    "vitral_ext_allowed",
+    "vitral_ext_stage",
+    "vitral_ext_hint",
+    "vitral_ext_flush",
+    "vitral_ext_capture_ins",
+    "vitral_ext_capture_upd",
+    "vitral_ext_capture_del",
+    "vitral_ext_capture_trunc",
+];
+
+/// The ones of those that are `SECURITY DEFINER` with a pinned `search_path`.
+const DEFINER_FUNCTIONS: [&str; 7] = [
+    "vitral_ext_stage",
+    "vitral_ext_hint",
+    "vitral_ext_flush",
+    "vitral_ext_capture_ins",
+    "vitral_ext_capture_upd",
+    "vitral_ext_capture_del",
+    "vitral_ext_capture_trunc",
+];
+
+/// The one function the operator grants `EXECUTE` on, to the roles that may announce a change.
+const HINT_FUNCTION: &str = "vitral_ext_hint";
+
+/// The tables the install creates. Nobody but their owner may write them.
+const STATE_TABLES: [&str; 4] = [
+    "ext_pending",
+    "ext_mark",
+    "ext_reconcile_state",
+    "ext_reconcile_skipped",
+];
+
+/// The tables the check looks at besides those: `documents` (the capture triggers sit on it) and
+/// `commits` (the flush writes it as the owner).
+const OTHER_CHECKED_TABLES: [&str; 2] = ["documents", "commits"];
+
+/// What a role other than the owner must not hold on those tables: it could write them, or add a
+/// trigger that runs as whoever writes next (the owner, inside the capture functions). `MAINTAIN`
+/// (PostgreSQL 17) allows `LOCK TABLE`. `SELECT` is left alone: reading a staging table changes
+/// nothing.
+const WRITE_PRIVILEGES: [&str; 6] = [
+    "INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER", "MAINTAIN",
+];
+
+/// The privileges that matter on a table (or sequence) of the check. `documents` is written by the
+/// operator's writers, so only `TRIGGER` on it is closed. On a sequence only `UPDATE` is: `setval`
+/// can move it to its maximum, and every write that takes a number from it then fails.
+fn closed_privileges(table: &TableFact) -> &'static [&'static str] {
+    if table.sequence {
+        &["UPDATE"]
+    } else if table.name == "documents" {
+        &["TRIGGER"]
+    } else {
+        &WRITE_PRIVILEGES
+    }
+}
+
+/// A grantee as the catalog has it: a role's name, `None` for `PUBLIC` (so that a role really named
+/// `"PUBLIC"` is not mistaken for it).
+type Grantee = Option<String>;
+
+fn who(grantee: Option<&str>) -> String {
+    grantee.map_or("PUBLIC".to_string(), quote_ident)
+}
+
+/// One `vitral_*` function as the catalog has it.
+#[derive(Debug, serde::Deserialize)]
+struct FunctionFact {
+    name: String,
+    /// `"schema".name(args)`, as an `ALTER FUNCTION` takes it.
+    ident: String,
+    owner: String,
+    definer: bool,
+    /// The `search_path=...` entry of `proconfig`, if there is one.
+    path: Option<String>,
+    /// Who other than the owner may `EXECUTE` it (`PUBLIC` included).
+    execute: Vec<Grantee>,
+}
+
+/// One table of the capture (or `documents`, or `commits`), or a sequence one of them owns, as the
+/// catalog has it.
+#[derive(Debug, serde::Deserialize)]
+struct TableFact {
+    name: String,
+    ident: String,
+    owner: String,
+    /// A sequence (the one of a `bigserial` column), not a table.
+    sequence: bool,
+    /// (grantee, privilege) held on the whole relation by anybody but the owner.
+    grants: Vec<(Grantee, String)>,
+    /// (grantee, privilege, column) of the `INSERT` and `UPDATE` privileges held on single columns
+    /// by anybody but the owner.
+    columns: Vec<(Grantee, String, String)>,
+}
+
+/// What the catalogs say about who owns the capture objects and who may use them.
+#[derive(Debug, serde::Deserialize)]
+struct OwnerFacts {
+    /// `current_user`.
+    me: String,
+    /// Whether this role is a superuser: it can replace any object.
+    superuser: bool,
+    /// The roles trusted with the capture objects, besides this one: the schema's owner and its
+    /// members (see [`create_holders`]). They may own an object and hold privileges on it.
+    trusted: Vec<String>,
+    /// The roles this role is a member of, transitively. This role can act as them.
+    up: Vec<String>,
+    /// Those of them whose members are all trusted: they may own an object, but hold no privilege
+    /// on it (any other member would hold it too).
+    vouched: Vec<String>,
+    /// The members of `pg_write_all_data` (PostgreSQL 14+) that are not superusers: they can write
+    /// every table without a grant.
+    write_all: Vec<String>,
+    /// The `search_path` entry the `SECURITY DEFINER` functions must carry, as Postgres stores it.
+    path: String,
+    functions: Vec<FunctionFact>,
+    tables: Vec<TableFact>,
+}
+
+/// Who owns the capture objects, and who may use them, as one catalog statement sees it (so a
+/// reinstall by another process cannot show half of the old state and half of the new one). Only
+/// the catalogs are read: nothing is locked on `documents`.
+///
+/// Trusted, as in [`create_holders`]: this role and the schema's owner, and the members of the
+/// schema's owner (on PostgreSQL 15+ the owner of `public` is `pg_database_owner`, whose member is
+/// the database owner). Memberships are read from `pg_auth_members`, not with `pg_has_role`, which
+/// answers yes for a superuser about every role.
+///
+/// The roles this role is a member of (`up`) are not trusted with a privilege: every other member
+/// of such a role would hold it too. They may own an object only when each of their members is
+/// trusted (`vouched`).
+const OWNER_FACTS_SQL: &str = r#"
+WITH RECURSIVE
+sch AS (SELECT nspowner FROM pg_namespace WHERE nspname = $1),
+me(oid) AS (SELECT oid FROM pg_roles WHERE rolname = current_user),
+up(oid) AS (
+  SELECT oid FROM me
+  UNION
+  SELECT m.roleid FROM pg_auth_members m JOIN up ON m.member = up.oid),
+base(oid) AS (
+  SELECT nspowner FROM sch
+  UNION
+  SELECT d.datdba FROM pg_database d, sch, pg_roles o
+   WHERE d.datname = current_database() AND o.oid = sch.nspowner
+     AND o.rolname = 'pg_database_owner'),
+down(oid) AS (
+  SELECT oid FROM base
+  UNION
+  SELECT m.member FROM pg_auth_members m JOIN down ON m.roleid = down.oid),
+members(grp, mem) AS (
+  SELECT m.roleid, m.member FROM pg_auth_members m WHERE m.roleid IN (SELECT oid FROM up)
+  UNION
+  SELECT g.grp, m.member FROM members g JOIN pg_auth_members m ON m.roleid = g.mem),
+vouched AS (
+  SELECT u.oid FROM up u
+   WHERE u.oid NOT IN (SELECT oid FROM me)
+     AND NOT EXISTS (SELECT 1 FROM members g
+                      WHERE g.grp = u.oid
+                        AND g.mem NOT IN (SELECT oid FROM down)
+                        AND g.mem NOT IN (SELECT oid FROM me))),
+wad AS (SELECT oid FROM pg_roles WHERE rolname = 'pg_write_all_data')
+SELECT jsonb_build_object(
+  'me', current_user::text,
+  'superuser', (SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
+  'trusted', (SELECT COALESCE(jsonb_agg(DISTINCT r.rolname::text), '[]'::jsonb)
+                FROM down t JOIN pg_roles r ON r.oid = t.oid),
+  'up', (SELECT COALESCE(jsonb_agg(DISTINCT r.rolname::text), '[]'::jsonb)
+           FROM up t JOIN pg_roles r ON r.oid = t.oid),
+  'vouched', (SELECT COALESCE(jsonb_agg(DISTINCT r.rolname::text), '[]'::jsonb)
+                FROM vouched t JOIN pg_roles r ON r.oid = t.oid),
+  'write_all', (SELECT COALESCE(jsonb_agg(DISTINCT r.rolname::text), '[]'::jsonb)
+                  FROM pg_auth_members m JOIN wad ON m.roleid = wad.oid
+                  JOIN pg_roles r ON r.oid = m.member WHERE NOT r.rolsuper),
+  'path', 'search_path=pg_catalog, ' || quote_ident($1) || ', pg_temp',
+  'functions', (
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        'name', p.proname::text,
+        'ident', '"' || replace(n.nspname, '"', '""') || '".' || p.proname || '('
+                 || oidvectortypes(p.proargtypes) || ')',
+        'owner', pg_get_userbyid(p.proowner)::text,
+        'definer', p.prosecdef,
+        'path', (SELECT c FROM unnest(p.proconfig) c WHERE starts_with(c, 'search_path=') LIMIT 1),
+        'execute', (SELECT COALESCE(jsonb_agg(DISTINCT CASE WHEN a.grantee = 0 THEN NULL
+                                    ELSE pg_get_userbyid(a.grantee)::text END), '[]'::jsonb)
+                      FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+                     WHERE a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner)
+      ) ORDER BY p.proname, p.oid), '[]'::jsonb)
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = $1 AND p.proname = ANY($2)),
+  'tables', (
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        'name', c.relname::text,
+        'ident', '"' || replace(n.nspname, '"', '""') || '".' || c.relname,
+        'owner', pg_get_userbyid(c.relowner)::text,
+        'sequence', c.relkind = 'S',
+        'grants', (SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                           CASE WHEN a.grantee = 0 THEN NULL
+                                ELSE pg_get_userbyid(a.grantee)::text END, a.privilege_type)),
+                           '[]'::jsonb)
+                     FROM aclexplode(COALESCE(c.relacl,
+                            acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char",
+                                       c.relowner))) a
+                    WHERE a.grantee <> c.relowner AND a.privilege_type = ANY($3)),
+        'columns', (SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                           CASE WHEN a.grantee = 0 THEN NULL
+                                ELSE pg_get_userbyid(a.grantee)::text END, a.privilege_type,
+                           att.attname::text) ORDER BY att.attnum, a.privilege_type), '[]'::jsonb)
+                      FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
+                     WHERE att.attrelid = c.oid AND att.attnum > 0 AND NOT att.attisdropped
+                       AND att.attacl IS NOT NULL AND a.grantee <> c.relowner
+                       AND a.privilege_type IN ('INSERT', 'UPDATE'))
+      ) ORDER BY c.relname), '[]'::jsonb)
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = $1
+       AND ((c.relkind IN ('r', 'p') AND c.relname = ANY($4))
+         OR (c.relkind = 'S' AND EXISTS (
+               SELECT 1 FROM pg_depend d JOIN pg_class t ON t.oid = d.refobjid
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                  AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+                  AND t.relnamespace = c.relnamespace AND t.relname = ANY($4)))))
+)::text
+"#;
+
+/// Spaces do not matter in a `search_path` entry (`a, b` and `a,b` are the same setting).
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// What is wrong with the ownership and privileges of the capture objects in `facts`, one line
+/// each, with the statement that fixes it. Empty: they are as the install leaves them.
+///
+/// - Every capture function, the staging tables, `documents` (the triggers on it belong to its
+///   owner) and `commits` (the flush writes it as the owner) belong to a trusted role, or to a role
+///   this one is a member of whose members are all trusted. A missing object is not this check's
+///   business: the triggers and the fingerprint tell if the install is incomplete.
+/// - Nobody but the owner and the trusted roles may `EXECUTE` a capture function, except the roles
+///   the operator granted `vitral_ext_hint` to; nobody but them may write a staging table or
+///   `commits` (on the whole table or on a column), hold `TRIGGER` on those or on `documents`, or
+///   `UPDATE` a sequence of those tables. A role this one is a member of is not trusted with a
+///   privilege: its other members would hold it too.
+/// - No other role is a member of `pg_write_all_data`.
+/// - The functions that run as their owner are still `SECURITY DEFINER` with the pinned
+///   `search_path`.
+fn judge(schema: &str, facts: &OwnerFacts) -> Vec<String> {
+    let trusted = |role: &str| role == facts.me || facts.trusted.iter().any(|t| t == role);
+    let may_own = |role: &str| trusted(role) || facts.vouched.iter().any(|t| t == role);
+    let holds = |grantee: &Grantee| !grantee.as_deref().is_some_and(trusted);
+    let me = quote_ident(&facts.me);
+    let mut out = Vec::new();
+    for t in &facts.tables {
+        if !t.sequence && !may_own(&t.owner) {
+            let why = match t.name.as_str() {
+                "documents" => "the capture triggers on it belong to its owner",
+                "commits" => "the capture writes it as its owner",
+                _ => "only its owner can change it",
+            };
+            out.push(format!(
+                "table {} is owned by {}, not by this role ({me}); {why}. Run as {} or a superuser: \
+                 ALTER TABLE {} OWNER TO {me}",
+                t.ident,
+                quote_ident(&t.owner),
+                quote_ident(&t.owner),
+                t.ident
+            ));
+        }
+        let closed = closed_privileges(t);
+        let (kind, why) = match t.name.as_str() {
+            _ if t.sequence => (
+                "sequence",
+                "setval on it can stop every write that takes a number from it",
+            ),
+            "documents" => (
+                "table",
+                "a trigger it adds runs as whoever writes next, the capture's owner included",
+            ),
+            "commits" => ("table", "which only the engine and the capture may write"),
+            _ => ("table", "which only the capture may write"),
+        };
+        let mut grantees: Vec<Option<&str>> = t
+            .grants
+            .iter()
+            .filter(|(g, p)| holds(g) && closed.contains(&p.as_str()))
+            .map(|(g, _)| g.as_deref())
+            .collect();
+        grantees.sort_unstable();
+        grantees.dedup();
+        for grantee in grantees {
+            let list = closed
+                .iter()
+                .copied()
+                .filter(|p| t.grants.iter().any(|(g, q)| g.as_deref() == grantee && q == p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let who = who(grantee);
+            out.push(format!(
+                "{who} has {list} on {kind} {}, {why}. Run: REVOKE {list} ON {} {} FROM {who}",
+                t.ident,
+                kind.to_uppercase(),
+                t.ident
+            ));
+        }
+        // A privilege on single columns is a write all the same, and a `REVOKE` on the table
+        // leaves it.
+        let mut keys: Vec<(Option<&str>, &str)> = t
+            .columns
+            .iter()
+            .filter(|(g, p, _)| holds(g) && closed.contains(&p.as_str()))
+            .map(|(g, p, _)| (g.as_deref(), p.as_str()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for (grantee, privilege) in keys {
+            let columns = t
+                .columns
+                .iter()
+                .filter(|(g, p, _)| g.as_deref() == grantee && p == privilege)
+                .map(|(_, _, c)| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let who = who(grantee);
+            out.push(format!(
+                "{who} has {privilege} ({columns}) on table {}, {why}. Run: \
+                 REVOKE {privilege} ({columns}) ON TABLE {} FROM {who}",
+                t.ident, t.ident
+            ));
+        }
+    }
+    let want_path = squash(&facts.path);
+    for f in &facts.functions {
+        if !may_own(&f.owner) {
+            out.push(format!(
+                "function {} is owned by {}, not by this role ({me}); it runs as its owner and \
+                 only its owner can replace it. Run as {} or a superuser: \
+                 ALTER FUNCTION {} OWNER TO {me}",
+                f.ident,
+                quote_ident(&f.owner),
+                quote_ident(&f.owner),
+                f.ident
+            ));
+        }
+        let mut callers: Vec<Option<&str>> = f
+            .execute
+            .iter()
+            // The operator grants the hint function to the roles that may announce; PUBLIC never.
+            .filter(|g| holds(g) && !(f.name == HINT_FUNCTION && g.is_some()))
+            .map(|g| g.as_deref())
+            .collect();
+        callers.sort_unstable();
+        callers.dedup();
+        for grantee in callers {
+            let who = who(grantee);
+            out.push(format!(
+                "{who} can EXECUTE function {}, which runs as its owner. Run: \
+                 REVOKE EXECUTE ON FUNCTION {} FROM {who}",
+                f.ident, f.ident
+            ));
+        }
+        if DEFINER_FUNCTIONS.contains(&f.name.as_str()) {
+            let path_ok = f.path.as_deref().is_some_and(|p| squash(p) == want_path);
+            if !f.definer || !path_ok {
+                let now = format!(
+                    "{}, {}",
+                    if f.definer { "SECURITY DEFINER" } else { "SECURITY INVOKER" },
+                    f.path.as_deref().map_or("no search_path set".to_string(), |p| p.replace('=', " = "))
+                );
+                out.push(format!(
+                    "function {} must be SECURITY DEFINER with its search_path pinned, but it is {now}. \
+                     Run: ALTER FUNCTION {} SECURITY DEFINER SET search_path = pg_catalog, {}, pg_temp",
+                    f.ident,
+                    f.ident,
+                    quote_ident(schema)
+                ));
+            }
+        }
+    }
+    for member in facts.write_all.iter().filter(|m| !trusted(m)) {
+        let member = quote_ident(member);
+        out.push(format!(
+            "{member} is a member of pg_write_all_data, which lets it write every table, the \
+             capture's included. Run: REVOKE pg_write_all_data FROM {member}"
+        ));
+    }
+    out
+}
+
+/// The objects whose owner [`judge`] accepts but is not this role or a role it is a member of: the
+/// schema's owner, the database owner, a member of one. This role cannot replace them, so an
+/// install with other settings, an upgrade or a watchdog repair fails with 42501 when it has to.
+/// A superuser can replace anything, so it has none.
+fn foreign_owners(facts: &OwnerFacts) -> Vec<String> {
+    if facts.superuser {
+        return Vec::new();
+    }
+    let mine = |role: &str| role == facts.me || facts.up.iter().any(|r| r == role);
+    // The ones `judge` reports already are left out.
+    let accepted = |role: &str| {
+        role == facts.me
+            || facts.trusted.iter().any(|r| r == role)
+            || facts.vouched.iter().any(|r| r == role)
+    };
+    let me = quote_ident(&facts.me);
+    let line = |kind: &str, ident: &str, owner: &str| {
+        format!(
+            "{kind} {ident} is owned by {}, a role this one ({me}) is not a member of, so this role \
+             cannot replace it: an install with other settings, an upgrade or a repair fails with \
+             `must be owner` until it can. Run as {} or a superuser: ALTER {} {ident} OWNER TO {me}",
+            quote_ident(owner),
+            quote_ident(owner),
+            kind.to_uppercase()
+        )
+    };
+    let functions = facts
+        .functions
+        .iter()
+        .filter(|f| !mine(&f.owner) && accepted(&f.owner))
+        .map(|f| line("function", &f.ident, &f.owner));
+    let tables = facts
+        .tables
+        .iter()
+        .filter(|t| !t.sequence && !mine(&t.owner) && accepted(&t.owner))
+        .map(|t| line("table", &t.ident, &t.owner));
+    functions.chain(tables).collect()
+}
+
+/// What the catalogs say about the capture objects of `schema` (see [`OWNER_FACTS_SQL`]).
+async fn owner_facts(pool: &PgPool, schema: &str) -> Result<OwnerFacts, String> {
+    let json: String = sqlx::query_scalar(OWNER_FACTS_SQL)
+        .bind(schema.to_string())
+        .bind(FUNCTIONS.map(String::from).to_vec())
+        .bind(WRITE_PRIVILEGES.map(String::from).to_vec())
+        .bind(
+            STATE_TABLES
+                .iter()
+                .chain(OTHER_CHECKED_TABLES.iter())
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    serde_json::from_str(&json)
+        .map_err(|err| format!("{err} in: external writes (ownership check)"))
+}
+
+/// Who owns the capture objects in `schema` and who may use them: what is wrong with it, one line
+/// each, with the statement that fixes it (see `judge`). Catalog reads only.
+async fn capture_ownership(pool: &PgPool, schema: &str) -> Result<Vec<String>, String> {
+    Ok(judge(schema, &owner_facts(pool, schema).await?))
+}
+
+/// [`capture_ownership`] for the schema of `pool`: the check the watchdog repeats.
+pub async fn ownership_problems(pool: &PgPool) -> Result<Vec<String>, String> {
+    let schema = current_schema(pool).await?;
+    capture_ownership(pool, &schema).await
+}
+
+/// The problems as a list under a heading, one per line.
+pub fn problem_list(problems: &[String]) -> String {
+    problems
+        .iter()
+        .map(|p| format!("\n  - {p}"))
+        .collect::<String>()
+}
+
+/// An install, a repair or a removal that Postgres refused with 42501 (`must be owner of
+/// function ...`, `permission denied for schema ...`): says who owns what, which Postgres does not.
+/// It lists every object this role does not own and cannot act as the owner of, besides the
+/// problems the start-up check refuses.
+async fn explain_denied(pool: &PgPool, schema: &str, msg: String) -> String {
+    let schema_hint = if msg.contains("permission denied for schema") {
+        format!(
+            ". The engine's role needs `USAGE` and `CREATE` on the schema (`GRANT USAGE, CREATE ON \
+             SCHEMA {} TO <role>`)",
+            quote_ident(schema)
+        )
+    } else {
+        String::new()
+    };
+    if let Ok(facts) = owner_facts(pool, schema).await {
+        let mut found = judge(schema, &facts);
+        found.extend(foreign_owners(&facts));
+        if !found.is_empty() {
+            return format!(
+                "{msg}{schema_hint}. This role can only change the capture objects it owns; \
+                 found:{}",
+                problem_list(&found)
+            );
+        }
+    }
+    format!(
+        "{msg}{schema_hint}. This role can only change the capture objects it owns: check who owns \
+         the `vitral_*` functions and the tables `documents`, `ext_pending`, `ext_mark`, \
+         `ext_reconcile_state` and `ext_reconcile_skipped` (`\\df+`, `\\dt+`), and \
+         `ALTER ... OWNER TO` this role for the ones that belong to another"
+    )
 }
 
 async fn installed_triggers(pool: &PgPool, schema: &str) -> Result<i64, String> {
@@ -1390,6 +1935,331 @@ mod tests {
         assert_eq!(glob_regex("a.b-*").as_deref(), Some("^a[.]b[-].*$"));
         assert!(regex_like("^a[.]b[-].*$", "a.b-xyz"));
         assert!(!regex_like("^a[.]b[-].*$", "aXb-xyz"));
+    }
+
+    /// The lists the ownership check goes by say what the install does.
+    #[test]
+    fn the_checked_functions_are_the_ones_the_install_creates() {
+        let sql = install_sql("s1", &Config::parse("orders").unwrap());
+        for name in FUNCTIONS {
+            let at = sql
+                .find(&format!("function {name}("))
+                .unwrap_or_else(|| panic!("{name} is not created"));
+            let header = &sql[at..at + sql[at..].find("as $fn$").unwrap()];
+            assert_eq!(
+                header.contains("security definer"),
+                DEFINER_FUNCTIONS.contains(&name),
+                "{name}: {header}"
+            );
+            assert!(
+                header.contains("security definer") == header.contains("set search_path = pg_catalog, \"s1\", pg_temp"),
+                "{name} pins its search_path as the check expects: {header}"
+            );
+            assert!(sql.contains(&format!("revoke execute on function \"s1\".{name}(")), "{name}");
+        }
+        assert_eq!(sql.matches("revoke execute on function").count(), FUNCTIONS.len());
+        assert!(DEFINER_FUNCTIONS.contains(&HINT_FUNCTION));
+        for table in STATE_TABLES {
+            assert!(sql.contains(&format!("table if not exists {table} (")), "{table}");
+        }
+    }
+
+    fn function(name: &str, owner: &str) -> FunctionFact {
+        let definer = DEFINER_FUNCTIONS.contains(&name);
+        FunctionFact {
+            name: name.into(),
+            ident: format!("\"s\".{name}()"),
+            owner: owner.into(),
+            definer,
+            path: definer.then(|| "search_path=pg_catalog, s, pg_temp".to_string()),
+            execute: Vec::new(),
+        }
+    }
+
+    fn table(name: &str, owner: &str) -> TableFact {
+        TableFact {
+            name: name.into(),
+            ident: format!("\"s\".{name}"),
+            owner: owner.into(),
+            sequence: false,
+            grants: Vec::new(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// A role as a grantee; `PUBLIC` is `None`.
+    fn role(name: &str) -> Grantee {
+        Some(name.into())
+    }
+
+    /// The install as the engine role `eng` leaves it, in a schema owned by `boss`. The tables are
+    /// the four staging tables (0 to 3), `documents` (4), `commits` (5) and the sequence of
+    /// `ext_pending` (6).
+    fn healthy() -> OwnerFacts {
+        let mut tables: Vec<TableFact> = STATE_TABLES
+            .iter()
+            .chain(OTHER_CHECKED_TABLES.iter())
+            .map(|t| table(t, "eng"))
+            .collect();
+        tables.push(TableFact {
+            sequence: true,
+            ..table("ext_pending_seq_seq", "eng")
+        });
+        OwnerFacts {
+            me: "eng".into(),
+            superuser: false,
+            trusted: vec!["boss".into()],
+            up: vec!["eng".into(), "group".into()],
+            vouched: Vec::new(),
+            write_all: Vec::new(),
+            path: "search_path=pg_catalog, s, pg_temp".into(),
+            functions: FUNCTIONS.iter().map(|f| function(f, "eng")).collect(),
+            tables,
+        }
+    }
+
+    #[test]
+    fn a_healthy_install_has_no_problems() {
+        assert_eq!(judge("s", &healthy()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_owner_may_be_a_trusted_role_and_no_other() {
+        let mut facts = healthy();
+        // The schema's owner (or a member of it), or a role this one is a member of whose members
+        // are all trusted.
+        facts.functions[0].owner = "boss".into();
+        facts.tables[0].owner = "boss".into();
+        facts.functions[2].owner = "group".into();
+        // Another member of `group` is not trusted: it can act as the owner.
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("is owned by \"group\""), "{found:?}");
+        facts.vouched = vec!["group".into()];
+        assert!(judge("s", &facts).is_empty());
+        facts.functions[2].owner = "eng".into();
+        facts.functions[1].owner = "restorer".into();
+        facts.tables[4].owner = "restorer".into();
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].contains("table \"s\".documents is owned by \"restorer\"")
+                && found[0].contains("ALTER TABLE \"s\".documents OWNER TO \"eng\""),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].contains("function \"s\".vitral_ext_slim() is owned by \"restorer\"")
+                && found[1].contains("ALTER FUNCTION \"s\".vitral_ext_slim() OWNER TO \"eng\""),
+            "{}",
+            found[1]
+        );
+    }
+
+    #[test]
+    fn execute_is_open_to_nobody_but_the_roles_granted_the_hint_function() {
+        let mut facts = healthy();
+        let at = |name: &str, facts: &mut OwnerFacts| {
+            facts.functions.iter().position(|f| f.name == name).unwrap()
+        };
+        // A role the operator granted the hint function to.
+        let hint = at(HINT_FUNCTION, &mut facts);
+        facts.functions[hint].execute = vec![role("loader"), role("other_loader")];
+        assert!(judge("s", &facts).is_empty());
+        // The same grant on any other function, and PUBLIC on the hint function, are not. Nor is
+        // a grant to a role this one is a member of: its other members would hold it too.
+        let stage = at("vitral_ext_stage", &mut facts);
+        let flush = at("vitral_ext_flush", &mut facts);
+        facts.functions[stage].execute = vec![role("loader")];
+        facts.functions[flush].execute = vec![role("group")];
+        facts.functions[hint].execute = vec![None];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(
+            found.iter().any(|p| p.starts_with("\"group\" can EXECUTE function \"s\".vitral_ext_flush()")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|p| p.contains("\"loader\" can EXECUTE function \"s\".vitral_ext_stage()")
+                && p.contains("REVOKE EXECUTE ON FUNCTION \"s\".vitral_ext_stage() FROM \"loader\"")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|p| p.starts_with("PUBLIC can EXECUTE function \"s\".vitral_ext_hint()")
+                && p.contains("FROM PUBLIC")),
+            "{found:?}"
+        );
+        // A trusted role may hold it (the schema's owner, say).
+        facts.functions[stage].execute = vec![role("boss")];
+        facts.functions[flush].execute = Vec::new();
+        facts.functions[hint].execute = Vec::new();
+        assert!(judge("s", &facts).is_empty());
+        // A role really named PUBLIC is a role: it may hold the hint grant, and is named as itself.
+        facts.functions[hint].execute = vec![role("PUBLIC")];
+        assert!(judge("s", &facts).is_empty());
+        facts.functions[stage].execute = vec![role("PUBLIC")];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("\"PUBLIC\" can EXECUTE") && found[0].contains("FROM \"PUBLIC\""), "{found:?}");
+    }
+
+    #[test]
+    fn a_role_that_can_write_a_staging_table_is_reported() {
+        let mut facts = healthy();
+        facts.tables[0].grants = vec![
+            (role("writer"), "INSERT".into()),
+            (role("writer"), "TRIGGER".into()),
+            (None, "TRUNCATE".into()),
+            (role("boss"), "DELETE".into()),
+            // A member of this role's group would hold it too.
+            (role("group"), "UPDATE".into()),
+        ];
+        // `documents` is written by the writers on purpose: only `TRIGGER` on it is closed.
+        facts.tables[4].grants = vec![(role("writer"), "INSERT".into())];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(
+            found[0].starts_with("PUBLIC has TRUNCATE on table \"s\".ext_pending")
+                && found[0].contains("REVOKE TRUNCATE ON TABLE \"s\".ext_pending FROM PUBLIC"),
+            "{}",
+            found[0]
+        );
+        assert!(found[1].starts_with("\"group\" has UPDATE on table \"s\".ext_pending"), "{}", found[1]);
+        assert!(
+            found[2].contains("\"writer\" has INSERT, TRIGGER on table \"s\".ext_pending")
+                && found[2].contains("REVOKE INSERT, TRIGGER ON TABLE \"s\".ext_pending FROM \"writer\""),
+            "{}",
+            found[2]
+        );
+    }
+
+    #[test]
+    fn a_trigger_on_documents_and_any_write_on_commits_are_reported() {
+        let mut facts = healthy();
+        // The writers' DML on `documents` is fine; a trigger on it runs as whoever writes next.
+        facts.tables[4].grants = vec![
+            (role("writer"), "INSERT".into()),
+            (role("writer"), "UPDATE".into()),
+            (role("writer"), "TRIGGER".into()),
+        ];
+        facts.tables[4].columns = vec![(role("writer"), "UPDATE".into(), "data".into())];
+        facts.tables[5].grants = vec![(role("writer"), "INSERT".into()), (None, "MAINTAIN".into())];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(
+            found[0].starts_with("\"writer\" has TRIGGER on table \"s\".documents")
+                && found[0].contains("REVOKE TRIGGER ON TABLE \"s\".documents FROM \"writer\""),
+            "{}",
+            found[0]
+        );
+        assert!(found[1].starts_with("PUBLIC has MAINTAIN on table \"s\".commits"), "{}", found[1]);
+        assert!(found[2].starts_with("\"writer\" has INSERT on table \"s\".commits"), "{}", found[2]);
+    }
+
+    #[test]
+    fn a_privilege_on_single_columns_is_reported_with_the_revoke_that_removes_it() {
+        let mut facts = healthy();
+        facts.tables[0].columns = vec![
+            (role("writer"), "INSERT".into(), "changes".into()),
+            (role("writer"), "INSERT".into(), "tenants".into()),
+            (role("writer"), "UPDATE".into(), "wide".into()),
+            (role("boss"), "UPDATE".into(), "wide".into()),
+        ];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].contains("\"writer\" has INSERT (\"changes\", \"tenants\") on table \"s\".ext_pending")
+                && found[0].contains("REVOKE INSERT (\"changes\", \"tenants\") ON TABLE \"s\".ext_pending FROM \"writer\""),
+            "{}",
+            found[0]
+        );
+        assert!(found[1].contains("REVOKE UPDATE (\"wide\") ON TABLE \"s\".ext_pending FROM \"writer\""), "{}", found[1]);
+    }
+
+    #[test]
+    fn update_on_the_sequence_of_a_staging_table_is_reported_and_usage_is_not() {
+        let mut facts = healthy();
+        facts.tables[6].grants = vec![
+            (role("writer"), "UPDATE".into()),
+            (role("reader"), "SELECT".into()),
+            (role("boss"), "UPDATE".into()),
+        ];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("\"writer\" has UPDATE on sequence \"s\".ext_pending_seq_seq")
+                && found[0].contains("REVOKE UPDATE ON SEQUENCE \"s\".ext_pending_seq_seq FROM \"writer\""),
+            "{}",
+            found[0]
+        );
+        // The owner of a sequence follows its table: it is not looked at.
+        facts.tables[6].grants.clear();
+        facts.tables[6].owner = "stranger".into();
+        assert!(judge("s", &facts).is_empty());
+    }
+
+    #[test]
+    fn a_member_of_pg_write_all_data_is_reported_unless_trusted() {
+        let mut facts = healthy();
+        facts.write_all = vec!["analyst".into(), "boss".into(), "eng".into()];
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("\"analyst\" is a member of pg_write_all_data")
+                && found[0].contains("REVOKE pg_write_all_data FROM \"analyst\""),
+            "{}",
+            found[0]
+        );
+    }
+
+    #[test]
+    fn an_owner_this_role_cannot_act_as_is_listed_but_a_superuser_has_none() {
+        let mut facts = healthy();
+        assert!(foreign_owners(&facts).is_empty());
+        // Accepted by `judge` (the schema's owner), but this role cannot replace it.
+        facts.functions[0].owner = "boss".into();
+        facts.tables[5].owner = "boss".into();
+        // A role this one is a member of: it can.
+        facts.vouched = vec!["group".into()];
+        facts.functions[1].owner = "group".into();
+        assert!(judge("s", &facts).is_empty());
+        let found = foreign_owners(&facts);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with("function \"s\".vitral_tenant_key() is owned by \"boss\"")
+                && found[0].contains("ALTER FUNCTION \"s\".vitral_tenant_key() OWNER TO \"eng\""),
+            "{}",
+            found[0]
+        );
+        assert!(found[1].starts_with("table \"s\".commits is owned by \"boss\""), "{}", found[1]);
+        // A stranger's is `judge`'s, not listed twice.
+        facts.functions[2].owner = "stranger".into();
+        assert_eq!(foreign_owners(&facts).len(), 2);
+        facts.superuser = true;
+        assert!(foreign_owners(&facts).is_empty());
+    }
+
+    #[test]
+    fn a_function_that_stopped_being_security_definer_or_lost_its_search_path_is_reported() {
+        let mut facts = healthy();
+        let flush = facts.functions.iter().position(|f| f.name == "vitral_ext_flush").unwrap();
+        facts.functions[flush].definer = false;
+        let stage = facts.functions.iter().position(|f| f.name == "vitral_ext_stage").unwrap();
+        facts.functions[stage].path = Some("search_path=public, pg_catalog".into());
+        let hint = facts.functions.iter().position(|f| f.name == HINT_FUNCTION).unwrap();
+        facts.functions[hint].path = None;
+        // Spacing does not matter; a helper (which is not `SECURITY DEFINER`) is left alone.
+        let capture = facts.functions.iter().position(|f| f.name == "vitral_ext_capture_ins").unwrap();
+        facts.functions[capture].path = Some("search_path=pg_catalog,s,pg_temp".into());
+        let slim = facts.functions.iter().position(|f| f.name == "vitral_ext_slim").unwrap();
+        facts.functions[slim].path = Some("search_path=public".into());
+        let found = judge("s", &facts);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|p| p.contains(
+            "ALTER FUNCTION") && p.contains("SECURITY DEFINER SET search_path = pg_catalog, \"s\", pg_temp")));
+        assert!(found.iter().any(|p| p.contains("vitral_ext_flush") && p.contains("SECURITY INVOKER")));
+        assert!(found.iter().any(|p| p.contains("vitral_ext_stage") && p.contains("search_path = public, pg_catalog")));
+        assert!(found.iter().any(|p| p.contains("vitral_ext_hint") && p.contains("no search_path set")));
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 55;
+const N_COUNTERS: usize = 56;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -363,9 +363,12 @@ pub enum Counter {
     /// A gauge, not a count: roles that can create objects in the engine's schema as of the last
     /// round (see `docs/operations/external-writes.md`). `reset()` leaves it alone.
     ExtSchemaCreateExposed = 54,
+    /// A gauge too: problems with who owns the capture objects and who may use them, as of the last
+    /// watchdog round (`ownership_problems` in `extwrites.rs`). `reset()` leaves it alone.
+    ExtOwnerProblems = 55,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtSchemaCreateExposed as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtOwnerProblems as usize == N_COUNTERS - 1);
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
     "mutation_retries",
@@ -422,13 +425,14 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_watchdog_check_errors",
     "ext_watchdog_disagreements",
     "ext_schema_create_exposed",
+    "ext_owner_problems",
 ];
 
 pub fn bump(counter: Counter, n: u64) {
     COUNTERS[counter as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Sets a counter that is a gauge (`ExtSchemaCreateExposed`).
+/// Sets a counter that is a gauge (`ExtSchemaCreateExposed`, `ExtOwnerProblems`).
 pub fn set(counter: Counter, n: u64) {
     COUNTERS[counter as usize].store(n, Ordering::Relaxed);
 }
@@ -538,10 +542,10 @@ pub fn reset() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    // The exposure gauge is only rewritten by the next watchdog round: zeroing it would resolve
-    // `ext_schema_exposed` for a whole interval while the grant is still there.
+    // The gauges are only rewritten by the next watchdog round: zeroing one would resolve
+    // `ext_schema_exposed` (or `ext_owner_problems`) for a whole interval while the cause is still there.
     for (i, c) in COUNTERS.iter().enumerate() {
-        if i != Counter::ExtSchemaCreateExposed as usize {
+        if i != Counter::ExtSchemaCreateExposed as usize && i != Counter::ExtOwnerProblems as usize {
             c.store(0, Ordering::Relaxed);
         }
     }

@@ -1,7 +1,8 @@
 //! The watchdog of the external-writes capture (`src/extwatchdog.rs`): while the engine runs it
 //! finds a trigger that was disabled or dropped, reinstalls the capture and announces the change,
-//! leaves alone a fingerprint that another process installed, and reports a role that can `CREATE`
-//! in the engine's schema. Its counters and the exposure gauge are process-wide, so this file is
+//! leaves alone a fingerprint that another process installed, reports a role that can `CREATE`
+//! in the engine's schema, and reports (without repairing) capture objects that another role owns
+//! or may call or write. Its counters and the two gauges are process-wide, so this file is
 //! its own binary and its tests take one lock.
 //! Each test starts its own engine in its own schema with an explicit configuration.
 use std::sync::atomic::Ordering;
@@ -587,5 +588,189 @@ async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_on
     wait_count(pool, orders, 1).await;
     wait_count(pool, items, 0).await;
     assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
+    server.shutdown().await;
+}
+
+/// Waits for `n` more rounds, so a reading taken after it is of a state the watchdog has looked at.
+async fn rounds(n: u64) {
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |c| c >= checks + n);
+}
+
+#[tokio::test]
+async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled_or_stopped() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    subscribe_orders(&c, "s").await;
+    let mut psql = raw(&server).await;
+    let role = format!("\"ext_wo_{}\"", server.schema());
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a normal install has nothing to report");
+
+    let _cleanup = RoleGuard(role.clone());
+    run(
+        &mut psql,
+        &format!("CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"),
+    )
+    .await;
+    // The operator's grant of the hint function is not a problem, and `SELECT` on a staging table
+    // is not either.
+    run(
+        &mut psql,
+        &format!(
+            "GRANT USAGE ON SCHEMA \"{}\" TO {role}; \
+             GRANT EXECUTE ON FUNCTION vitral_ext_hint(text, text, text[], boolean) TO {role}; \
+             GRANT SELECT ON ext_pending TO {role}",
+            server.schema()
+        ),
+    )
+    .await;
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0);
+
+    // Another role owns a function, may write a staging table, and PUBLIC may call another.
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_coarse(text, text) OWNER TO {role}; \
+             GRANT INSERT ON ext_pending TO {role}; \
+             GRANT EXECUTE ON FUNCTION vitral_ext_stage(jsonb, text[], boolean, text) TO PUBLIC"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    rounds(2).await;
+
+    // Reported only: no reinstall (it could not change an owner), no failure, no announcement; the
+    // engine keeps serving and the capture still works.
+    assert_eq!(counter(Counter::ExtOwnerProblems), 3);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    assert_eq!(hint_commits(pool).await, 0);
+    assert_eq!(enabled_triggers(pool).await, 5);
+    let owner: String = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(proowner)::text FROM pg_proc WHERE proname = 'vitral_ext_coarse' \
+         AND pronamespace = current_schema()::regnamespace",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, role.trim_matches('"'), "the owner was not changed back");
+    run(&mut psql, &doc_sql("o1")).await;
+    wait_ids(&c, "s", &["o1"]).await;
+
+    // Fixed by the statements the log names: the gauge goes back to 0.
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_coarse(text, text) OWNER TO CURRENT_USER; \
+             REVOKE INSERT ON ext_pending FROM {role}; \
+             REVOKE EXECUTE ON FUNCTION vitral_ext_stage(jsonb, text[], boolean, text) FROM PUBLIC"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_reported_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    let schema = server.schema().to_string();
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0);
+
+    // No raw write is made while these are changed: the capture is not exercised in this state.
+    run(
+        &mut psql,
+        "ALTER FUNCTION vitral_ext_flush() SECURITY INVOKER; \
+         ALTER FUNCTION vitral_ext_capture_ins() SET search_path = public",
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs, "not reinstalled");
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    assert_eq!(enabled_triggers(pool).await, 5);
+
+    run(
+        &mut psql,
+        &format!(
+            "ALTER FUNCTION vitral_ext_flush() SECURITY DEFINER; \
+             ALTER FUNCTION vitral_ext_capture_ins() SET search_path = pg_catalog, \"{schema}\", pg_temp"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    server.shutdown().await;
+}
+
+/// A privilege on single columns of a staging table, and membership of `pg_write_all_data`
+/// (cluster-wide, which is why this is the file that runs one test at a time), are reported like
+/// any other write: counted, not repaired. A writer's column privileges on `documents` are not.
+#[tokio::test]
+async fn column_privileges_and_pg_write_all_data_are_counted() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let mut psql = raw(&server).await;
+    let role = format!("\"ext_wc_{}\"", server.schema());
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+    let _cleanup = RoleGuard(role.clone());
+    run(
+        &mut psql,
+        &format!(
+            "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; \
+             GRANT USAGE ON SCHEMA \"{}\" TO {role}; \
+             GRANT INSERT (data), UPDATE (data) ON documents TO {role}",
+            server.schema()
+        ),
+    )
+    .await;
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a writer's columns on documents are its own");
+
+    run(
+        &mut psql,
+        &format!(
+            "GRANT INSERT (changes) ON ext_pending TO {role}; \
+             GRANT UPDATE (cursor) ON ext_reconcile_state TO {role}; \
+             GRANT pg_write_all_data TO {role}"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 3);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+
+    run(
+        &mut psql,
+        &format!(
+            "REVOKE INSERT (changes) ON ext_pending FROM {role}; \
+             REVOKE UPDATE (cursor) ON ext_reconcile_state FROM {role}; \
+             REVOKE pg_write_all_data FROM {role}"
+        ),
+    )
+    .await;
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
     server.shutdown().await;
 }

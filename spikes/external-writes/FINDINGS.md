@@ -92,6 +92,15 @@ holds only these notes: the code is in the engine.
   removes the objects.
 - Disabling with a login role that does not own `documents`: the drop fails with `42501`, the engine
   logs and continues, the objects remain; the owner can still remove them.
+- Ownership check: a healthy install passes (every test that starts the capture runs it); a
+  function, staging table or `documents` owned by another role refuses the start with the object,
+  its owner and the `ALTER ... OWNER TO`, also with a matching fingerprint; an extra `EXECUTE`
+  (PUBLIC or a role) or write privilege is named with its `REVOKE`; the grant of `vitral_ext_hint`
+  to a role passes and survives a reinstall; a `SECURITY INVOKER` function or another
+  `search_path` is named; the schema's owner, its members, a role the engine belongs to and a
+  schema owned by `pg_database_owner` pass; an install denied by a foreign owner says who owns
+  what (`must be owner of function ...`, SQLSTATE `42501`); the watchdog counts the problems in
+  `ext_owner_problems` and neither reinstalls nor stops.
 - `vitral_tenant_key` equals `mutate::tenant_key` on 800+ strings (multi-byte, 64+ bytes, keys of
   both signs). SQL-built `changed` decodes with `db::changes_from` and equals `anno::slim` on the
   test document.
@@ -200,13 +209,18 @@ tick plus the re-run.
 4. ~~No watchdog: a dropped or disabled trigger is only repaired by the next start, and boot checks
    trigger presence and the fingerprint.~~ **Done**: the watchdog re-checks the triggers and the
    fingerprint while the engine runs and reinstalls the capture when they are broken, with the
-   `ext_capture_broken` alert. **Still open**: ownership. Neither start-up nor the watchdog looks
-   at who owns the capture objects (a changed owner, for example after a restore without
-   ownership, or a function owned by another role). The install cannot replace objects owned by
-   another role: with the feature on, a repair or install that needs DDL fails with `permission
-   denied` (at start-up the engine refuses to start; the watchdog logs it, counts it in
-   `ext_watchdog_failures` and tries again). With the feature off, the engine logs a warning and
-   starts, and the leftover triggers keep capturing until dropped.
+   `ext_capture_broken` alert. Ownership is checked as well (**done**): start-up, with the feature
+   on, and the watchdog, at every round, read the catalogs and check that the capture functions,
+   the staging tables and `documents` belong to a trusted role (the engine's role, a role it
+   belongs to, the schema's owner or its members), that nobody else may call the functions (but
+   `vitral_ext_hint` for the roles it was granted to) or write the staging tables, and that the
+   functions that run as their owner are still `SECURITY DEFINER` with the pinned `search_path`.
+   Start-up refuses, naming the object, its owner and the statement to run, also when the
+   fingerprint matches and no DDL runs; the watchdog logs it, counts it in the `ext_owner_problems`
+   gauge (the `ext_owner_problems` alert) and does not reinstall. The install cannot replace
+   objects owned by another role: a repair or install that needs DDL fails with SQLSTATE `42501`
+   (`must be owner of function ...`), and the error now says who owns what. With the feature off,
+   the engine logs a warning and starts, and the leftover triggers keep capturing until dropped.
 5. Configuration is the environment variable only: no per-table option next to the schema, no
    exclude list, no config file.
 6. Undecodable `commits.changed` rows are skipped silently by the fan-out drain (existing
@@ -230,12 +244,14 @@ tick plus the re-run.
     line in `connect_pool`).
 12. ~~Backup and restore were not exercised with the feature on.~~ **Done**: the backup guide has
     a section for the feature (ownership after a restore, the fingerprint, the reconciler cursor).
-    Still open: nothing checks the owner of the capture objects after a restore. A restore by
-    another role with `--no-owner` brings back the fingerprint too. Once the engine's role has
-    access again, start-up runs no DDL and the watchdog sees a healthy install; the wrong owner
-    shows up only when a repair or install that needs DDL fails with `permission denied`. If the
-    restore kept the privileges, start-up instead fails earlier, when its tenant-key check cannot
-    call `vitral_tenant_key`.
+    The owner of the capture objects after a restore is checked now (**done**, see gap 4). A
+    restore by another role with `--no-owner` brings back the fingerprint too, so once the
+    engine's role has access again start-up runs no DDL; it is the ownership check that finds the
+    wrong owner and refuses to start, with the `ALTER ... OWNER TO` that fixes it, and the watchdog
+    reports it while the engine runs. A restore without privileges (`--no-privileges`, as `vitral
+    backup restore` runs it) also loses the revokes on the functions, which the same check finds.
+    If the restore kept the privileges but not the owner, start-up used to fail earlier, when its
+    tenant-key check could not call `vitral_tenant_key`.
 
 ## Open questions
 
@@ -270,10 +286,10 @@ tick plus the re-run.
    `POST /admin/external-write` (through `write_commit_as`), and `vitral_ext_hint` for a writer's own
    transaction (through `vitral_ext_stage_as`, a sibling of the capture's `vitral_ext_stage`, and the
    same flush, with an `ext-hint` or `ext-notify` origin carried in `ext_pending`).
-4. Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership. Done
-   except the owner check: the watchdog (triggers and fingerprint), the `ext_capture_broken`
-   alert, and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.
-   Checking who owns the capture objects is still open (gaps 4 and 12).
+4. ~~Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership.~~
+   Done: the watchdog (triggers and fingerprint), the `ext_capture_broken` alert, the owner check
+   of the capture objects at start-up and in the watchdog (`ext_owner_problems`; gaps 4 and 12),
+   and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.
 5. ~~Measure the writer's cost and the single-row engine overhead, then decide between the
    statement-level and the row-level trigger.~~ Done, measured on a local setup (the open items of
    gap 10 are not part of it). In short, the capture adds a roughly fixed cost per statement and
