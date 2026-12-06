@@ -23,8 +23,10 @@
 //!
 //! Writes made while a trigger was off were not recorded, so after a repair one global change is
 //! announced (a `('*', '*')` `ext-hint` commit, the one a `TRUNCATE` makes): subscribers re-run and
-//! the reconciler rebuilds the derived entries of every table that has them. If the announcement
-//! fails it is tried again at the next round.
+//! the reconciler rebuilds the derived entries of every table that has them. The announcement is
+//! owed from the round that finds the capture broken: if the repair fails, or the announcement
+//! does, it is made at a later round, as soon as the capture is healthy. It is kept in memory, so
+//! a restart between the repair and the announcement loses it.
 //!
 //! A check that cannot run (a statement timeout, no connection) is counted in
 //! `ext_watchdog_check_errors`. It feeds `ext_watchdog_failures`, and so the alert, only when the
@@ -78,12 +80,10 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
     };
     // Boot has just installed this configuration or found it installed: its time is what a later
     // install by another process is compared with.
-    if let Ok(state) = extwrites::capture_state(&dog.probe, &dog.cfg).await {
-        dog.installed = state
-            .recorded
-            .filter(|recorded| recorded.ours)
-            .map(|recorded| recorded.applied_micros);
-    }
+    dog.installed = installed_at_start(
+        &extwrites::capture_state(&dog.probe, &dog.cfg).await,
+        now_micros(),
+    );
     tokio::spawn(async move {
         loop {
             if *cancel.borrow() {
@@ -109,6 +109,26 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
     });
 }
 
+/// This process's own clock, in microseconds since the epoch.
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// The time of this process's install, from the first read of the catalogs. When that read failed
+/// the start-up time (`now`) stands in for it: a fingerprint recorded before it, a stale one
+/// restored from a backup, is still told apart from an install by another process after it.
+fn installed_at_start(read: &Result<extwrites::Capture, String>, now: i64) -> Option<i64> {
+    match read {
+        Ok(state) => state
+            .recorded
+            .filter(|recorded| recorded.ours)
+            .map(|recorded| recorded.applied_micros),
+        Err(_) => Some(now),
+    }
+}
+
 /// Rounds in a row in which a check could not run.
 #[derive(Default)]
 struct Streak(u32);
@@ -127,7 +147,8 @@ struct Watchdog {
     probe: PgPool,
     kick: Arc<Kick>,
     cfg: Config,
-    /// A repair was made and the change was not announced yet.
+    /// A round found the capture broken and the change was not announced yet. Set before the
+    /// repair is tried, and cleared by the announcement. Kept in memory only.
     owed: bool,
     /// The holders of `CREATE` last reported, so a standing exposure is logged once.
     exposed: Vec<String>,
@@ -231,15 +252,22 @@ impl Watchdog {
             _ => {}
         }
         if !problems.is_empty() {
+            // Owed from here on, whatever the repair does: it may fail after its install
+            // committed (the check that follows needs a connection), and the next round then
+            // finds a healthy capture with nothing left to tell it that writes were missed.
+            self.owed = true;
             eprintln!(
                 "vitral: external writes watchdog: the capture is broken ({}); writes made \
                  meanwhile were not recorded. Reinstalling it",
                 problems.join("; ")
             );
             match extwrites::repair(&self.pool, &self.cfg).await {
-                Ok(()) => {
-                    metrics::bump(Counter::ExtWatchdogRepairs, 1);
-                    self.owed = true;
+                Ok(ran) => {
+                    // Not counted when another process put it back first: nothing was changed
+                    // here. The announcement is still made.
+                    if ran {
+                        metrics::bump(Counter::ExtWatchdogRepairs, 1);
+                    }
                     self.other = None;
                     eprintln!("vitral: external writes watchdog: the capture is installed again");
                 }
@@ -247,7 +275,8 @@ impl Watchdog {
                     metrics::bump(Counter::ExtWatchdogFailures, 1);
                     eprintln!(
                         "vitral: external writes watchdog: could not reinstall the capture \
-                         (it will be tried again): {err}"
+                         (it will be tried again; the change is announced once the capture is \
+                         healthy): {err}"
                     );
                     return false;
                 }
@@ -296,6 +325,29 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extwrites::{Capture, Recorded};
+
+    fn read(ours: bool) -> Result<Capture, String> {
+        Ok(Capture {
+            problems: Vec::new(),
+            recorded: Some(Recorded { ours, applied_micros: 1_000 }),
+        })
+    }
+
+    #[test]
+    fn the_time_of_the_install_comes_from_the_first_read_or_else_from_start_up() {
+        assert_eq!(installed_at_start(&read(true), 5_000), Some(1_000));
+        assert_eq!(
+            installed_at_start(&read(false), 5_000),
+            None,
+            "a fingerprint that is not ours is not our install"
+        );
+        assert_eq!(
+            installed_at_start(&Err("statement timeout".to_string()), 5_000),
+            Some(5_000),
+            "a failed read does not leave every later fingerprint looking like another process's"
+        );
+    }
 
     #[test]
     fn the_checks_fail_only_after_three_rounds_in_a_row() {

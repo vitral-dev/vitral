@@ -662,7 +662,7 @@ pub async fn ensure_with(
             return Ok(());
         }
         return match run_locked(pool, &Job::Remove, rust_key).await {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             // The objects belong to another role (for example after a restore without ownership)
             // and this role may not drop them. Starting matters more than the cleanup: the
             // leftover triggers keep capturing until someone with the right role drops them.
@@ -693,17 +693,23 @@ pub async fn ensure_with(
              `REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC` (and from the other roles listed)"
         ));
     }
-    install_checked(pool, cfg, &schema, rust_key).await
+    install_checked(pool, cfg, &schema, rust_key, false)
+        .await
+        .map(|_| ())
 }
 
 /// The install of [`ensure`] after the privilege check: the idempotent install under the advisory
-/// lock, then the tenant-key check. The watchdog repairs with it too (`extwatchdog.rs`).
+/// lock, then the tenant-key check. The watchdog repairs with it too (`extwatchdog.rs`). `true`
+/// when this call ran the DDL, `false` when the capture was already installed and healthy (another
+/// process got there first). `fail_probe` makes the check after the install fail as a dropped
+/// connection would (see [`FAIL_NEXT_PROBE`]).
 async fn install_checked(
     pool: &PgPool,
     cfg: &Config,
     schema: &str,
     rust_key: fn(&str) -> i32,
-) -> Result<(), String> {
+    fail_probe: bool,
+) -> Result<bool, String> {
     let (pre, rest) = install_parts(schema, cfg);
     let print = fingerprint(&format!("{pre}{rest}"));
     let job = Job::Install {
@@ -712,15 +718,20 @@ async fn install_checked(
         rest,
         print,
     };
-    run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
+    let ran = run_locked(pool, &job, rust_key).await.map_err(|f| f.msg)?;
     // An unchanged install skips the check above, but the Rust key may have changed since: check
     // again. A mismatch takes the capture out rather than leave it running on mismatched locks; any
     // other error (a pool timeout, a dropped connection, a missing function) fails the start but
     // leaves the capture as it is: it says nothing about the key.
-    match probe_job(pool, rust_key).await {
-        Ok(()) => Ok(()),
+    let probed = if fail_probe {
+        Err(JobError::Db(sqlx::Error::PoolTimedOut))
+    } else {
+        probe_job(pool, rust_key).await
+    };
+    match probed {
+        Ok(()) => Ok(ran),
         Err(JobError::Key(msg)) => match run_locked(pool, &Job::Remove, rust_key).await {
-            Ok(()) => Err(format!("{msg} (the capture objects were removed)")),
+            Ok(_) => Err(format!("{msg} (the capture objects were removed)")),
             // The capture is still installed, on mismatched locks: say so.
             Err(fail) => Err(format!(
                 "{msg} (removing the capture objects failed: {}; the triggers are still installed: \
@@ -739,12 +750,25 @@ async fn current_schema(pool: &PgPool) -> Result<String, String> {
         .map_err(|err| format!("{err} in: external writes"))
 }
 
+/// When set, the next repair has the check that follows its install fail, as a dropped connection
+/// would make it, and clears this. Only tests set it, to reach the path where the install
+/// committed and the repair still reports an error.
+#[doc(hidden)]
+pub static FAIL_NEXT_PROBE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Puts a broken capture back: the install of boot (the same advisory lock, `lock_timeout`,
 /// retries and tenant-key check) without the privilege check, which refuses exactly when the
-/// schema is exposed.
-pub async fn repair(pool: &PgPool, cfg: &Config) -> Result<(), String> {
+/// schema is exposed. `true` when this call ran the DDL; `false` when the capture was already
+/// healthy under the lock because another process had just put it back.
+///
+/// An error does not mean nothing changed: the install may have committed and the check after it
+/// failed (no connection from the pool, say). The caller looks at the capture again.
+pub async fn repair(pool: &PgPool, cfg: &Config) -> Result<bool, String> {
+    use std::sync::atomic::Ordering;
     let schema = current_schema(pool).await?;
-    install_checked(pool, cfg, &schema, crate::mutate::tenant_key).await
+    let fail_probe = FAIL_NEXT_PROBE.swap(false, Ordering::SeqCst);
+    install_checked(pool, cfg, &schema, crate::mutate::tenant_key, fail_probe).await
 }
 
 /// The table each trigger of the capture sits on.
@@ -908,7 +932,7 @@ const TRIES: u32 = 30;
 /// Runs the job on a dedicated connection with a short `lock_timeout`, retrying when the lock
 /// cannot be had (55P03) or on a deadlock (40P01): DDL on `documents` must not stall the engine's
 /// own writes behind a long external transaction.
-async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Result<(), Fail> {
+async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Result<bool, Fail> {
     let plain = |msg: String| Fail { code: None, msg };
     let mut conn = sqlx::postgres::PgConnection::connect_with(&*pool.connect_options())
         .await
@@ -929,12 +953,15 @@ async fn run_locked(pool: &PgPool, job: &Job, rust_key: fn(&str) -> i32) -> Resu
                 rest,
                 print,
             } => install_once(&mut conn, schema, pre, rest, print, rust_key).await,
-            Job::Remove => remove_once(&mut conn).await.map_err(JobError::from),
+            Job::Remove => remove_once(&mut conn)
+                .await
+                .map(|()| true)
+                .map_err(JobError::from),
         };
         match out {
-            Ok(()) => {
+            Ok(ran) => {
                 let _ = conn.close().await;
-                return Ok(());
+                return Ok(ran);
             }
             Err(JobError::Key(msg)) => {
                 let _ = conn.close().await;
@@ -971,7 +998,7 @@ async fn install_once(
     rest: &str,
     print: &str,
     rust_key: fn(&str) -> i32,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
         .bind(DDL_LOCK_CLASS)
@@ -985,7 +1012,8 @@ async fn install_once(
             .await?;
     let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty();
     if current.as_deref() == Some(print) && healthy {
-        return Ok(tx.commit().await?);
+        tx.commit().await?;
+        return Ok(false);
     }
     // The key function first, and the parity check on it, before a trigger exists: on a mismatch
     // the transaction rolls back and nothing is left installed. (`Executor::execute` on the text,
@@ -1002,7 +1030,8 @@ async fn install_once(
     .bind(print)
     .execute(&mut *tx)
     .await?;
-    Ok(tx.commit().await?)
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Drops the triggers and functions, and leaves the staging tables and the `commits` columns.

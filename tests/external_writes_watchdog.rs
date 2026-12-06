@@ -4,11 +4,12 @@
 //! in the engine's schema. Its counters and the exposure gauge are process-wide, so this file is
 //! its own binary and its tests take one lock.
 //! Each test starts its own engine in its own schema with an explicit configuration.
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
-use vitral::extwrites::Config;
+use vitral::extwrites::{Config, FAIL_NEXT_PROBE};
 use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{Counter, counter};
 
@@ -178,9 +179,13 @@ async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
         counter(Counter::ExtCommits),
     );
 
-    // A write made while the insert trigger is off is not recorded.
-    run(&mut psql, "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins").await;
-    run(&mut psql, &doc_sql("o1")).await;
+    // A write made while the insert trigger is off is not recorded. One call is one transaction,
+    // so a round cannot enable the trigger between the two statements.
+    run(
+        &mut psql,
+        &format!("ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; {}", doc_sql("o1")),
+    )
+    .await;
     assert_eq!(ext_commits(pool).await, 0);
 
     // The next round enables it again and announces the table, so the subscriber re-runs and
@@ -218,7 +223,6 @@ async fn a_dropped_trigger_is_created_again() {
     let repairs = counter(Counter::ExtWatchdogRepairs);
 
     run(&mut psql, "DROP TRIGGER vitral_ext_upd ON documents").await;
-    assert_eq!(enabled_triggers(pool).await, 4);
     wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
     run(&mut psql, &doc_sql("o1")).await;
@@ -232,7 +236,6 @@ async fn a_dropped_trigger_is_created_again() {
 
     // The trigger that runs at COMMIT sits on another table.
     run(&mut psql, "DROP TRIGGER vitral_ext_flush ON ext_mark").await;
-    assert_eq!(enabled_triggers(pool).await, 4);
     wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
     assert_eq!(enabled_triggers(pool).await, 5);
     run(&mut psql, &doc_sql("o2")).await;
@@ -276,6 +279,42 @@ async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
     run(&mut psql, "DROP FUNCTION vitral_ext_coarse(text, text)").await;
     wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_repair_that_committed_but_failed_its_check_is_still_announced() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    subscribe_orders(&c, "s").await;
+    let mut psql = raw(&server).await;
+    let (repairs, failures) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+    );
+
+    // The next repair installs the capture, then the check that follows it fails (as it would for
+    // want of a connection from the pool): the repair reports an error although it worked.
+    FAIL_NEXT_PROBE.store(true, Ordering::SeqCst);
+    run(
+        &mut psql,
+        &format!("ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; {}", doc_sql("o1")),
+    )
+    .await;
+    wait_counter!(ExtWatchdogFailures, "ext_watchdog_failures", |n| n > failures);
+    assert_eq!(enabled_triggers(pool).await, 5, "the install had committed");
+    assert!(!FAIL_NEXT_PROBE.load(Ordering::SeqCst), "the failure was used up");
+
+    // The next round finds the capture healthy and still announces: the subscriber shows the row
+    // nobody recorded, once.
+    wait_ids(&c, "s", &["o1"]).await;
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+    assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures + 1);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs, "not counted as a repair");
     server.shutdown().await;
 }
 
@@ -475,22 +514,17 @@ async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_on
 
     // While the triggers are off a row is added to one table and the only row of the other is
     // deleted: nothing is recorded, so the index has no entry for the first and a stale one for
-    // the second.
+    // the second. All in one call (one transaction), so no round lands in the middle; the counts
+    // are only checked after the repair, which is what changes them.
     run(
         &mut psql,
         "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; \
-         ALTER TABLE documents DISABLE TRIGGER vitral_ext_del",
+         ALTER TABLE documents DISABLE TRIGGER vitral_ext_del; \
+         INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('orders', 'o1', 'A', '{\"id\":\"o1\",\"tenantId\":\"A\",\"status\":\"new\"}', 1); \
+         DELETE FROM documents WHERE table_name = 'items'",
     )
     .await;
-    run(
-        &mut psql,
-        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
-         ('orders', 'o1', 'A', '{\"id\":\"o1\",\"tenantId\":\"A\",\"status\":\"new\"}', 1)",
-    )
-    .await;
-    run(&mut psql, "DELETE FROM documents WHERE table_name = 'items'").await;
-    assert_eq!(count(pool, orders).await, 0);
-    assert_eq!(count(pool, items).await, 1);
 
     wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     wait_count(pool, orders, 1).await;

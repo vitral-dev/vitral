@@ -350,7 +350,8 @@ pub enum Counter {
     ExtCommits = 48,
     /// Watchdog rounds (`extwatchdog.rs`).
     ExtWatchdogChecks = 49,
-    /// Rounds that found the capture broken and put it back.
+    /// Reinstalls this process ran after finding the capture broken (not one that another process
+    /// had already made, nor one whose check after the install failed).
     ExtWatchdogRepairs = 50,
     /// Failures to reinstall the capture or to announce after a repair, and rounds from the third
     /// in a row in which a check could not run. One per failure, so a round can add more than one.

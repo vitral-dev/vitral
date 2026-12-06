@@ -294,8 +294,17 @@ make that exposure smaller. The exposure is reported separately (below). Then:
 - If the repair fails (the objects belong to another role, an object of the install was replaced by
   something that conflicts with it, the database is out of reach), the engine logs it, counts it in
   `ext_watchdog_failures`, **keeps running** and tries again at the next round. Until then the
-  capture stays as it was found. A repair that worked but whose announcement failed is announced
-  at the next round.
+  capture stays as it was found. The announcement is owed from the round that finds the capture
+  broken, not from the repair: a repair whose install committed but whose check afterwards failed
+  (no connection from the pool, for example), and a repair that worked but whose announcement
+  failed, are both announced at the next round that finds the capture healthy.
+- **The announcement that is owed is kept in memory only.** If the process stops or crashes after
+  the repair committed and before the announcement was made, nothing remembers it: the next start
+  finds a healthy capture and announces nothing. After such a restart, with a repair in the log
+  and no announcement after it (its log line starts "announced a change to every table"), send
+  [one `table` hint for each table](#telling-the-engine-about-a-change-it-did-not-see) that live
+  queries read, with the rebuild on. The route refuses `*` as a table, so it takes one request per
+  table.
 
 **What a repair costs.** It is not free, so size the interval for it and think before you `DISABLE
 TRIGGER` on purpose:
@@ -348,9 +357,13 @@ further round, while it lasts).
 `/metrics` counters:
 
 - `ext_watchdog_checks`: rounds.
-- `ext_watchdog_repairs`: rounds that found the capture broken and put it back.
-- `ext_watchdog_failures`: a repair or an announcement that failed, or a round from the third in a
-  row in which the checks could not run; one per failure, so a round can count more than one.
+- `ext_watchdog_repairs`: reinstalls this process ran after a round found the capture broken. It
+  is not counted when another process put the capture back first (the repair then finds it
+  healthy and changes nothing; the announcement is still made), nor when the check after the
+  install failed (that one is a failure, below, and is still announced).
+- `ext_watchdog_failures`: a repair (including one whose check after the install failed) or an
+  announcement that failed, or a round from the third in a row in which the checks could not run;
+  one per failure, so a round can count more than one.
 - `ext_watchdog_check_errors`: checks that could not run.
 - `ext_watchdog_disagreements`: installs by another process with other settings that the watchdog
   found.
