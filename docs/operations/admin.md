@@ -91,7 +91,10 @@ route answers **409**.
 
 `tenantId` is a tenant or `*` (the default: every tenant of the table); `ids` needs a tenant;
 `rebuild` is on unless `false`. The request, the scopes and when to use it are in
-[external-writes.md](external-writes.md#telling-the-engine-about-a-change-it-did-not-see).
+[external-writes.md](external-writes.md#telling-the-engine-about-a-change-it-did-not-see). A writer
+that is in a transaction on the database can make the same announcement with the SQL function
+`vitral_ext_hint`, without the admin token; the operator grants it
+([external-writes.md](external-writes.md#in-the-writers-own-transaction)).
 
 ```bash
 curl -sS -H "Authorization: Bearer $VITRAL_ADMIN_TOKEN" \

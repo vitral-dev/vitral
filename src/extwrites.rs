@@ -10,6 +10,11 @@
 //! `commits` row (`origin = 'ext'`). Numbering, fan-out, `catch_up` and optimistic validation then
 //! treat it like any other commit, and it rolls back together with the data.
 //!
+//! A writer can also announce a change the triggers cannot see (a load made with the triggers
+//! disabled) from inside its own transaction: `vitral_ext_hint` stages it through the same
+//! function and the same flush, with an `ext-hint` or `ext-notify` origin. It is the SQL twin of
+//! `POST /admin/external-write` (`exthint.rs` has the semantics).
+//!
 //! Derived data (`index_entries`, `search_index`, `vectors`) is not touched by a raw write; the
 //! engine's reconciler (`extreconcile.rs`) rebuilds it from the current rows afterwards.
 //!
@@ -284,6 +289,17 @@ create unlogged table if not exists ext_pending (
   tenants text[] not null default '{}',
   wide boolean not null default false
 );
+-- The `commits.origin` the flush writes for what a row stages: `ext` for the triggers, `ext-hint`
+-- or `ext-notify` for `vitral_ext_hint`. Added to an install made before the function existed,
+-- and only then: the ALTER takes a lock that blocks every writer, which a reinstall of an install
+-- that has the column (the watchdog's repair, say) must not do.
+do $do$
+begin
+  if not exists (select 1 from pg_attribute
+                  where attrelid = 'ext_pending'::regclass and attname = 'origin' and not attisdropped) then
+    alter table ext_pending add column origin text not null default 'ext';
+  end if;
+end $do$;
 create index if not exists ext_pending_xid on ext_pending (xid);
 create unlogged table if not exists ext_mark (xid xid8 not null default pg_current_xact_id());
 create index if not exists ext_mark_xid on ext_mark (xid);
@@ -362,12 +378,37 @@ $fn$;
 /// setting; setting it after the insert would leave it stuck and lose statements 2..n. The staging
 /// insert and the arming are outside any EXCEPTION block (no subtransaction per statement).
 const STAGE_SQL: &str = r#"
+-- An earlier build of this function installed a four-argument `vitral_ext_stage` with a default.
+-- Left next to the three-argument one it would make every capture call ambiguous.
+drop function if exists vitral_ext_stage(jsonb, text[], boolean, text);
 create or replace function vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean)
 returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare x text := pg_current_xact_id()::text;
 begin
   insert into @SCHEMA@.ext_pending (changes, tenants, wide) values (p_changes, p_tenants, p_wide);
   if coalesce(current_setting('vitral.ext_mark', true), '') <> x then
+    perform set_config('vitral.ext_mark', x, true);
+    insert into @SCHEMA@.ext_mark default values;
+  end if;
+end $fn$;
+
+-- The same for a row that carries its own `commits.origin` (`vitral_ext_hint` stages with it). A
+-- function of its own, not an overload of the one above that has a default: a process that
+-- installs the three-argument text above (an older engine, or a rollback) must not find a second
+-- function that a three-argument call also matches, which would make every capture call ambiguous.
+--
+-- It arms on the mark row, not on the setting alone: any session can set `vitral.ext_mark` to its
+-- own transaction id, and a hint that trusted the setting would stage rows that no flush ever
+-- delivers or deletes. The setting is still written, so the triggers' staging does not insert a
+-- second mark.
+create or replace function vitral_ext_stage_as(p_changes jsonb, p_tenants text[], p_wide boolean,
+                                               p_origin text)
+returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
+declare x text := pg_current_xact_id()::text;
+begin
+  insert into @SCHEMA@.ext_pending (changes, tenants, wide, origin)
+  values (p_changes, p_tenants, p_wide, p_origin);
+  if not exists (select 1 from @SCHEMA@.ext_mark where xid = pg_current_xact_id()) then
     perform set_config('vitral.ext_mark', x, true);
     insert into @SCHEMA@.ext_mark default values;
   end if;
@@ -383,6 +424,7 @@ declare
   v_changes jsonb;
   v_tenants text[];
   v_wide boolean;
+  v_origin text;
   k integer;
 begin
   -- Disarm first: a later write in this transaction arms again and gets its own flush.
@@ -395,7 +437,15 @@ begin
     delete from @SCHEMA@.ext_pending where xid = x;
     return null;
   end if;
-  select bool_or(wide) into v_wide from @SCHEMA@.ext_pending where xid = x;
+  -- One commit per transaction, so one origin. Anything the triggers staged makes it `ext`, and
+  -- the reconciler then rebuilds everything the commit lists (a hint that asked for no rebuild
+  -- included: a little more work, the same result). Otherwise it is `ext-hint` if any hint asked
+  -- for the rebuild, and `ext-notify` if none did.
+  select bool_or(wide),
+         case when bool_or(origin = 'ext') then 'ext'
+              when bool_or(origin = 'ext-hint') then 'ext-hint'
+              else 'ext-notify' end
+    into v_wide, v_origin from @SCHEMA@.ext_pending where xid = x;
   if v_wide is null then
     return null;
   end if;
@@ -431,7 +481,7 @@ begin
     end loop;
   end if;
   insert into @SCHEMA@.commits (changed, tenants, wide, origin, at)
-  values (v_changes, v_tenants, v_wide, 'ext', clock_timestamp());
+  values (v_changes, v_tenants, v_wide, v_origin, clock_timestamp());
   return null;
 end $fn$;
 "#;
@@ -502,6 +552,97 @@ begin
 end $fn$;
 "#;
 
+/// What a writer calls in its own transaction to announce a change the triggers cannot see (a bulk
+/// load after `ALTER TABLE documents DISABLE TRIGGER`, say). The same request as
+/// `POST /admin/external-write` (`exthint.rs`: same checks, same limits, same scopes), staged with
+/// `vitral_ext_stage_as` and delivered by the flush at COMMIT, so it commits or rolls back with the
+/// writer's own writes and takes the locks of any other external commit.
+///
+/// `SECURITY DEFINER` because the caller has no rights on the staging tables and none on
+/// `vitral_ext_stage_as`, which accepts any change list. This function takes none: it checks its
+/// arguments and builds the only changes a hint can make (one coarse change per tenant or table,
+/// or one per id), so a caller can make subscribers re-run and derived data be rebuilt, and nothing
+/// else. It reads no data and writes no document. Not executable by PUBLIC (`REVOKE_SQL`): the
+/// operator grants `EXECUTE` to the writer roles that may announce.
+///
+/// Unlike the HTTP route, the table must be one the allowlist names: a role that can call this is
+/// not the operator.
+const HINT_SQL: &str = r#"
+create or replace function vitral_ext_hint(table_name text, tenant_id text default null,
+                                           ids text[] default null, rebuild boolean default true)
+returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
+declare
+  -- Control characters (Unicode category Cc), which the route refuses too. This and the byte
+  -- limits (`octet_length`) assume a UTF8 database: the `\u0080` escapes are an error in
+  -- SQL_ASCII, and mean other bytes (and `octet_length` counts other bytes) in other encodings.
+  c_ctl constant text := E'[\u0001-\u001f\u007f-\u009f]';
+  v_tenant text := coalesce(tenant_id, '*');
+  v_origin text := case when coalesce(rebuild, true) then 'ext-hint' else 'ext-notify' end;
+  v_ids text[];
+  v_changes jsonb;
+begin
+  -- Without the flush trigger (the feature turned off by an older engine, which leaves this
+  -- function behind, or the trigger dropped or disabled) nothing would deliver what is staged: it
+  -- would pile up in the unlogged staging tables and the caller would never know.
+  if not exists (select 1 from pg_catalog.pg_trigger
+                  where tgrelid = $q$@SCHEMA@.ext_mark$q$::regclass
+                    and tgname = 'vitral_ext_flush' and tgenabled = 'A' and not tgisinternal) then
+    raise exception 'vitral_ext_hint: the external-write capture is not installed or its flush trigger is not enabled'
+      using errcode = '55000';
+  end if;
+  -- `*` as a table is the capture's marker for "every table": never a hint.
+  if table_name is null or table_name = '' or table_name = '*'
+     or octet_length(table_name) > @MAX_TABLE@ or table_name ~ c_ctl then
+    raise exception 'vitral_ext_hint: table_name: a document table name of 1 to @MAX_TABLE@ characters, without control characters'
+      using errcode = '22023';
+  end if;
+  if not vitral_ext_allowed(table_name) then
+    raise exception 'vitral_ext_hint: table_name: "%" is a reserved name or is not listed in VITRAL_EXTERNAL_WRITES', table_name
+      using errcode = '22023';
+  end if;
+  if v_tenant = '' or octet_length(v_tenant) > @MAX_TENANT@ or v_tenant ~ c_ctl then
+    raise exception 'vitral_ext_hint: tenant_id: 1 to @MAX_TENANT@ characters, or "*" (or null) for every tenant'
+      using errcode = '22023';
+  end if;
+  if ids is not null then
+    if cardinality(ids) = 0 then
+      raise exception 'vitral_ext_hint: ids: leave it out to name the whole tenant or table'
+        using errcode = '22023';
+    end if;
+    if cardinality(ids) > @MAX_IDS@ then
+      raise exception 'vitral_ext_hint: ids: at most @MAX_IDS@ per call' using errcode = '22023';
+    end if;
+    if v_tenant = '*' then
+      raise exception 'vitral_ext_hint: ids: name the tenant they belong to (tenant_id is not "*" or null)'
+        using errcode = '22023';
+    end if;
+    if exists (select 1 from unnest(ids) i
+                where i is null or i = '' or octet_length(i) > @MAX_ID@ or i ~ c_ctl) then
+      raise exception 'vitral_ext_hint: ids: each is 1 to @MAX_ID@ characters, without control characters'
+        using errcode = '22023';
+    end if;
+    -- Sorted by bytes, as the route sorts them.
+    select array_agg(distinct i collate "C" order by i collate "C") into v_ids from unnest(ids) i;
+  end if;
+
+  -- The shapes of `exthint.rs`: a coarse change of the (table, tenant) that also names one
+  -- document (`before` is the marker, `after` is null) per id, or one coarse change.
+  if v_ids is not null then
+    select jsonb_agg(jsonb_build_object('table', table_name, 'id', i, 'tenantId', v_tenant,
+                                        'before', '{"$unknown": true}'::jsonb, 'after', null::jsonb)
+                     order by i collate "C")
+      into v_changes from unnest(v_ids) i;
+    perform vitral_ext_stage_as(v_changes, array[v_tenant], false, v_origin);
+  elsif v_tenant = '*' then
+    perform vitral_ext_stage_as(jsonb_build_array(vitral_ext_coarse(table_name, '*')), '{}', true,
+                                v_origin);
+  else
+    perform vitral_ext_stage_as(jsonb_build_array(vitral_ext_coarse(table_name, v_tenant)),
+                                array[v_tenant], false, v_origin);
+  end if;
+end $fn$;
+"#;
+
 const INSERT_ROWS: &str = "select table_name as tbl, id, null::text as ot, tenant_id as nt, \
     null::jsonb as od, data as nd from new_rows where vitral_ext_allowed(table_name)";
 const DELETE_ROWS: &str = "select table_name as tbl, id, tenant_id as ot, null::text as nt, \
@@ -537,12 +678,15 @@ alter table documents enable always trigger vitral_ext_trunc;
 alter table ext_mark enable always trigger vitral_ext_flush;
 "#;
 
-/// Nothing here is meant to be called by a session: the trigger functions run as triggers, and the
-/// helpers run inside them as the owner. Functions are executable by PUBLIC by default, and
-/// `vitral_ext_stage` is a plain function (not a trigger function): left open, any role that can
-/// reach the schema could write `commits` and take the engine's advisory locks as the owner. A
-/// direct call of a trigger function fails anyway ("trigger functions can only be called as
-/// triggers"); the revoke is for good measure. Part of the install text, so part of the fingerprint.
+/// Nothing here is meant to be called by a session, except `vitral_ext_hint` by the roles the
+/// operator grants it to: the trigger functions run as triggers, and the helpers run inside them
+/// as the owner. Functions are executable by PUBLIC by default, and `vitral_ext_stage` is a plain
+/// function (not a trigger function): left open, any role that can reach the schema could write
+/// `commits` and take the engine's advisory locks as the owner. A direct call of a trigger
+/// function fails anyway ("trigger functions can only be called as triggers"); the revoke is for
+/// good measure. `vitral_ext_hint` is revoked from PUBLIC like the rest; a grant to a role
+/// survives a reinstall (`create or replace` keeps it). Part of the install text, so part of the
+/// fingerprint.
 const REVOKE_SQL: &str = r#"
 revoke execute on function @SCHEMA@.vitral_tenant_key(text) from public;
 revoke execute on function @SCHEMA@.vitral_ext_slim(jsonb) from public;
@@ -550,6 +694,8 @@ revoke execute on function @SCHEMA@.vitral_ext_untrusted(text, jsonb) from publi
 revoke execute on function @SCHEMA@.vitral_ext_coarse(text, text) from public;
 revoke execute on function @SCHEMA@.vitral_ext_allowed(text) from public;
 revoke execute on function @SCHEMA@.vitral_ext_stage(jsonb, text[], boolean) from public;
+revoke execute on function @SCHEMA@.vitral_ext_stage_as(jsonb, text[], boolean, text) from public;
+revoke execute on function @SCHEMA@.vitral_ext_hint(text, text, text[], boolean) from public;
 revoke execute on function @SCHEMA@.vitral_ext_flush() from public;
 revoke execute on function @SCHEMA@.vitral_ext_capture_ins() from public;
 revoke execute on function @SCHEMA@.vitral_ext_capture_upd() from public;
@@ -568,7 +714,10 @@ drop function if exists vitral_ext_capture_upd();
 drop function if exists vitral_ext_capture_del();
 drop function if exists vitral_ext_capture_trunc();
 drop function if exists vitral_ext_flush();
+drop function if exists vitral_ext_hint(text, text, text[], boolean);
+drop function if exists vitral_ext_stage_as(jsonb, text[], boolean, text);
 drop function if exists vitral_ext_stage(jsonb, text[], boolean);
+drop function if exists vitral_ext_stage(jsonb, text[], boolean, text);
 drop function if exists vitral_ext_allowed(text);
 drop function if exists vitral_ext_slim(jsonb);
 drop function if exists vitral_ext_untrusted(text, jsonb);
@@ -585,6 +734,10 @@ fn install_parts(schema: &str, cfg: &Config) -> (String, String) {
         text.replace("@SCHEMA@", &schema)
             .replace("@TENANT_CAP@", &cfg.tenant_cap.to_string())
             .replace("@TXN_ROW_CAP@", &cfg.txn_row_cap.to_string())
+            .replace("@MAX_TABLE@", &crate::exthint::MAX_TABLE.to_string())
+            .replace("@MAX_TENANT@", &crate::exthint::MAX_TENANT.to_string())
+            .replace("@MAX_ID@", &crate::exthint::MAX_ID.to_string())
+            .replace("@MAX_IDS@", &crate::exthint::MAX_IDS.to_string())
     };
     let allowed = format!(
         "create or replace function vitral_ext_allowed(t text) returns boolean \
@@ -618,6 +771,7 @@ fn install_parts(schema: &str, cfg: &Config) -> (String, String) {
         );
     }
     sql.push_str(&sub(TRUNCATE_SQL));
+    sql.push_str(&sub(HINT_SQL));
     sql.push_str(&sub(REVOKE_SQL));
     sql.push_str(TRIGGERS_SQL);
     (pre, sql)
@@ -658,7 +812,9 @@ pub async fn ensure_with(
         .map_err(|err| format!("{err} in: external writes"))?;
     let installed = installed_triggers(pool, &schema).await?;
     if !cfg.enabled() {
-        if installed == 0 {
+        // The hint functions count too: a release that switched the capture off before this one
+        // existed drops the triggers and leaves them.
+        if installed == 0 && installed_hint_functions(pool, &schema).await? == 0 {
             return Ok(());
         }
         return match run_locked(pool, &Job::Remove, rust_key).await {
@@ -819,6 +975,55 @@ fn trigger_problems(found: &[(String, String, String)]) -> Vec<String> {
     problems
 }
 
+/// The functions of the SQL hint, which the triggers do not need but a writer's call does, with
+/// their argument types.
+const HINT_FUNCTIONS: [(&str, &str); 2] = [
+    ("vitral_ext_hint", "text, text, text[], boolean"),
+    ("vitral_ext_stage_as", "jsonb, text[], boolean, text"),
+];
+
+/// One line for each of [`HINT_FUNCTIONS`] that `schema` does not have, with that argument list,
+/// or has without `SECURITY DEFINER`.
+async fn hint_function_problems<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    schema: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let signatures: Vec<String> = HINT_FUNCTIONS
+        .iter()
+        .map(|(name, args)| format!("{}.{name}({args})", quote_ident(schema)))
+        .collect();
+    // In the order of `signatures`: the `SECURITY DEFINER` flag, or null for no such function.
+    let found: Vec<Option<bool>> = sqlx::query_scalar(
+        "SELECT p.prosecdef FROM unnest($1::text[]) WITH ORDINALITY s(sig, n) \
+         LEFT JOIN pg_proc p ON p.oid = to_regprocedure(s.sig) ORDER BY s.n",
+    )
+    .bind(signatures)
+    .fetch_all(db)
+    .await?;
+    Ok(HINT_FUNCTIONS
+        .iter()
+        .zip(found)
+        .filter_map(|((name, args), definer)| match definer {
+            None => Some(format!("function {name}({args}) is missing")),
+            Some(false) => Some(format!("function {name}({args}) is not SECURITY DEFINER")),
+            Some(true) => None,
+        })
+        .collect())
+}
+
+/// How many of the functions of the SQL hint `schema` has (by name, whatever the arguments).
+async fn installed_hint_functions(pool: &PgPool, schema: &str) -> Result<i64, String> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.proname = ANY($2)",
+    )
+    .bind(schema)
+    .bind(HINT_FUNCTIONS.map(|(name, _)| name.to_string()).to_vec())
+    .fetch_one(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))
+}
+
 /// The fingerprint recorded in `schema_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recorded {
@@ -834,6 +1039,10 @@ pub struct Capture {
     /// What needs a reinstall, one line each: a trigger that is missing or not `ENABLE ALWAYS`, or
     /// no recorded fingerprint. Empty: the capture is working.
     pub problems: Vec<String>,
+    /// The functions of the SQL hint that are gone, one line each. They need a reinstall too, but
+    /// no write was missed because of them: a writer's call fails loudly, and the capture itself
+    /// went on.
+    pub missing_functions: Vec<String>,
     /// The recorded fingerprint, if there is one. A fingerprint that is not this configuration's
     /// is not a problem by itself (see `extwatchdog.rs`): another process may have installed its
     /// own.
@@ -847,6 +1056,9 @@ pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, Strin
         .await
         .map_err(|err| format!("{err} in: external writes"))?;
     let mut problems = trigger_problems(&found);
+    let missing_functions = hint_function_problems(pool, &schema)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
     let row: Option<(String, i64)> = sqlx::query_as(
         "SELECT hash, (extract(epoch FROM applied_at) * 1000000)::bigint \
          FROM schema_state WHERE name = $1",
@@ -860,7 +1072,7 @@ pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, Strin
     if recorded.is_none() {
         problems.push("no install fingerprint is recorded".to_string());
     }
-    Ok(Capture { problems, recorded })
+    Ok(Capture { problems, missing_functions, recorded })
 }
 
 /// [`create_holders`] for the schema of `pool`.
@@ -1010,7 +1222,8 @@ async fn install_once(
             .bind(STATE_NAME)
             .fetch_optional(&mut *tx)
             .await?;
-    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty();
+    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty()
+        && hint_function_problems(&mut *tx, schema).await?.is_empty();
     if current.as_deref() == Some(print) && healthy {
         tx.commit().await?;
         return Ok(false);
@@ -1196,6 +1409,8 @@ mod tests {
         capped.stmt_row_cap = 7;
         assert_ne!(fingerprint(&a), fingerprint(&install_sql("s1", &capped)));
         assert!(a.contains("\"s1\""));
+        assert!(a.contains("function vitral_ext_hint("));
+        assert!(a.contains("revoke execute on function \"s1\".vitral_ext_hint("));
         assert!(!a.contains('@'), "an unreplaced placeholder");
     }
 }

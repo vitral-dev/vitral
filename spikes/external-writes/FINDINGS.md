@@ -193,8 +193,10 @@ tick plus the re-run.
    commits while it is held, and nothing limits how often a writer does this; the spacing only
    affects delivery. Tables with an index, a search index or a vector index get no relief from the
    spacing, because the reconciler's own coarse change re-runs their subscribers.
-3. ~~No admin endpoint~~ (**done**: `POST /admin/external-write`) and no SQL function to announce
-   "this table changed" (useful after `DISABLE TRIGGER` imports). The SQL function is still open.
+3. ~~No admin endpoint~~ (**done**: `POST /admin/external-write`) ~~and no SQL function to announce
+   "this table changed" (useful after `DISABLE TRIGGER` imports)~~ (**done**: `vitral_ext_hint`, called
+   in the writer's own transaction; it goes through the capture's staging and COMMIT-time flush, so it
+   rolls back with the writer and is delivered like the route; not executable by `PUBLIC`).
 4. ~~No watchdog: a dropped or disabled trigger is only repaired by the next start, and boot checks
    trigger presence and the fingerprint.~~ **Done**: the watchdog re-checks the triggers and the
    fingerprint while the engine runs and reinstalls the capture when they are broken, with the
@@ -264,8 +266,10 @@ tick plus the re-run.
 2. ~~Add the delivery-side debounce and the table-wide delay, and an alert on wide commits per
    minute next to the conflict counters.~~ Done: table-wide changes are spaced on the delivery side
    (`VITRAL_EXT_GLOBAL_MIN_SECS`), with the `ext_wide_flood` alert.
-3. ~~Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.~~ Done
-   for the endpoint: `POST /admin/external-write`. The SQL function is deferred (see below).
+3. ~~Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.~~ Done:
+   `POST /admin/external-write` (through `write_commit_as`), and `vitral_ext_hint` for a writer's own
+   transaction (through `vitral_ext_stage_as`, a sibling of the capture's `vitral_ext_stage`, and the
+   same flush, with an `ext-hint` or `ext-notify` origin carried in `ext_pending`).
 4. Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership. Done
    except the owner check: the watchdog (triggers and fingerprint), the `ext_capture_broken`
    alert, and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.
@@ -283,5 +287,6 @@ tick plus the re-run.
 6. Scope: the feature is supported only on a Postgres you run yourself, with a role that has the
    rights the install needs. Managed Postgres services are not supported for now.
 7. Before the label goes past beta:
-   - a SQL hint function, so a writer can announce a change from inside its own transaction;
+   - ~~a SQL hint function, so a writer can announce a change from inside its own transaction~~
+     (done: `vitral_ext_hint`);
    - more real-world use, in particular of the cases listed in gap 10.
