@@ -40,6 +40,13 @@ pub fn crm_set() -> Vec<PathBuf> {
     files
 }
 
+/// What the booking template deploys with: `members.ts` of the scenes-repo template and the booking scenes.
+pub fn booking_set() -> Vec<PathBuf> {
+    let mut files = only("templates/scenes-repo/scenes", &["members.ts"]);
+    files.extend(scene_files("templates/booking/scenes"));
+    files
+}
+
 /// What an orgs deployment loads: `scenes/orgs/orgs.ts` instead of `scenes/members.ts`,
 /// alongside the rest of the repo's scenes.
 pub fn orgs_set() -> Vec<PathBuf> {

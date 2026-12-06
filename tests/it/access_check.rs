@@ -288,6 +288,7 @@ fn access_check_repo_is_clean() {
         "scenes",
         "templates/scenes-repo/scenes",
         "templates/crm/scenes",
+        "templates/booking/scenes",
         "templates/dev/scenes",
     ];
     for rel in dirs {

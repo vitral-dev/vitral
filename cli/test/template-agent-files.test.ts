@@ -42,6 +42,9 @@ const MISSING_OK = [
   // The CRM template's scene, copied into the scenes folder by the developer. Allowed only in a
   // paragraph that gives the template's public URL; the test "names scenes/crm.ts only ..." checks that.
   "scenes/crm.ts",
+  // The same for the booking template (checked by "names scenes/booking.ts only ...").
+  "templates/booking",
+  "scenes/booking.ts",
 ];
 
 // ---- helpers (exercised on bad input below) ---------------------------------------------------
@@ -262,6 +265,15 @@ describe("templates/scenes-repo agent files", () => {
     for (const file of TEXTS) {
       for (const paragraph of read(file).split(/\n\s*\n|\n(?=\s*(?:[-*]|\d+\.)\s)/).filter((p) => p.includes("scenes/crm.ts"))) {
         expect({ file, url: paragraph.includes("https://github.com/vitral-dev/vitral/tree/main/templates/crm") }).toEqual({ file, url: true });
+      }
+    }
+  });
+
+  test("scenes/booking.ts is named only in a paragraph or list item that has the booking template's public URL, and the file exists in the engine repository", () => {
+    expect(existsSync(join(repo, "templates/booking/scenes/booking.ts"))).toBe(true);
+    for (const file of TEXTS) {
+      for (const paragraph of read(file).split(/\n\s*\n|\n(?=\s*(?:[-*]|\d+\.)\s)/).filter((p) => p.includes("scenes/booking.ts"))) {
+        expect({ file, url: paragraph.includes("https://github.com/vitral-dev/vitral/tree/main/templates/booking") }).toEqual({ file, url: true });
       }
     }
   });

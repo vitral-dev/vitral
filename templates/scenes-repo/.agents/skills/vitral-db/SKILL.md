@@ -71,6 +71,12 @@ starting blank: [`templates/crm`](https://github.com/vitral-dev/vitral/tree/main
 Your repo may not contain it: copy its `scenes/crm.ts` next to `scenes/members.ts`, read its README for what
 it does not cover, and keep the `crm` prefix on what you add.
 
+For a booking app (services, weekly opening hours, appointments that cannot overlap, a list of
+appointments to remind) there is
+[`templates/booking`](https://github.com/vitral-dev/vitral/tree/main/templates/booking). Copy its
+`scenes/booking.ts` next to `scenes/members.ts`, read its README (how an end customer books, time
+zones, what it does not cover), and keep the `res` prefix on what you add.
+
 ## Choose `tenantId` first
 
 | App | `tenantId` | `access` |
