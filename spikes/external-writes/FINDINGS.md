@@ -284,9 +284,9 @@ tick plus the re-run.
    Postgres collects before the trigger can see that the session is the engine's; that cost is not
    quantified and stays open (first open question above). The guidance for writers is to batch (see
    "Cost for the writer" in the ops guide). The statement-level trigger stays.
-6. Before the label goes past beta:
+6. Scope: the feature is supported only on a Postgres you run yourself, with a role that has the
+   rights the install needs. Managed Postgres services are not supported for now.
+7. Before the label goes past beta:
    - ~~a SQL hint function, so a writer can announce a change from inside its own transaction~~
      (done: `vitral_ext_hint`);
-   - measurements on managed Postgres vendors, where roles, `ENABLE ALWAYS` triggers and the
-     COMMIT-time step may behave differently;
    - more real-world use, in particular of the cases listed in gap 10.
