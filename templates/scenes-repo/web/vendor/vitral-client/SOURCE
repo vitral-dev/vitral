@@ -1,0 +1,17 @@
+These files are byte-for-byte copies from the Vitral engine repository, https://github.com/vitral-dev/vitral:
+
+  client/vitral.ts   ->  vitral.ts   (VitralClient, makeApi: the WebSocket client)
+  client/react.tsx   ->  react.tsx   (VitralProvider, useQuery, useMutation, useVitralAuth, ...)
+  client/LICENSE     ->  LICENSE     (MIT)
+
+Engine version: 0.1.0 (see VERSION), commit 377ff1f8c78d.
+The three files have not changed since commit 69e9ab0fe598.
+
+Why a copy: `@vitral-dev/client` is not on npm. In the engine repository it is a private package at
+version 0.0.0. The app imports it by that name, and tsconfig.json and vite.config.ts map the name to
+this folder.
+
+Do not edit these files. To update them, copy the same three files from the engine version you run
+and change VERSION and the commit above. Once `@vitral-dev/client` is published, delete this folder
+and the two aliases, and add the package to `dependencies` in package.json at the version your
+engine documents.
