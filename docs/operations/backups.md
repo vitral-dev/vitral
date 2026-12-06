@@ -262,7 +262,8 @@ role in `DATABASE_URL`:
   role, add `--role=<engine role>`, or change the owners afterwards.
 - **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
   `documents` that your writer roles hold are lost, so every direct writer fails with `permission
-  denied` until you grant them again (step 2 below). The `REVOKE EXECUTE ... FROM PUBLIC` the
+  denied` until you grant them again (step 2 below). So is the `EXECUTE` on `vitral_ext_hint` that
+  you granted to the roles that call it (step 4 below). The `REVOKE EXECUTE ... FROM PUBLIC` the
   install put on the `vitral_*` functions is lost too (see
   [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup,
   and at the next start the engine runs no DDL when the fingerprint matches its settings and all
@@ -287,8 +288,11 @@ role in `DATABASE_URL`:
    restored cursor and the restored failure counts.
 4. Run `DELETE FROM schema_state WHERE name = 'ext_capture'`, set `VITRAL_EXTERNAL_WRITES` and
    start the engine (step 3 of Restoring). With no fingerprint the install runs in full, the
-   revokes included, and the capture is back. Writers can start again. If the backup was taken
-   with the feature off there is no such row, and the `DELETE` changes nothing.
+   revokes included, and the capture is back. Then run `GRANT EXECUTE ON FUNCTION
+   <schema>.vitral_ext_hint(text, text, text[], boolean)` to the writer roles that call it again
+   (the function exists only once the install has run; until then those writers get `42501`).
+   Writers can start again. If the backup was taken with the feature off there is no such row, and
+   the `DELETE` changes nothing.
 5. Only for a partial restore, or for raw writes made while the feature was off: announce each
    table whose documents the restore replaced, if live queries read it, with
    `POST /admin/external-write` and `"tenantId": "*"` (the route answers 409 until the feature is

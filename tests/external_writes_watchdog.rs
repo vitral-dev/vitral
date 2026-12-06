@@ -268,6 +268,41 @@ async fn a_dropped_hint_function_is_created_again_and_no_change_is_announced() {
 }
 
 #[tokio::test]
+async fn a_dropped_hint_function_does_not_hide_a_fingerprint_that_changed_without_an_install() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    let repairs = counter(Counter::ExtWatchdogRepairs);
+
+    // The watchdog has seen its own install recorded (it compares install times with it).
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+
+    // A schema restored from a dump of an older release: every trigger is there, the recorded
+    // fingerprint is not ours and is older than our install, and the hint function is missing. One
+    // call is one transaction, so a round sees both changes or neither.
+    run(
+        &mut psql,
+        "DROP FUNCTION vitral_ext_hint(text, text, text[], boolean); \
+         UPDATE schema_state SET hash = 'restored', applied_at = applied_at - interval '1 hour' \
+          WHERE name = 'ext_capture'",
+    )
+    .await;
+    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    let rounds = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= rounds + 2);
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM pg_proc WHERE proname = 'vitral_ext_hint' \
+                      AND pronamespace = current_schema()::regnamespace")
+            .await,
+        1
+    );
+    assert_eq!(hint_commits(pool).await, 1, "the repair is announced once, as for a missing trigger");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
     let _one = ONE_AT_A_TIME.lock().await;
     let server = start("orders", 1).await;

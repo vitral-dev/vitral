@@ -308,8 +308,12 @@ the catalogs, on a connection of its own, and checks that:
 
 - the four statement triggers on `documents` and the constraint trigger on `ext_mark` exist and are
   `ENABLE ALWAYS`;
-- the functions `vitral_ext_hint` and `vitral_ext_stage_as` exist: a dropped one is logged and the
-  capture is reinstalled, but nothing is announced, because no write was missed;
+- the functions `vitral_ext_hint` and `vitral_ext_stage_as` exist, with the argument list of the
+  install, and are `SECURITY DEFINER`: one that is not is logged and the capture is reinstalled,
+  but nothing is announced, because no write was missed. A function that was dropped comes back
+  **without its grants**: grant `EXECUTE` on `vitral_ext_hint` to your writer roles again (see [In
+  the writer's own transaction](#in-the-writers-own-transaction)), or their calls fail with
+  `42501`;
 - a fingerprint is recorded for the install, and, if it is not the one this configuration
   produces, that it is not a different process's (see
   [Processes with different settings](#processes-with-different-settings));
@@ -398,7 +402,9 @@ further round, while it lasts).
 - `ext_watchdog_repairs`: reinstalls this process ran after a round found the capture broken. It
   is not counted when another process put the capture back first (the repair then finds it
   healthy and changes nothing; the announcement is still made), nor when the check after the
-  install failed (that one is a failure, below, and is still announced).
+  install failed (that one is a failure, below, and is still announced). A reinstall that only
+  put back a missing hint function counts here too, although no capture broke, so it also fires the
+  `ext_capture_broken` alert.
 - `ext_watchdog_failures`: a repair (including one whose check after the install failed) or an
   announcement that failed, or a round from the third in a row in which the checks could not run;
   one per failure, so a round can count more than one.
@@ -583,12 +589,14 @@ with `documents`.
 
 **When it refuses.** The hint only stages the announcement; the flush trigger on `ext_mark` delivers
 it. If that trigger is missing or not `ENABLE ALWAYS`, the call fails with SQLSTATE `55000` and
-stages nothing, so nothing piles up unseen. (An engine that is switched off by a release older than
-this function drops the triggers and leaves `vitral_ext_hint` behind. Drop it by hand before going
-back with the feature off, or leave it: it refuses.) The
-[watchdog](#the-watchdog) also checks that `vitral_ext_hint` and `vitral_ext_stage_as` exist, and
-reinstalls them if one was dropped. The checks of the arguments assume a database in UTF8 (the byte
-limits are UTF-8 bytes).
+stages nothing, so nothing piles up unseen. The mark that arms the flush is a row, written by the
+function itself: a session that sets the `vitral.ext_mark` setting by hand cannot make the call skip
+it. (An engine that is switched off by a release older than this function drops the triggers and
+leaves `vitral_ext_hint` behind, where it refuses. A start of this release with the feature off
+drops it, with the rest.) The [watchdog](#the-watchdog) also checks that `vitral_ext_hint` and
+`vitral_ext_stage_as` exist, and reinstalls them if one was dropped. A function that comes back this
+way has **no grants**: run the `GRANT EXECUTE` above again for the writer roles, or they get
+`42501`. The checks of the arguments assume a database in UTF8 (the byte limits are UTF-8 bytes).
 
 ## What the writer must know
 

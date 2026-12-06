@@ -11,9 +11,11 @@
 //!   `ext_watchdog_repairs`. A repair that fails (the objects belong to another role, for
 //!   example) is logged and counted in `ext_watchdog_failures`; the engine keeps running and the
 //!   next round tries again.
-//! - The functions of the SQL hint (`vitral_ext_hint`, `vitral_ext_stage_as`) must exist. A missing
-//!   one is logged and the capture is reinstalled the same way, but nothing is announced: no write
-//!   was missed because of it.
+//! - The functions of the SQL hint (`vitral_ext_hint`, `vitral_ext_stage_as`) must exist with the
+//!   argument list of the install and be `SECURITY DEFINER`. One that does not is logged and the
+//!   capture is reinstalled the same way, but nothing is announced: no write was missed because of
+//!   it. The reinstall is counted in `ext_watchdog_repairs` like any other, so it also fires the
+//!   `ext_capture_broken` alert.
 //! - A recorded fingerprint that is not this configuration's, with every trigger in place, is not
 //!   repaired when another process installed it after this one did: that process runs another
 //!   configuration (a rolling deploy, a worker with a different environment), and reinstalling
@@ -231,10 +233,13 @@ impl Watchdog {
                 self.other = None;
             }
             // Every trigger is in place, so nothing was missed: only another process's install of
-            // another configuration. Putting this one back would be undone by that process.
-            Some(recorded) if problems.is_empty() && missing.is_empty() => {
+            // another configuration. Putting this one back would be undone by that process. A
+            // missing hint function is not left alone, but it does not hide a fingerprint that
+            // changed without a new install: that one is still a problem (the schema may have been
+            // restored from an older dump), and the repair below then announces it.
+            Some(recorded) if problems.is_empty() => {
                 if self.installed.is_none_or(|ours| recorded.applied_micros > ours) {
-                    if self.other != Some(recorded.applied_micros) {
+                    if missing.is_empty() && self.other != Some(recorded.applied_micros) {
                         self.other = Some(recorded.applied_micros);
                         metrics::bump(Counter::ExtWatchdogDisagreements, 1);
                         eprintln!(

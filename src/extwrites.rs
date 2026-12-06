@@ -290,8 +290,16 @@ create unlogged table if not exists ext_pending (
   wide boolean not null default false
 );
 -- The `commits.origin` the flush writes for what a row stages: `ext` for the triggers, `ext-hint`
--- or `ext-notify` for `vitral_ext_hint`. Added to an install made before the function existed.
-alter table ext_pending add column if not exists origin text not null default 'ext';
+-- or `ext-notify` for `vitral_ext_hint`. Added to an install made before the function existed,
+-- and only then: the ALTER takes a lock that blocks every writer, which a reinstall of an install
+-- that has the column (the watchdog's repair, say) must not do.
+do $do$
+begin
+  if not exists (select 1 from pg_attribute
+                  where attrelid = 'ext_pending'::regclass and attname = 'origin' and not attisdropped) then
+    alter table ext_pending add column origin text not null default 'ext';
+  end if;
+end $do$;
 create index if not exists ext_pending_xid on ext_pending (xid);
 create unlogged table if not exists ext_mark (xid xid8 not null default pg_current_xact_id());
 create index if not exists ext_mark_xid on ext_mark (xid);
@@ -370,6 +378,9 @@ $fn$;
 /// setting; setting it after the insert would leave it stuck and lose statements 2..n. The staging
 /// insert and the arming are outside any EXCEPTION block (no subtransaction per statement).
 const STAGE_SQL: &str = r#"
+-- An earlier build of this function installed a four-argument `vitral_ext_stage` with a default.
+-- Left next to the three-argument one it would make every capture call ambiguous.
+drop function if exists vitral_ext_stage(jsonb, text[], boolean, text);
 create or replace function vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean)
 returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
 declare x text := pg_current_xact_id()::text;
@@ -385,6 +396,11 @@ end $fn$;
 -- function of its own, not an overload of the one above that has a default: a process that
 -- installs the three-argument text above (an older engine, or a rollback) must not find a second
 -- function that a three-argument call also matches, which would make every capture call ambiguous.
+--
+-- It arms on the mark row, not on the setting alone: any session can set `vitral.ext_mark` to its
+-- own transaction id, and a hint that trusted the setting would stage rows that no flush ever
+-- delivers or deletes. The setting is still written, so the triggers' staging does not insert a
+-- second mark.
 create or replace function vitral_ext_stage_as(p_changes jsonb, p_tenants text[], p_wide boolean,
                                                p_origin text)
 returns void language plpgsql security definer set search_path = pg_catalog, @SCHEMA@, pg_temp as $fn$
@@ -392,7 +408,7 @@ declare x text := pg_current_xact_id()::text;
 begin
   insert into @SCHEMA@.ext_pending (changes, tenants, wide, origin)
   values (p_changes, p_tenants, p_wide, p_origin);
-  if coalesce(current_setting('vitral.ext_mark', true), '') <> x then
+  if not exists (select 1 from @SCHEMA@.ext_mark where xid = pg_current_xact_id()) then
     perform set_config('vitral.ext_mark', x, true);
     insert into @SCHEMA@.ext_mark default values;
   end if;
@@ -701,6 +717,7 @@ drop function if exists vitral_ext_flush();
 drop function if exists vitral_ext_hint(text, text, text[], boolean);
 drop function if exists vitral_ext_stage_as(jsonb, text[], boolean, text);
 drop function if exists vitral_ext_stage(jsonb, text[], boolean);
+drop function if exists vitral_ext_stage(jsonb, text[], boolean, text);
 drop function if exists vitral_ext_allowed(text);
 drop function if exists vitral_ext_slim(jsonb);
 drop function if exists vitral_ext_untrusted(text, jsonb);
@@ -795,7 +812,9 @@ pub async fn ensure_with(
         .map_err(|err| format!("{err} in: external writes"))?;
     let installed = installed_triggers(pool, &schema).await?;
     if !cfg.enabled() {
-        if installed == 0 {
+        // The hint functions count too: a release that switched the capture off before this one
+        // existed drops the triggers and leaves them.
+        if installed == 0 && installed_hint_functions(pool, &schema).await? == 0 {
             return Ok(());
         }
         return match run_locked(pool, &Job::Remove, rust_key).await {
@@ -956,27 +975,53 @@ fn trigger_problems(found: &[(String, String, String)]) -> Vec<String> {
     problems
 }
 
-/// The functions of the SQL hint, which the triggers do not need but a writer's call does.
-const HINT_FUNCTIONS: [&str; 2] = ["vitral_ext_hint", "vitral_ext_stage_as"];
+/// The functions of the SQL hint, which the triggers do not need but a writer's call does, with
+/// their argument types.
+const HINT_FUNCTIONS: [(&str, &str); 2] = [
+    ("vitral_ext_hint", "text, text, text[], boolean"),
+    ("vitral_ext_stage_as", "jsonb, text[], boolean, text"),
+];
 
-/// One line for each of [`HINT_FUNCTIONS`] that `schema` does not have.
+/// One line for each of [`HINT_FUNCTIONS`] that `schema` does not have, with that argument list,
+/// or has without `SECURITY DEFINER`.
 async fn hint_function_problems<'e>(
     db: impl sqlx::PgExecutor<'e>,
     schema: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let found: Vec<String> = sqlx::query_scalar(
-        "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = $1 AND p.proname = ANY($2)",
+    let signatures: Vec<String> = HINT_FUNCTIONS
+        .iter()
+        .map(|(name, args)| format!("{}.{name}({args})", quote_ident(schema)))
+        .collect();
+    // In the order of `signatures`: the `SECURITY DEFINER` flag, or null for no such function.
+    let found: Vec<Option<bool>> = sqlx::query_scalar(
+        "SELECT p.prosecdef FROM unnest($1::text[]) WITH ORDINALITY s(sig, n) \
+         LEFT JOIN pg_proc p ON p.oid = to_regprocedure(s.sig) ORDER BY s.n",
     )
-    .bind(schema.to_string())
-    .bind(HINT_FUNCTIONS.map(String::from).to_vec())
+    .bind(signatures)
     .fetch_all(db)
     .await?;
     Ok(HINT_FUNCTIONS
         .iter()
-        .filter(|name| !found.iter().any(|f| f == *name))
-        .map(|name| format!("function {name} is missing"))
+        .zip(found)
+        .filter_map(|((name, args), definer)| match definer {
+            None => Some(format!("function {name}({args}) is missing")),
+            Some(false) => Some(format!("function {name}({args}) is not SECURITY DEFINER")),
+            Some(true) => None,
+        })
         .collect())
+}
+
+/// How many of the functions of the SQL hint `schema` has (by name, whatever the arguments).
+async fn installed_hint_functions(pool: &PgPool, schema: &str) -> Result<i64, String> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.proname = ANY($2)",
+    )
+    .bind(schema)
+    .bind(HINT_FUNCTIONS.map(|(name, _)| name.to_string()).to_vec())
+    .fetch_one(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))
 }
 
 /// The fingerprint recorded in `schema_state`.

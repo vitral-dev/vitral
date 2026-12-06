@@ -77,6 +77,59 @@ async fn fails(conn: &mut PgConnection, sql: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn a_session_that_sets_the_arming_variable_cannot_keep_a_hint_from_being_delivered() {
+    let server = start("gadgets").await;
+    let c = WsClient::connect(&server.url).await.unwrap();
+    sub_list(&c, "a", "gadgets", "A").await;
+    let pool = server.pool();
+
+    // With the triggers on: a captured write after the hint finds it armed and adds no second
+    // mark, and the transaction still makes one commit, with the origin of a raw write.
+    let mut on = raw(&server).await;
+    run(
+        &mut on,
+        &format!(
+            "BEGIN; SELECT set_config('vitral.ext_mark', pg_current_xact_id()::text, true); \
+             SELECT vitral_ext_hint('gadgets', 'A'); {}; COMMIT;",
+            gadget_sql("g2", "A")
+        ),
+    )
+    .await;
+    wait_ids(&c, "a", &["g2"]).await;
+    quiesce(&server, &c).await;
+    assert_staging_empty(pool).await;
+    let commits = hint_commits(pool).await;
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert_eq!(commits[0].0, "ext");
+
+    // The setting says "already armed" before the hint runs. The hint must arm on its own mark
+    // row: with no mark the flush never runs and the staged rows would stay for good.
+    let mut psql = raw_without_triggers(&server).await;
+    run(
+        &mut psql,
+        &format!(
+            "BEGIN; SELECT set_config('vitral.ext_mark', pg_current_xact_id()::text, true); {}; \
+             SELECT vitral_ext_hint('gadgets', 'A', ARRAY['g1']); \
+             SELECT vitral_ext_hint('gadgets', 'A'); COMMIT;",
+            gadget_sql("g1", "A")
+        ),
+    )
+    .await;
+    wait_ids(&c, "a", &["g1", "g2"]).await;
+    quiesce(&server, &c).await;
+    assert_staging_empty(pool).await;
+    let commits = hint_commits(pool).await;
+    assert_eq!(commits.len(), 2, "one commit for the transaction: {commits:?}");
+    assert_eq!(commits[1].0, "ext-hint");
+
+    // Later transactions of the same session are not affected.
+    run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+    assert_staging_empty(pool).await;
+    assert_eq!(hint_commits(pool).await.len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_hint_in_a_committed_transaction_re_runs_the_tenant_it_names_and_no_other() {
     let server = start("gadgets").await;
     let c = WsClient::connect(&server.url).await.unwrap();
@@ -852,5 +905,98 @@ async fn the_health_check_reports_a_dropped_hint_function_and_the_repair_puts_it
     }
     let mut psql = raw(&server).await;
     run(&mut psql, "SELECT vitral_ext_hint('gadgets', 'A')").await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_four_argument_stage_function_from_an_earlier_build_is_dropped_by_the_next_install() {
+    let cfg = Config::parse("gadgets").unwrap();
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    let s = format!("\"{}\"", server.schema());
+
+    // What that build left: a stage function with a fourth argument that has a default, so that a
+    // call with three arguments matches it as well as the real one.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {s}.vitral_ext_stage(p_changes jsonb, p_tenants text[], p_wide boolean, \
+                                              p_origin text DEFAULT 'ext') \
+         RETURNS void LANGUAGE sql AS 'SELECT 1'; \
+         UPDATE {s}.schema_state SET hash = 'previous' WHERE name = 'ext_capture'"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(count(pool, &function_count("vitral_ext_stage")).await, 2);
+
+    assert!(vitral::extwrites::repair(pool, &cfg).await.unwrap());
+    assert_eq!(count(pool, &function_count("vitral_ext_stage")).await, 1);
+    let mut psql = raw(&server).await;
+    run(&mut psql, &gadget_sql("g1", "A")).await;
+    assert_eq!(hint_commits(pool).await.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_hint_function_that_is_not_security_definer_is_reported_and_repaired() {
+    let cfg = Config::parse("gadgets").unwrap();
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    sqlx::raw_sql("ALTER FUNCTION vitral_ext_hint(text, text, text[], boolean) SECURITY INVOKER")
+        .execute(pool)
+        .await
+        .unwrap();
+    let state = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+    assert!(state.problems.is_empty(), "{:?}", state.problems);
+    assert!(
+        state
+            .missing_functions
+            .iter()
+            .any(|p| p.contains("vitral_ext_hint") && p.contains("SECURITY DEFINER")),
+        "{:?}",
+        state.missing_functions
+    );
+    assert!(vitral::extwrites::repair(pool, &cfg).await.unwrap());
+    let state = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+    assert!(state.problems.is_empty() && state.missing_functions.is_empty());
+
+    // Another function of that name, with other arguments, is not the hint.
+    sqlx::raw_sql(
+        "DROP FUNCTION vitral_ext_hint(text, text, text[], boolean); \
+         CREATE FUNCTION vitral_ext_hint(a integer) RETURNS void LANGUAGE sql SECURITY DEFINER \
+         AS 'SELECT 1'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let state = vitral::extwrites::capture_state(pool, &cfg).await.unwrap();
+    assert!(
+        state
+            .missing_functions
+            .iter()
+            .any(|p| p.contains("vitral_ext_hint") && p.contains("is missing")),
+        "{:?}",
+        state.missing_functions
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn turning_the_feature_off_drops_hint_functions_left_without_their_triggers() {
+    let server = start("gadgets").await;
+    let pool = server.pool();
+    // What a release older than this function leaves when it is switched off: no triggers, and the
+    // functions it did not know about.
+    sqlx::raw_sql(
+        "DROP TRIGGER vitral_ext_ins ON documents; DROP TRIGGER vitral_ext_upd ON documents; \
+         DROP TRIGGER vitral_ext_del ON documents; DROP TRIGGER vitral_ext_trunc ON documents; \
+         DROP TRIGGER vitral_ext_flush ON ext_mark",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(count(pool, HINT_FUNCTIONS).await, 1);
+
+    vitral::extwrites::ensure(pool, &Config::off()).await.unwrap();
+    assert_eq!(functions(pool).await, 0);
     server.shutdown().await;
 }
