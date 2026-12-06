@@ -25,6 +25,17 @@
 //! - No role other than the engine's and the schema's owner may hold `CREATE` on the schema (the
 //!   boot check). A holder is logged and counted in `ext_schema_create_exposed`. Nothing else
 //!   happens: revoking is for the operator.
+//! - The capture objects must be owned by a trusted role and closed to the others (the boot check,
+//!   `extwrites::ownership_problems`): the functions, the staging tables, `documents` and
+//!   `commits` owned by a trusted role; no `EXECUTE`, write (on a table or a column), `TRIGGER`,
+//!   `REFERENCES` or sequence `UPDATE` for anyone else (a role the engine is a member of included),
+//!   except `EXECUTE` on `vitral_ext_hint` for the roles the operator granted it to, never
+//!   `PUBLIC`; no other trigger on those tables that runs a function of an untrusted owner; and
+//!   the `SECURITY DEFINER` functions still pinned. A role that can connect and is a member of
+//!   `pg_write_all_data` or `pg_maintain` is counted too, though start-up only warns about it.
+//!   A problem is logged once with the statements that fix it, and the number of them is
+//!   `ext_owner_problems`. Never repaired: a reinstall cannot change an owner, and a role that is
+//!   not the owner cannot replace the objects. The engine keeps running.
 //!
 //! Writes made while a trigger was off were not recorded, so after a repair one global change is
 //! announced (a `('*', '*')` `ext-hint` commit, the one a `TRUNCATE` makes): subscribers re-run and
@@ -79,6 +90,7 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
         cfg: cfg.clone(),
         owed: false,
         exposed: Vec::new(),
+        unowned: Vec::new(),
         installed: None,
         other: None,
         streak: Streak::default(),
@@ -157,6 +169,8 @@ struct Watchdog {
     owed: bool,
     /// The holders of `CREATE` last reported, so a standing exposure is logged once.
     exposed: Vec<String>,
+    /// The ownership and privilege problems last reported, so a standing one is logged once.
+    unowned: Vec<String>,
     /// When this configuration's fingerprint was last seen recorded (microseconds since the
     /// epoch, the database's clock): the install of this process, or of another one with the same
     /// configuration.
@@ -171,7 +185,10 @@ impl Watchdog {
         metrics::bump(Counter::ExtWatchdogChecks, 1);
         let schema_failed = self.check_schema().await;
         let capture_failed = self.check_capture().await;
-        if self.streak.note(schema_failed || capture_failed) {
+        // After the repair, which puts back the revokes and the `SECURITY DEFINER` settings it
+        // owns: what is left is what a reinstall cannot fix.
+        let owners_failed = self.check_owners().await;
+        if self.streak.note(schema_failed || capture_failed || owners_failed) {
             metrics::bump(Counter::ExtWatchdogFailures, 1);
             eprintln!(
                 "vitral: external writes watchdog: the checks could not run for \
@@ -209,6 +226,43 @@ impl Watchdog {
                 metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
                 eprintln!(
                     "vitral: external writes watchdog: could not check the schema privileges: {err}"
+                );
+                true
+            }
+        }
+    }
+
+    /// `true` if the check could not run. A problem is only reported: a reinstall cannot change who
+    /// owns an object, and a role that is not its owner cannot replace it.
+    async fn check_owners(&mut self) -> bool {
+        match extwrites::ownership_problems(&self.probe).await {
+            Ok(problems) => {
+                metrics::set(Counter::ExtOwnerProblems, problems.len() as u64);
+                if problems != self.unowned {
+                    if problems.is_empty() {
+                        eprintln!(
+                            "vitral: external writes watchdog: the capture objects are owned and \
+                             protected as the install leaves them again"
+                        );
+                    } else {
+                        eprintln!(
+                            "vitral: external writes watchdog: the capture objects are not owned \
+                             or protected as the capture needs (its functions run as their \
+                             owner, so no other role may own them, call them or write its \
+                             tables). Not reinstalling: that cannot fix it, and the engine does \
+                             not change owners or privileges. Run these statements:{}",
+                            extwrites::problem_list(&problems)
+                        );
+                    }
+                    self.unowned = problems;
+                }
+                false
+            }
+            Err(err) => {
+                metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
+                eprintln!(
+                    "vitral: external writes watchdog: could not check who owns the capture \
+                     objects: {err}"
                 );
                 true
             }

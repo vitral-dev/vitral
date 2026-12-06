@@ -260,6 +260,25 @@ role in `DATABASE_URL`:
   --no-privileges`), that role owns every restored object and, because of `--no-privileges`, the
   engine's role has no access to them, so the engine cannot run. Run the restore as the engine's
   role, add `--role=<engine role>`, or change the owners afterwards.
+
+  With the feature on, the engine checks who owns the capture objects at every start, also when
+  the restored fingerprint matches and no DDL runs (see [Privileges](external-writes.md#turn-it-on)).
+  After a restore by another role, once the engine's role has access again, it refuses to start and
+  lists each `vitral_*` function, each staging table, `documents` and `commits` that the other role
+  owns, with the statement to run, for example `ALTER FUNCTION "public".vitral_ext_stage(jsonb,
+  text[], boolean) OWNER TO "vitral"` or `ALTER TABLE "public".documents OWNER TO "vitral"`. It
+  does this before it installs anything, so the refused start has changed nothing. Run the
+  statements as the restoring role or a superuser, and start again. An owner that is the schema's
+  owner (or a member of it) is accepted, but if the engine's role is not that owner or a member of
+  it, the engine can no longer replace or repair those objects: it starts with a warning, and a
+  later install with other settings, an upgrade or a watchdog repair fails with `must be owner`
+  until you change the owner to the engine's role. That is the case for `public` on PostgreSQL 14
+  and older (owned by `postgres`) and for a database owned by the superuser that restored it. On
+  PostgreSQL 15+ with the usual `CREATE DATABASE app OWNER app`, `public` belongs to
+  `pg_database_owner`, so the trusted roles are `app` and its members: a superuser that restored
+  with `--no-owner` is in neither set, and the start is refused (see
+  [Privileges](external-writes.md#turn-it-on)). While the engine runs, the
+  [watchdog](external-writes.md#the-watchdog) reports the same problems and does not reinstall.
 - **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
   `documents` that your writer roles hold are lost, so every direct writer fails with `permission
   denied` until you grant them again (step 2 below). So is the `EXECUTE` on `vitral_ext_hint` that
@@ -267,8 +286,10 @@ role in `DATABASE_URL`:
   install put on the `vitral_*` functions is lost too (see
   [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup,
   and at the next start the engine runs no DDL when the fingerprint matches its settings and all
-  five triggers are present and `ENABLE ALWAYS`. It does not put the revokes back; step 4 below
-  removes the fingerprint so that the install does.
+  five triggers are present and `ENABLE ALWAYS`. It does not put the revokes back, and the start
+  then **refuses**, because `PUBLIC` can call the capture functions (the ownership check above
+  lists them with the `REVOKE` to run); step 4 below removes the fingerprint so that the install
+  puts the revokes back before the check.
 - **The cursor and the failed documents.** `ext_reconcile_state` comes back as it was at the
   backup. If the dump has none (the backup is older than the first start with the feature on) the
   live table is left alone, and its cursor can be higher than the restored commit numbers: the
@@ -281,7 +302,9 @@ role in `DATABASE_URL`:
 
 1. Stop the engine and restore (steps 1 and 2 of [Restoring](#restoring)). Keep direct writers
    stopped until step 4 is done.
-2. Grant DML on `documents` to the writer roles again.
+2. Grant DML on `documents` to the writer roles again, and `EXECUTE` on `vitral_ext_hint` to the
+   roles that announce their own changes (the function is in the backup only if it was taken with
+   the feature on; otherwise grant it after step 4). The install keeps such a grant when it runs.
 3. If the dump has no `ext_reconcile_state` (the backup is older than the first start with the
    feature on), run `DELETE FROM ext_reconcile_state` and `DELETE FROM ext_reconcile_skipped`. The
    engine creates the cursor row again at 0. Otherwise leave both: the reconciler resumes from the
