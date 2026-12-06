@@ -72,8 +72,8 @@ pub struct Config {
     /// table (and global ones, for the global scope) are merged into one re-run this many seconds
     /// later. 0 delivers every one at once. Delivery only: validation sees them at once.
     pub global_min_secs: u64,
-    /// Seconds between checks that the triggers are still installed and enabled, the fingerprint
-    /// still matches and no other role can create objects in the schema (`extwatchdog.rs`). A
+    /// Seconds between checks that the triggers are still installed and enabled, a fingerprint is
+    /// recorded and no other role can create objects in the schema (`extwatchdog.rs`). A
     /// broken capture is reinstalled by the check that finds it. 0 turns the checks off.
     pub watchdog_secs: u64,
 }
@@ -756,21 +756,26 @@ fn trigger_table(name: &str) -> &'static str {
     }
 }
 
-/// What is wrong with the installed capture, one line each (none: it is as installed). Reads the
-/// catalogs and one `schema_state` row: each of the five triggers must exist on its table and be
-/// `ENABLE ALWAYS`, and the recorded fingerprint must be the one `cfg` produces.
-pub async fn capture_problems(pool: &PgPool, cfg: &Config) -> Result<Vec<String>, String> {
-    let schema = current_schema(pool).await?;
-    let found: Vec<(String, String, String)> = sqlx::query_as(
+/// The capture triggers of `schema` as the catalog has them: name, table and `tgenabled`.
+async fn trigger_rows<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    schema: &str,
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
         "SELECT t.tgname::text, c.relname::text, t.tgenabled::text FROM pg_trigger t \
          JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname = $1 AND t.tgname = ANY($2) AND NOT t.tgisinternal",
     )
-    .bind(schema.clone())
+    .bind(schema.to_string())
     .bind(TRIGGERS.map(String::from).to_vec())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
-    .map_err(|err| format!("{err} in: external writes"))?;
+}
+
+/// What is wrong with the triggers in `found`, one line each: each of the five must exist on its
+/// table and be `ENABLE ALWAYS`. The install and the watchdog both use this, so they agree on
+/// what a healthy capture is.
+fn trigger_problems(found: &[(String, String, String)]) -> Vec<String> {
     let mut problems = Vec::new();
     for name in TRIGGERS {
         let table = trigger_table(name);
@@ -787,56 +792,57 @@ pub async fn capture_problems(pool: &PgPool, cfg: &Config) -> Result<Vec<String>
             Some(_) => {}
         }
     }
-    let recorded: Option<String> =
-        sqlx::query_scalar("SELECT hash FROM schema_state WHERE name = $1")
-            .bind(STATE_NAME.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(|err| format!("{err} in: external writes"))?;
-    if recorded.as_deref() != Some(fingerprint(&install_sql(&schema, cfg)).as_str()) {
-        problems.push(match recorded {
-            None => "no install fingerprint is recorded".to_string(),
-            Some(_) => {
-                "the recorded install fingerprint is not the one this configuration produces"
-                    .to_string()
-            }
-        });
+    problems
+}
+
+/// The fingerprint recorded in `schema_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// It is the one this configuration produces.
+    pub ours: bool,
+    /// When it was written, in microseconds since the epoch (the database's clock).
+    pub applied_micros: i64,
+}
+
+/// The installed capture as the watchdog finds it.
+#[derive(Debug)]
+pub struct Capture {
+    /// What needs a reinstall, one line each: a trigger that is missing or not `ENABLE ALWAYS`, or
+    /// no recorded fingerprint. Empty: the capture is working.
+    pub problems: Vec<String>,
+    /// The recorded fingerprint, if there is one. A fingerprint that is not this configuration's
+    /// is not a problem by itself (see `extwatchdog.rs`): another process may have installed its
+    /// own.
+    pub recorded: Option<Recorded>,
+}
+
+/// Reads the catalogs and one `schema_state` row.
+pub async fn capture_state(pool: &PgPool, cfg: &Config) -> Result<Capture, String> {
+    let schema = current_schema(pool).await?;
+    let found = trigger_rows(pool, &schema)
+        .await
+        .map_err(|err| format!("{err} in: external writes"))?;
+    let mut problems = trigger_problems(&found);
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT hash, (extract(epoch FROM applied_at) * 1000000)::bigint \
+         FROM schema_state WHERE name = $1",
+    )
+    .bind(STATE_NAME.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| format!("{err} in: external writes"))?;
+    let want = fingerprint(&install_sql(&schema, cfg));
+    let recorded = row.map(|(hash, applied_micros)| Recorded { ours: hash == want, applied_micros });
+    if recorded.is_none() {
+        problems.push("no install fingerprint is recorded".to_string());
     }
-    Ok(problems)
+    Ok(Capture { problems, recorded })
 }
 
 /// [`create_holders`] for the schema of `pool`.
 pub async fn schema_create_holders(pool: &PgPool) -> Result<Vec<String>, String> {
     let schema = current_schema(pool).await?;
     create_holders(pool, &schema).await
-}
-
-/// The document tables the capture covers, for a table-wide announcement: the names in the
-/// allowlist, and, for a pattern, the tables that have rows now (a table that only a pattern
-/// matches and that has no rows left is not listed).
-pub async fn captured_tables(pool: &PgPool, cfg: &Config) -> Result<Vec<String>, String> {
-    let mut tables: BTreeSet<String> = cfg
-        .patterns
-        .iter()
-        .filter(|p| !p.contains('*') && cfg.allows(p))
-        .cloned()
-        .collect();
-    if cfg.patterns.iter().any(|p| p.contains('*')) {
-        // One probe of the primary key per table name, not a scan of `documents`.
-        let present: Vec<String> = sqlx::query_scalar(
-            "WITH RECURSIVE t AS ( \
-               (SELECT table_name FROM documents ORDER BY table_name LIMIT 1) \
-               UNION ALL \
-               SELECT (SELECT table_name FROM documents WHERE table_name > t.table_name \
-                        ORDER BY table_name LIMIT 1) FROM t WHERE t.table_name IS NOT NULL) \
-             SELECT table_name FROM t WHERE table_name IS NOT NULL",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|err| format!("{err} in: external writes"))?;
-        tables.extend(present.into_iter().filter(|t| cfg.allows(t)));
-    }
-    Ok(tables.into_iter().collect())
 }
 
 /// Roles, other than this one and the schema's owner, that may create objects in `schema`
@@ -977,16 +983,8 @@ async fn install_once(
             .bind(STATE_NAME)
             .fetch_optional(&mut *tx)
             .await?;
-    let present: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
-         JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = $1 AND t.tgname = ANY($2) AND NOT t.tgisinternal AND t.tgenabled = 'A'",
-    )
-    .bind(schema)
-    .bind(TRIGGERS.map(String::from).to_vec())
-    .fetch_one(&mut *tx)
-    .await?;
-    if current.as_deref() == Some(print) && present == TRIGGERS.len() as i64 {
+    let healthy = trigger_problems(&trigger_rows(&mut *tx, schema).await?).is_empty();
+    if current.as_deref() == Some(print) && healthy {
         return Ok(tx.commit().await?);
     }
     // The key function first, and the parity check on it, before a trigger exists: on a mismatch

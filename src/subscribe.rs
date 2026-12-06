@@ -481,7 +481,8 @@ impl Engine {
             engine.kick.clone(),
             &ext,
             engine.cancel.subscribe(),
-        );
+        )
+        .await;
         spawn_listener(engine.clone());
         spawn_env_watch(engine.clone());
         spawn_sweeper(engine.clone());

@@ -1,7 +1,8 @@
 //! The watchdog of the external-writes capture (`src/extwatchdog.rs`): while the engine runs it
-//! finds a trigger that was disabled or dropped, reinstalls the capture and announces every
-//! captured table, and reports a role that can `CREATE` in the engine's schema. Its counters and
-//! the exposure gauge are process-wide, so this file is its own binary and its tests take one lock.
+//! finds a trigger that was disabled or dropped, reinstalls the capture and announces the change,
+//! leaves alone a fingerprint that another process installed, and reports a role that can `CREATE`
+//! in the engine's schema. Its counters and the exposure gauge are process-wide, so this file is
+//! its own binary and its tests take one lock.
 //! Each test starts its own engine in its own schema with an explicit configuration.
 use std::time::Duration;
 
@@ -34,6 +35,33 @@ async fn raw(server: &TestServer) -> PgConnection {
         .unwrap()
         .application_name("psql");
     PgConnection::connect_with(&opts).await.unwrap()
+}
+
+/// Drops a cluster-wide role (and what it was granted) when the test ends, even if an assertion
+/// failed first: a role outlives the schema it was granted on.
+struct RoleGuard(String);
+
+impl Drop for RoleGuard {
+    fn drop(&mut self) {
+        let role = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+                if let Ok(mut conn) = PgConnection::connect(&url).await {
+                    let _ = sqlx::raw_sql(&format!(
+                        "DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}"
+                    ))
+                    .execute(&mut conn)
+                    .await;
+                }
+            });
+        })
+        .join();
+    }
 }
 
 async fn run(conn: &mut PgConnection, sql: &str) {
@@ -160,7 +188,7 @@ async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
     wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
     wait_ids(&c, "s", &["o1"]).await;
-    assert_eq!(hint_commits(pool).await, 1, "one table-wide announcement for the one table");
+    assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs + 1);
     assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
     assert!(counter(Counter::ExtWatchdogChecks) > checks);
@@ -267,6 +295,7 @@ async fn a_role_that_can_create_in_the_schema_is_reported_and_nothing_stops() {
     );
     assert_eq!(counter(Counter::ExtSchemaCreateExposed), 0);
 
+    let _cleanup = RoleGuard(role.clone());
     run(
         &mut psql,
         &format!(
@@ -317,5 +346,155 @@ async fn interval_zero_starts_no_watchdog() {
     assert_eq!(enabled_triggers(pool).await, 4, "nobody put it back");
     assert_eq!(counter(Counter::ExtWatchdogChecks), checks);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    server.shutdown().await;
+}
+
+/// Polls until the count query returns `want`.
+async fn wait_count(pool: &PgPool, sql: &str, want: i64) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let got = count(pool, sql).await;
+        if got == want {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{sql}: wanted {want}, got {got}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn recorded_hash(pool: &PgPool) -> Option<String> {
+    sqlx::query_scalar("SELECT hash FROM schema_state WHERE name = 'ext_capture'")
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_process_with_another_configuration_is_reported_and_not_undone() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let mine = recorded_hash(pool).await.expect("installed at start");
+    let (repairs, failures, errors, disagreements) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogFailures),
+        counter(Counter::ExtWatchdogCheckErrors),
+        counter(Counter::ExtWatchdogDisagreements),
+    );
+
+    // Another engine on the same schema, with another allowlist, starts and installs its capture.
+    let other = Config::parse("orders,items").unwrap();
+    vitral::extwrites::ensure(pool, &other).await.unwrap();
+    let theirs = recorded_hash(pool).await.unwrap();
+    assert_ne!(theirs, mine);
+    wait_counter!(ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n > disagreements);
+
+    // Several more rounds: this one neither reinstalls its own version nor announces anything, so
+    // the two do not keep replacing each other, and the report is made once.
+    let checks = counter(Counter::ExtWatchdogChecks);
+    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 3);
+    assert_eq!(recorded_hash(pool).await.as_deref(), Some(theirs.as_str()));
+    assert_eq!(enabled_triggers(pool).await, 5);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
+    assert_eq!(counter(Counter::ExtWatchdogCheckErrors), errors);
+    assert_eq!(counter(Counter::ExtWatchdogDisagreements), disagreements + 1);
+    assert_eq!(hint_commits(pool).await, 0);
+
+    // A later install by a third process is reported again.
+    sqlx::query(
+        "UPDATE schema_state SET hash = 'a-third-configuration', applied_at = now() \
+         WHERE name = 'ext_capture'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    wait_counter!(ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n
+        > disagreements + 1);
+    assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
+    assert_eq!(hint_commits(pool).await, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fingerprint_that_is_missing_or_was_changed_without_an_install_is_installed_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start("orders", 1).await;
+    let pool = server.pool();
+    let c = WsClient::connect(&server.url).await.unwrap();
+    subscribe_orders(&c, "s").await;
+    let mine = recorded_hash(pool).await.expect("installed at start");
+    let (repairs, disagreements) = (
+        counter(Counter::ExtWatchdogRepairs),
+        counter(Counter::ExtWatchdogDisagreements),
+    );
+
+    // The hash differs and its time is not after this engine's install: not another process's
+    // install, so the capture is put back (a restore of `schema_state` from an older backup).
+    sqlx::query("UPDATE schema_state SET hash = 'stale' WHERE name = 'ext_capture'")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    assert_eq!(recorded_hash(pool).await.as_deref(), Some(mine.as_str()));
+    wait_count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext-hint'", 1).await;
+
+    // No fingerprint at all.
+    sqlx::query("DELETE FROM schema_state WHERE name = 'ext_capture'")
+        .execute(pool)
+        .await
+        .unwrap();
+    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
+    assert_eq!(recorded_hash(pool).await.as_deref(), Some(mine.as_str()));
+    assert_eq!(counter(Counter::ExtWatchdogDisagreements), disagreements);
+
+    // The capture records writes again.
+    let mut psql = raw(&server).await;
+    run(&mut psql, &doc_sql("o1")).await;
+    wait_ids(&c, "s", &["o1"]).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_one() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    // A pattern, so no table is named: `items` is matched only by it.
+    let server = start("*", 1).await;
+    let pool = server.pool();
+    let mut psql = raw(&server).await;
+    let orders = "SELECT count(*) FROM index_entries WHERE table_name = 'orders'";
+    let items = "SELECT count(*) FROM index_entries WHERE table_name = 'items'";
+    run(
+        &mut psql,
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('items', 'i1', 'A', '{\"id\":\"i1\",\"tenantId\":\"A\",\"kind\":\"k\",\"title\":\"t\"}', 1)",
+    )
+    .await;
+    wait_count(pool, items, 1).await;
+    let repairs = counter(Counter::ExtWatchdogRepairs);
+
+    // While the triggers are off a row is added to one table and the only row of the other is
+    // deleted: nothing is recorded, so the index has no entry for the first and a stale one for
+    // the second.
+    run(
+        &mut psql,
+        "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; \
+         ALTER TABLE documents DISABLE TRIGGER vitral_ext_del",
+    )
+    .await;
+    run(
+        &mut psql,
+        "INSERT INTO documents (table_name, id, tenant_id, data, version) VALUES \
+         ('orders', 'o1', 'A', '{\"id\":\"o1\",\"tenantId\":\"A\",\"status\":\"new\"}', 1)",
+    )
+    .await;
+    run(&mut psql, "DELETE FROM documents WHERE table_name = 'items'").await;
+    assert_eq!(count(pool, orders).await, 0);
+    assert_eq!(count(pool, items).await, 1);
+
+    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    wait_count(pool, orders, 1).await;
+    wait_count(pool, items, 0).await;
+    assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
     server.shutdown().await;
 }

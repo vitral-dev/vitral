@@ -57,7 +57,7 @@ not "resolve" a full disk.
 | `tenant_hot_spot` | warning | one tenant uses > 50 % of call time, with ≥ 5 calls/s of its own and at least one other tenant active | `0.5` (fraction) | 300 s / 120 s | `tenants` |
 | `tenant_limited` | warning | a tenant is being rejected by its [limits](limits.md) | `0` (rejections in the window) | 60 s / 600 s | sum of `tenants.top.<tenant>.quota.limited` |
 | `ext_wide_flood` | warning | more than 30 table-wide changes per minute from [writes made directly in Postgres](external-writes.md#table-wide-changes-arrive-late) | `30` (changes/min) | 120 s / 300 s | `counters.ext_wide_commits` |
-| `ext_capture_broken` | critical | the [watchdog](external-writes.md#the-watchdog) found the capture of writes made directly in Postgres broken and reinstalled it, or a check or a repair failed, in the window | `0` (events in the window) | 0 / 900 s | `counters.ext_watchdog_repairs + counters.ext_watchdog_failures` |
+| `ext_capture_broken` | critical | the [watchdog](external-writes.md#the-watchdog) found the capture of writes made directly in Postgres broken and reinstalled it, a repair or the announcement after it failed, or its checks failed three rounds in a row, in the window | `0` (events in the window) | 0 / 900 s | `counters.ext_watchdog_repairs + counters.ext_watchdog_failures` |
 | `ext_schema_exposed` | critical | some role other than the engine's can `CREATE` in the engine's schema (the capture functions run as the engine role) | `0` (roles) | 0 / 60 s | `counters.ext_schema_create_exposed` |
 
 Tenant rules carry the `tenantId` in the notification. For `tenant_hot_spot`, the "other tenant"
@@ -174,9 +174,10 @@ The tenant of a call is the tenant of a scoped server key or, otherwise, `args.t
 httpAction it is `?tenantId=`. It is used for metering, not for access control.
 
 With several processes, each one evaluates its own process-local rules (errors, latencies, CPU,
-tenants, `job_failed`, `cron_failed`, `tenant_limited`, `ext_wide_flood`, `ext_capture_broken`, `ext_schema_exposed`). The shared rules (`db_busy`,
-`job_backlog_growing`, `job_lag`, `cron_stalled`, `db_size`, `disk_free`, `backup_stale`) are
-evaluated only by the process with the job worker, so they are not reported twice.
+tenants, `job_failed`, `cron_failed`, `tenant_limited`, `ext_wide_flood`, `ext_capture_broken`,
+`ext_schema_exposed`). The shared rules (`db_busy`, `job_backlog_growing`, `job_lag`,
+`cron_stalled`, `db_size`, `disk_free`, `backup_stale`) are evaluated only by the process with the
+job worker, so they are not reported twice.
 `VITRAL_ALERTS_SHARED=1` or `=0` forces shared evaluation on or off in a process. `cron_stalled`
 additionally needs the worker, so `VITRAL_ALERTS_SHARED=1` on a process without one does not enable
 it.

@@ -5,20 +5,30 @@
 //! Every interval the task reads the catalogs (a few cheap queries, on a connection of its own):
 //!
 //! - The four statement triggers on `documents` and the constraint trigger on `ext_mark` must
-//!   exist and be `ENABLE ALWAYS`, and the fingerprint recorded in `schema_state` must be the one
-//!   this configuration installs. Otherwise the problem is logged and the capture is reinstalled
-//!   with the install of boot (the same advisory lock, `lock_timeout`, retries and tenant-key
-//!   check), counted in `ext_watchdog_repairs`. A repair that fails (the objects belong to another
-//!   role, for example) is logged and counted in `ext_watchdog_failures`; the engine keeps running
-//!   and the next round tries again.
+//!   exist and be `ENABLE ALWAYS`, and a fingerprint must be recorded in `schema_state`. Otherwise
+//!   the problem is logged and the capture is reinstalled with the install of boot (the same
+//!   advisory lock, `lock_timeout`, retries and tenant-key check), counted in
+//!   `ext_watchdog_repairs`. A repair that fails (the objects belong to another role, for
+//!   example) is logged and counted in `ext_watchdog_failures`; the engine keeps running and the
+//!   next round tries again.
+//! - A recorded fingerprint that is not this configuration's, with every trigger in place, is not
+//!   repaired when another process installed it after this one did: that process runs another
+//!   configuration (a rolling deploy, a worker with a different environment), and reinstalling
+//!   would make the two undo each other every round. It is logged once and counted in
+//!   `ext_watchdog_disagreements`. A fingerprint that changed without a new install (its time is
+//!   not after this process's own) is repaired like a missing trigger.
 //! - No role other than the engine's and the schema's owner may hold `CREATE` on the schema (the
 //!   boot check). A holder is logged and counted in `ext_schema_create_exposed`. Nothing else
 //!   happens: revoking is for the operator.
 //!
-//! Writes made while a trigger was off were not recorded, so after a repair every captured table
-//! is announced as changed (a table-wide `ext-hint` commit, as `POST /admin/external-write` writes
-//! it): subscribers re-run and the reconciler rebuilds the derived entries. If the announcement
+//! Writes made while a trigger was off were not recorded, so after a repair one global change is
+//! announced (a `('*', '*')` `ext-hint` commit, the one a `TRUNCATE` makes): subscribers re-run and
+//! the reconciler rebuilds the derived entries of every table that has them. If the announcement
 //! fails it is tried again at the next round.
+//!
+//! A check that cannot run (a statement timeout, no connection) is counted in
+//! `ext_watchdog_check_errors`. It feeds `ext_watchdog_failures`, and so the alert, only when the
+//! checks of [`CHECK_ERRORS_BEFORE_ALERT`] rounds in a row failed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +45,11 @@ use crate::sequence::Kick;
 /// `statement_timeout` of the connection the checks use, in milliseconds.
 const QUERY_TIMEOUT_MS: u32 = 4_000;
 
+/// Rounds in a row with a check that could not run before it counts as a failure.
+const CHECK_ERRORS_BEFORE_ALERT: u32 = 3;
+
 /// Starts the task when the feature and the checks are both on; does nothing otherwise.
-pub fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Receiver<bool>) {
+pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Receiver<bool>) {
     if !cfg.enabled() || cfg.watchdog_secs == 0 {
         return;
     }
@@ -59,7 +72,18 @@ pub fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Rec
         cfg: cfg.clone(),
         owed: false,
         exposed: Vec::new(),
+        installed: None,
+        other: None,
+        streak: Streak::default(),
     };
+    // Boot has just installed this configuration or found it installed: its time is what a later
+    // install by another process is compared with.
+    if let Ok(state) = extwrites::capture_state(&dog.probe, &dog.cfg).await {
+        dog.installed = state
+            .recorded
+            .filter(|recorded| recorded.ours)
+            .map(|recorded| recorded.applied_micros);
+    }
     tokio::spawn(async move {
         loop {
             if *cancel.borrow() {
@@ -85,25 +109,53 @@ pub fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Rec
     });
 }
 
+/// Rounds in a row in which a check could not run.
+#[derive(Default)]
+struct Streak(u32);
+
+impl Streak {
+    /// Records a round. `true` when the checks have failed for [`CHECK_ERRORS_BEFORE_ALERT`]
+    /// rounds in a row, this one included (and so on every further round that fails too).
+    fn note(&mut self, failed: bool) -> bool {
+        self.0 = if failed { self.0.saturating_add(1) } else { 0 };
+        self.0 >= CHECK_ERRORS_BEFORE_ALERT
+    }
+}
+
 struct Watchdog {
     pool: PgPool,
     probe: PgPool,
     kick: Arc<Kick>,
     cfg: Config,
-    /// A repair was made and the tables were not announced yet.
+    /// A repair was made and the change was not announced yet.
     owed: bool,
     /// The holders of `CREATE` last reported, so a standing exposure is logged once.
     exposed: Vec<String>,
+    /// When this configuration's fingerprint was last seen recorded (microseconds since the
+    /// epoch, the database's clock): the install of this process, or of another one with the same
+    /// configuration.
+    installed: Option<i64>,
+    /// The time of the other configuration's install last reported, so it is logged once.
+    other: Option<i64>,
+    streak: Streak,
 }
 
 impl Watchdog {
     async fn round(&mut self) {
         metrics::bump(Counter::ExtWatchdogChecks, 1);
-        self.check_schema().await;
-        self.check_capture().await;
+        let schema_failed = self.check_schema().await;
+        let capture_failed = self.check_capture().await;
+        if self.streak.note(schema_failed || capture_failed) {
+            metrics::bump(Counter::ExtWatchdogFailures, 1);
+            eprintln!(
+                "vitral: external writes watchdog: the checks could not run for \
+                 {CHECK_ERRORS_BEFORE_ALERT} rounds in a row; the capture is not being watched"
+            );
+        }
     }
 
-    async fn check_schema(&mut self) {
+    /// `true` if the check could not run.
+    async fn check_schema(&mut self) -> bool {
         match extwrites::schema_create_holders(&self.probe).await {
             Ok(holders) => {
                 metrics::set(Counter::ExtSchemaCreateExposed, holders.len() as u64);
@@ -125,25 +177,59 @@ impl Watchdog {
                     }
                     self.exposed = holders;
                 }
+                false
             }
             Err(err) => {
-                metrics::bump(Counter::ExtWatchdogFailures, 1);
+                metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
                 eprintln!(
                     "vitral: external writes watchdog: could not check the schema privileges: {err}"
                 );
+                true
             }
         }
     }
 
-    async fn check_capture(&mut self) {
-        let problems = match extwrites::capture_problems(&self.probe, &self.cfg).await {
-            Ok(problems) => problems,
+    /// `true` if the check could not run.
+    async fn check_capture(&mut self) -> bool {
+        let state = match extwrites::capture_state(&self.probe, &self.cfg).await {
+            Ok(state) => state,
             Err(err) => {
-                metrics::bump(Counter::ExtWatchdogFailures, 1);
+                metrics::bump(Counter::ExtWatchdogCheckErrors, 1);
                 eprintln!("vitral: external writes watchdog: could not check the capture: {err}");
-                return;
+                return true;
             }
         };
+        let mut problems = state.problems;
+        match state.recorded {
+            Some(recorded) if recorded.ours => {
+                self.installed = Some(recorded.applied_micros);
+                self.other = None;
+            }
+            // Every trigger is in place, so nothing was missed: only another process's install of
+            // another configuration. Putting this one back would be undone by that process.
+            Some(recorded) if problems.is_empty() => {
+                if self.installed.is_none_or(|ours| recorded.applied_micros > ours) {
+                    if self.other != Some(recorded.applied_micros) {
+                        self.other = Some(recorded.applied_micros);
+                        metrics::bump(Counter::ExtWatchdogDisagreements, 1);
+                        eprintln!(
+                            "vitral: external writes watchdog: another process installed a \
+                             different capture configuration (the fingerprint recorded in \
+                             schema_state is not this process's). Every process on this schema \
+                             must run with the same VITRAL_EXTERNAL_WRITES and VITRAL_EXT_* \
+                             settings and the same version. Not reinstalling: the triggers are \
+                             in place"
+                        );
+                    }
+                } else {
+                    problems.push(
+                        "the recorded install fingerprint changed without a new install"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
         if !problems.is_empty() {
             eprintln!(
                 "vitral: external writes watchdog: the capture is broken ({}); writes made \
@@ -154,6 +240,7 @@ impl Watchdog {
                 Ok(()) => {
                     metrics::bump(Counter::ExtWatchdogRepairs, 1);
                     self.owed = true;
+                    self.other = None;
                     eprintln!("vitral: external writes watchdog: the capture is installed again");
                 }
                 Err(err) => {
@@ -162,17 +249,17 @@ impl Watchdog {
                         "vitral: external writes watchdog: could not reinstall the capture \
                          (it will be tried again): {err}"
                     );
-                    return;
+                    return false;
                 }
             }
         }
         if self.owed {
             match self.announce().await {
-                Ok(tables) => {
+                Ok(()) => {
                     self.owed = false;
                     eprintln!(
-                        "vitral: external writes watchdog: announced a change to {tables} \
-                         table(s); subscribers re-run and derived data is rebuilt"
+                        "vitral: external writes watchdog: announced a change to every table; \
+                         subscribers re-run and derived data is rebuilt"
                     );
                 }
                 Err(err) => {
@@ -184,26 +271,42 @@ impl Watchdog {
                 }
             }
         }
+        false
     }
 
-    /// One table-wide change per captured table, with a rebuild of its derived entries. Returns
-    /// how many tables.
-    async fn announce(&self) -> Result<usize, String> {
-        let tables = extwrites::captured_tables(&self.pool, &self.cfg).await?;
-        for table in &tables {
-            let request = Request {
-                table: table.clone(),
-                tenant: anno::ALL_TENANTS.to_string(),
-                ids: Vec::new(),
-                rebuild: true,
-            };
-            exthint::announce(&self.pool, &self.kick, &request)
-                .await
-                .map_err(|failure| match failure {
-                    Failure::Busy => format!("table {table}: busy"),
-                    Failure::Internal(err) => format!("table {table}: {err}"),
-                })?;
-        }
-        Ok(tables.len())
+    /// One global change, as a `TRUNCATE` writes it, with a rebuild of the derived entries. It
+    /// covers a table that only a pattern matches, even one with no rows left.
+    async fn announce(&self) -> Result<(), String> {
+        let request = Request {
+            table: anno::GLOBAL.to_string(),
+            tenant: anno::ALL_TENANTS.to_string(),
+            ids: Vec::new(),
+            rebuild: true,
+        };
+        exthint::announce(&self.pool, &self.kick, &request)
+            .await
+            .map(|_| ())
+            .map_err(|failure| match failure {
+                Failure::Busy => "busy".to_string(),
+                Failure::Internal(err) => err,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checks_fail_only_after_three_rounds_in_a_row() {
+        let mut streak = Streak::default();
+        assert!(!streak.note(true));
+        assert!(!streak.note(true));
+        assert!(streak.note(true), "the third in a row");
+        assert!(streak.note(true), "and every one after it");
+        assert!(!streak.note(false), "a round that works starts the count again");
+        assert!(!streak.note(true));
+        assert!(!streak.note(true));
+        assert!(!streak.note(false), "two, then a good one: never three in a row");
     }
 }
