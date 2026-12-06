@@ -193,13 +193,16 @@ tick plus the re-run.
    **Done**: table-wide changes are spaced on the delivery side, with the `ext_wide_flood` alert.
 3. ~~No admin endpoint~~ (**done**: `POST /admin/external-write`) and no SQL function to announce
    "this table changed" (useful after `DISABLE TRIGGER` imports). The SQL function is still open.
-4. ~~No watchdog: a dropped or disabled trigger, a changed owner (for example after a restore
-   without ownership) and a function owned by another role are only repaired by the next start.
-   Boot checks trigger presence and fingerprint, not ownership. With the feature on and objects
-   owned by another role the install cannot replace them and the engine refuses to start; with it
-   off the engine logs a warning and starts, and the leftover triggers keep capturing until
-   dropped.~~ **Done**: the watchdog re-checks the triggers and the fingerprint while the engine
-   runs and reinstalls the capture when they are broken, with the `ext_capture_broken` alert.
+4. ~~No watchdog: a dropped or disabled trigger is only repaired by the next start, and boot checks
+   trigger presence and the fingerprint.~~ **Done**: the watchdog re-checks the triggers and the
+   fingerprint while the engine runs and reinstalls the capture when they are broken, with the
+   `ext_capture_broken` alert. **Still open**: ownership. Neither start-up nor the watchdog looks
+   at who owns the capture objects (a changed owner, for example after a restore without
+   ownership, or a function owned by another role). The install cannot replace objects owned by
+   another role: with the feature on, a repair or install that needs DDL fails with `permission
+   denied` (at start-up the engine refuses to start; the watchdog logs it, counts it in
+   `ext_watchdog_failures` and tries again). With the feature off, the engine logs a warning and
+   starts, and the leftover triggers keep capturing until dropped.
 5. Configuration is the environment variable only: no per-table option next to the schema, no
    exclude list, no config file.
 6. Undecodable `commits.changed` rows are skipped silently by the fan-out drain (existing
@@ -221,11 +224,12 @@ tick plus the re-run.
     for the removal test, which logs in as a real role. The production marker path is covered by a
     unit test of the option builder, not by a pool that reads the environment (that read is one
     line in `connect_pool`).
-12. ~~Backup and restore were not exercised with the feature on. The objects live in the engine's
-    schema, so a dump carries them; nothing re-checks their owner after a restore.~~ **Done**: the
-    backup guide has a section for the feature (ownership after a restore, the fingerprint, the
-    reconciler cursor), and the start-up install and the watchdog report objects owned by another
-    role.
+12. ~~Backup and restore were not exercised with the feature on.~~ **Done**: the backup guide has
+    a section for the feature (ownership after a restore, the fingerprint, the reconciler cursor).
+    Still open: nothing checks the owner of the capture objects after a restore. A restore by
+    another role with `--no-owner` brings back the fingerprint too, so start-up and the watchdog
+    see a healthy install; the wrong owner shows up only when a repair or install that needs DDL
+    fails with `permission denied`.
 
 ## Open questions
 
@@ -241,7 +245,8 @@ tick plus the re-run.
   that widens?
 - ~~Is a rebuild step for the derived tables best driven from the `ext` commits (re-read the live row
   under `FOR UPDATE`, rebuild with the same code the engine uses)?~~ Answered: yes, that is how the
-  reconciler works. How it should behave while an index is still building is still open.
+  reconciler works. How it should behave while an index is still building is still open (see gap
+  1: during a big rebuild an index read can see a table that is partly rebuilt).
 - ~~Should wide changes be delayed on the delivery side only (never for validation), or limited at
   the source?~~ Answered: on the delivery side only (`VITRAL_EXT_GLOBAL_MIN_SECS`).
 - Is a logical-replication backend worth adding for deployments that can run it, knowing it can only
@@ -257,16 +262,20 @@ tick plus the re-run.
    (`VITRAL_EXT_GLOBAL_MIN_SECS`), with the `ext_wide_flood` alert.
 3. ~~Add the hint endpoint and the SQL function, going through a wide-aware `write_commit`.~~ Done
    for the endpoint: `POST /admin/external-write`. The SQL function is deferred (see below).
-4. ~~Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership.~~ Done:
-   the watchdog, the `ext_capture_broken` alert, and the backup and restore notes and the runbook
-   in `docs/operations/external-writes.md`.
-5. ~~Measure the open items of gap 10 and the bulk engine-write overhead, then decide between the
-   statement-level and the row-level trigger.~~ Done, measured on a local setup. In short, the capture adds a roughly fixed cost per statement and per commit for the
-   external writer: hundreds of microseconds on a local setup. Many tiny autocommit statements are
-   therefore several times slower than with the capture off, while statements of a few hundred rows
-   or more, and bulk loads, cost little. Engine mutations are not slowed measurably unless the
-   external writer is saturating the database. The guidance for writers is to batch (see "Cost for
-   the writer" in the ops guide). The statement-level trigger stays.
+4. Add the watchdog (trigger enabled, owner, fingerprint) and make restore keep ownership. Done
+   except the owner check: the watchdog (triggers and fingerprint), the `ext_capture_broken`
+   alert, and the backup and restore notes and the runbook in `docs/operations/external-writes.md`.
+   Checking who owns the capture objects is still open (gaps 4 and 12).
+5. ~~Measure the bulk engine-write overhead and the writer's cost, then decide between the
+   statement-level and the row-level trigger.~~ Done, measured on a local setup (the open items of
+   gap 10 are not part of it). In short, the capture adds a roughly fixed cost per statement and
+   per commit for the external writer. Many tiny autocommit statements are therefore several times
+   slower than with the capture off, while statements of a few hundred rows or more, and bulk
+   loads, cost little. Single-row engine mutations are not slowed measurably unless the external
+   writer is saturating the database. A bulk engine write still pays for the changed rows that
+   Postgres collects before the trigger can see that the session is the engine's; that cost is not
+   quantified. The guidance for writers is to batch (see "Cost for the writer" in the ops guide).
+   The statement-level trigger stays.
 6. Before the label goes past beta:
    - a SQL hint function, so a writer can announce a change from inside its own transaction;
    - measurements on managed Postgres vendors, where roles, `ENABLE ALWAYS` triggers and the

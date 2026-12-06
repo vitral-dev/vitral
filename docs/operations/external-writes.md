@@ -519,10 +519,12 @@ transaction, instead of one transaction per row. A statement over `VITRAL_EXT_ST
 (or a transaction over `VITRAL_EXT_TXN_ROW_CAP`) is recorded as one coarse change, which is cheap
 to capture but re-runs more subscriptions and rebuilds more derived data (see [What is
 captured](#what-is-captured)). The engine's own sessions pay little: single-row engine writes were
-within measurement noise, while bulk engine writes still pay for collecting the changed rows before
-the trigger sees that the session is the engine's. Turning the feature on also adds a smaller cost
-to small statements on tables that are not listed, for the same reason. Engine mutations are not
-slowed measurably unless an external writer saturates the database.
+within measurement noise, and single-row engine mutations are not slowed measurably unless an
+external writer saturates the database. Bulk engine writes still pay for the changed rows that
+Postgres collects before the trigger runs (only then can the trigger see that the session is the
+engine's); that cost is not quantified. Turning the feature on also adds a smaller cost to small
+statements on tables that are not listed: the trigger fires for them too and only then sees that
+the table is out of scope.
 
 ## Writer checklist
 
