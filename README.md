@@ -120,7 +120,8 @@ curl -s https://api.example.com/api/mutation \
 
 The full request form is in [HTTP API](docs/architecture.md#http-api).
 
-Beta and off by default: set `VITRAL_EXTERNAL_WRITES` to the document tables you name (or
+Beta and off by default, and supported only on a Postgres you run yourself (not managed Postgres
+services): set `VITRAL_EXTERNAL_WRITES` to the document tables you name (or
 `*` for every non-reserved table), and rows of `documents` (the table every scene table lives in)
 written outside a mutation (psql, a worker, an import script) also re-run the live queries that read
 those tables. Capture uses triggers in the same Postgres; it is not logical replication. A background

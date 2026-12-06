@@ -1,6 +1,11 @@
 # Writes made directly in Postgres (beta, off by default)
 
-> **Beta.** Meant for self-hosted deployments whose writers you trust. With
+> **Beta.** Supported only on a Postgres you run yourself (your own server or VPS), and meant for
+> deployments whose writers you trust. The role Vitral connects as must be the role that owns
+> `documents` and the engine's other objects (it installs and repairs the capture, so it also needs
+> `CREATE` in the engine's schema), not a limited role. Managed Postgres services (Supabase, Neon,
+> RDS and similar) are not supported for now: their restricted roles and settings have not been
+> tested with this feature. With
 > `VITRAL_EXTERNAL_WRITES` unset the engine behaves exactly as before: nothing is installed and
 > nothing changes for writers or readers. Turned on, it has known limits (see "What it does not
 > do"), among them:
@@ -34,6 +39,11 @@ It covers **rows of `documents`**, which is where every scene table lives. It do
 physical tables you created yourself next to Vitral (a scene cannot read those).
 
 ## Turn it on
+
+**Where it runs.** Only on a Postgres you control, as in the note at the top. The role in
+`DATABASE_URL` installs the capture objects and repairs them later, so it must own them and have
+`CREATE` in the engine's schema. What the engine checks, and what happens when the privileges are
+wrong, is in the **Privileges** paragraph below.
 
 ```sh
 VITRAL_EXTERNAL_WRITES=orders,imports_*   # these tables
