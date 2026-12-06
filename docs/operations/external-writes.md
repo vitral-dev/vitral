@@ -1,11 +1,11 @@
 # Writes made directly in Postgres (beta, off by default)
 
-> **Beta.** Supported only on a Postgres you run yourself (your own server or VPS) and meant for
-> deployments whose writers you trust. The role Vitral connects as must be able to own and alter
-> the engine's tables, create functions and triggers in its schema, and enable triggers on
-> `documents` (the role that owns them, or a superuser), not a limited role. Managed Postgres
-> services (Supabase, Neon, RDS and similar) are not supported for now: their restricted roles and
-> settings have not been tested with this feature. With
+> **Beta.** Supported only on a Postgres you run yourself (your own server or VPS), and meant for
+> deployments whose writers you trust. The role Vitral connects as must be the role that owns
+> `documents` and the engine's other objects (it installs and repairs the capture, so it also needs
+> `CREATE` in the engine's schema), not a limited role. Managed Postgres services (Supabase, Neon,
+> RDS and similar) are not supported for now: their restricted roles and settings have not been
+> tested with this feature. With
 > `VITRAL_EXTERNAL_WRITES` unset the engine behaves exactly as before: nothing is installed and
 > nothing changes for writers or readers. Turned on, it has known limits (see "What it does not
 > do"), among them:
@@ -40,10 +40,10 @@ physical tables you created yourself next to Vitral (a scene cannot read those).
 
 ## Turn it on
 
-**Where it runs.** Only on a Postgres you control. The role in `DATABASE_URL` installs the capture
-objects at start-up and repairs them later, so it must own the engine's schema objects (or be a
-superuser). A role with fewer rights fails at start-up. The feature has not been tried on managed
-Postgres services, and they are not supported.
+**Where it runs.** Only on a Postgres you control, as in the note at the top. A role that does not
+own the objects fails at start-up; a role that owns them but lacks `CREATE` in the schema starts
+while nothing needs installing, and fails at the next upgrade (a refused start) or at a watchdog
+repair (logged and counted in `ext_watchdog_failures`).
 
 ```sh
 VITRAL_EXTERNAL_WRITES=orders,imports_*   # these tables
