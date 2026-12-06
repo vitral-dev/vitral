@@ -1,0 +1,32 @@
+{
+  "name": "openui-live",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "proxy": "node server/llm-proxy.mjs",
+    "prompt": "node scripts/print-prompt.ts",
+    "prompt:snapshot": "node scripts/print-prompt.ts > prompt.snapshot.txt",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@openuidev/lang-core": "1.2.1",
+    "@openuidev/react-lang": "1.2.1",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "21.0.4",
+    "@types/bun": "1.4.5",
+    "@types/node": "26.6.6",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}
