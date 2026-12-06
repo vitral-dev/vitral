@@ -1,0 +1,108 @@
+name: Template checks
+
+# templates/scenes-repo ships tenant-isolation checks (scripts/neighbor-test.mjs, scripts/check-secrets.mjs
+# and the workflow .github/workflows/check.yml that a developer's repo runs). cli/test/template-neighbor.test.ts
+# proves them against a real engine built from this repository: the template's scenes must pass, and a
+# leaky scene added to a copy must fail. ci.yml cannot run that file: its engine job runs only
+# cli/test/tools.integration.test.ts from cli/, and its `client` job has no engine binary (the engine tests
+# skip there, the engine-free ones run).
+#
+# Only when what the file exercises changes. All jobs run on GitHub-hosted ubuntu-latest. Do not add
+# self-hosted runners or pull_request_target (see ci.yml).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - templates/scenes-repo/**
+      - scenes/members.ts
+      - cli/test/template-*.test.ts
+      - cli/test/helpers.ts
+      - client/test/spawn-engine.ts
+      - client/auth/test/server.ts
+      - src/**
+      - runner/**
+      - schema.sql
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/template-checks.yml
+  pull_request:
+    paths:
+      - templates/scenes-repo/**
+      - scenes/members.ts
+      - cli/test/template-*.test.ts
+      - cli/test/helpers.ts
+      - client/test/spawn-engine.ts
+      - client/auth/test/server.ts
+      - src/**
+      - runner/**
+      - schema.sql
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/template-checks.yml
+  workflow_dispatch:
+
+concurrency:
+  group: template-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PG_CONTAINER: vitral-pg-template-${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Per-job TMPDIR
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # Same database as ci.yml: Postgres 17 + pgvector on a dynamic loopback port.
+      - name: Postgres 17 + pgvector
+        run: |
+          docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true
+          docker run -d --name "$PG_CONTAINER" --shm-size=1g -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=vitral -e POSTGRES_PASSWORD=vitral -e POSTGRES_DB=vitral \
+            pgvector/pgvector:pg17 postgres -c max_connections=300
+          PG_ADDR=$(docker port "$PG_CONTAINER" 5432/tcp | head -n1)
+          PG_PORT=${PG_ADDR##*:}
+          [ -n "$PG_PORT" ] || { echo "could not read the port of $PG_CONTAINER"; docker logs "$PG_CONTAINER"; exit 1; }
+          echo "DATABASE_URL=postgres://vitral:vitral@127.0.0.1:${PG_PORT}/vitral" >> "$GITHUB_ENV"
+          echo "VITRAL_TEST_PG=postgres://vitral:vitral@127.0.0.1:${PG_PORT}" >> "$GITHUB_ENV"
+          for i in $(seq 1 60); do
+            docker exec "$PG_CONTAINER" psql -h 127.0.0.1 -U vitral -d vitral \
+              -c 'create extension if not exists vector' && exit 0
+            sleep 1
+          done
+          docker logs "$PG_CONTAINER"; exit 1
+      - name: lld
+        run: sudo apt-get install -y --no-install-recommends lld
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - name: Build the engine
+        run: cargo build --bin vitral --locked
+      - uses: oven-sh/setup-bun@v2
+      # VITRAL_TEMPLATE_IT=1 turns a missing binary or database into a failure instead of a skip.
+      - name: Template checks (bun test)
+        working-directory: cli
+        env:
+          VITRAL_TEMPLATE_IT: "1"
+        run: |
+          bun install --frozen-lockfile
+          bun test test/template-neighbor.test.ts test/template-agent-files.test.ts
+      - name: Remove Postgres container
+        if: always()
+        run: docker rm -f -v "$PG_CONTAINER" 2>/dev/null || true

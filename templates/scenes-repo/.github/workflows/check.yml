@@ -1,0 +1,116 @@
+name: Check
+
+# The checks that keep a scenes repo from leaking data across tenants. Run them locally too: see
+# "Checks" in README.md. No secrets are used and nothing is published: the engine image is the public
+# one, and the only credentials are an admin token generated inside the job and a throwaway database.
+#
+# Why the engine image and not the developer CLI: the CLI's access lint (`vitral deploy`, `codegen`,
+# `dev`) only warns and never fails. The engine's own `vitral access check --strict` exits non-zero when
+# a public function has no `access`, so it is the one that can block a pull request. It opens the
+# scenes with a real engine registry, which needs a Postgres database (it applies the engine's schema
+# there, so it is a throwaway one).
+#
+# Keep the image version equal to the engine you run and to the CLI version in AGENTS.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ENGINE_IMAGE: ghcr.io/vitral-dev/vitral:0.1.0
+
+jobs:
+  keys:
+    name: No credentials in the repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/check-secrets.mjs
+
+  access:
+    name: Every public function declares access
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: vitral
+          POSTGRES_PASSWORD: vitral
+          POSTGRES_DB: vitral
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vitral -d vitral"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Exits non-zero if a public query, mutation or action has no `access`.
+      - name: vitral access check --strict
+        run: |
+          docker run --rm --network host -e GITHUB_ACTIONS \
+            -e DATABASE_URL=postgres://vitral:vitral@127.0.0.1:5432/vitral \
+            -v "$PWD/scenes:/scenes:ro" \
+            "$ENGINE_IMAGE" access check /scenes --strict
+
+  neighbor:
+    name: Tenant a cannot read or write tenant b
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: vitral
+          POSTGRES_PASSWORD: vitral
+          POSTGRES_DB: vitral
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vitral -d vitral"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The engine on this runner only, with the repo's scenes and a token made for this job.
+      - name: Start the engine
+        run: |
+          token=$(openssl rand -hex 24)
+          echo "::add-mask::$token"
+          echo "VITRAL_ADMIN_TOKEN=$token" >> "$GITHUB_ENV"
+          docker run -d --name vitral-engine --network host \
+            -e DATABASE_URL=postgres://vitral:vitral@127.0.0.1:5432/vitral \
+            -e VITRAL_BIND=127.0.0.1 -e VITRAL_ACCESS=enforce -e VITRAL_ADMIN_TOKEN="$token" \
+            -v "$PWD/scenes:/app/scenes:ro" \
+            "$ENGINE_IMAGE"
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8787/health > /dev/null && exit 0
+            sleep 2
+          done
+          docker logs vitral-engine
+          exit 1
+      - name: Neighbor test
+        run: node scripts/neighbor-test.mjs --url http://127.0.0.1:8787
+      - name: Engine log
+        if: failure()
+        run: docker logs vitral-engine

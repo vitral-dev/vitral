@@ -6,7 +6,9 @@ in the engine's repository. Do not edit engine code or propose a different backe
 or a separate event channel.
 
 Read `.agents/skills/vitral-db/SKILL.md` before writing or running scenes: it has the full rules, the
-local loop and the checklist. The essentials, in case you cannot load skills:
+local loop and the checklist. Before you finish, follow `.agents/skills/vitral-tenant-review/SKILL.md`:
+it reviews `scenes/` for tenant leaks and runs the lint, the key scan and the neighbor test. The
+essentials, in case you cannot load skills:
 
 ## Rules for scene files
 
@@ -39,6 +41,13 @@ Use `npx -y @vitral-dev/cli@0.1.0 <command>` (never `npx vitral`, a different pa
 (`VITRAL_URL`, `VITRAL_ADMIN_TOKEN`, and `VITRAL_KEY` for `run`, all from the environment). If an MCP
 client is configured (`.mcp.json`, `.cursor/mcp.json`) the same tools are MCP tools. The skill says
 how to start a local engine.
+
+## Checks
+
+`node scripts/check-secrets.mjs` (no credential in any file) and `node scripts/neighbor-test.mjs`
+(against a development engine: tenant `a` calls tenant functions with `tenantId: "b"`; any success
+fails). CI runs both, plus the engine's `access check --strict`, from `.github/workflows/check.yml`.
+Do not edit these scripts or the workflow to make a check pass: fix the scene.
 
 ## Safety
 

@@ -5,3 +5,9 @@ generated/
 .env.*
 # Engine config the agent skill suggests mounting for local development.
 .vitral-dev/
+# The CLI writes no credentials file (it reads VITRAL_URL, VITRAL_ADMIN_TOKEN and VITRAL_KEY from the
+# environment). A local one can still appear: the engine repository's dev-identity script writes a
+# private key to dev-identity.json and a console.env. scripts/check-secrets.mjs fails the build if
+# something like that is committed anyway.
+*.env
+dev-identity.json
