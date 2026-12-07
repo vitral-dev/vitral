@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 58;
+const N_COUNTERS: usize = 59;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -371,18 +371,26 @@ pub enum Counter {
     /// at each watchdog round. `reset()` leaves it alone.
     ExtWideThrottled = 56,
     /// A gauge: sessions other than the engine's that held the exclusive scope lock in a
-    /// transaction older than 30 seconds at the last watchdog round. `reset()` leaves it alone.
+    /// transaction older than 30 seconds at the last watchdog round, and the ones that held the
+    /// shared lock that long while a request for the exclusive one was waiting. `reset()` leaves it
+    /// alone.
     ExtWideLockLongHolds = 57,
+    /// A gauge: roles that can connect and reach every table through `pg_write_all_data` or
+    /// `pg_maintain`, as of the last watchdog round. Start-up only warns about them, so they are
+    /// counted apart from `ext_owner_problems`: a deployment that accepts them keeps that one at 0
+    /// when nothing else is wrong. `reset()` leaves it alone.
+    ExtOwnerWarnings = 58,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtWideLockLongHolds as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::ExtOwnerWarnings as usize == N_COUNTERS - 1);
 
 /// The counters that a watchdog round rewrites instead of counting.
-const GAUGES: [usize; 4] = [
+const GAUGES: [usize; 5] = [
     Counter::ExtSchemaCreateExposed as usize,
     Counter::ExtOwnerProblems as usize,
     Counter::ExtWideThrottled as usize,
     Counter::ExtWideLockLongHolds as usize,
+    Counter::ExtOwnerWarnings as usize,
 ];
 const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "isolate_overflow",
@@ -443,6 +451,7 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_owner_problems",
     "ext_wide_throttled",
     "ext_wide_lock_long_holds",
+    "ext_owner_warnings",
 ];
 
 pub fn bump(counter: Counter, n: u64) {

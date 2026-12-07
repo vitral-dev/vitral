@@ -38,7 +38,7 @@ services:
       POSTGRES_USER: vitral
       POSTGRES_PASSWORD: vitral  # local only: the port below is bound to 127.0.0.1
       POSTGRES_DB: vitral
-    command: ["postgres", "-c", "max_connections=300"]
+    command: ["postgres", "-c", "max_connections=300", "-c", "max_prepared_transactions=10"]
     ports:
       - "127.0.0.1:${VITRAL_DEV_PG_PORT:-54330}:5432"
     volumes:

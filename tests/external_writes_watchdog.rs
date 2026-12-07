@@ -761,10 +761,11 @@ async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_r
     server.shutdown().await;
 }
 
-/// A privilege on single columns of a staging table, and membership of `pg_write_all_data`
-/// (cluster-wide, which is why this is the file that runs one test at a time), are reported like
-/// any other write: counted, not repaired. A writer's column privileges on `documents` are not.
-/// The membership is only counted and warned about: a start-up does not refuse for it.
+/// A privilege on single columns of a staging table is reported like any other write: counted,
+/// not repaired. A writer's column privileges on `documents` are not. Membership of
+/// `pg_write_all_data` (cluster-wide, which is why this is the file that runs one test at a time)
+/// is warned about only: a start-up does not refuse for it, so it has a gauge of its own
+/// (`ext_owner_warnings`) and leaves `ext_owner_problems` at 0 for a deployment that accepts it.
 #[tokio::test]
 async fn column_privileges_and_pg_write_all_data_are_counted() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -789,9 +790,14 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
     .await;
     rounds(2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a writer's columns on documents are its own");
+    assert_eq!(counter(Counter::ExtOwnerWarnings), 0);
 
+    // A member of the predefined role: a warning, counted apart, and no problem. The gauge of
+    // the problems stays at 0, so a problem that comes later changes it.
     run(&mut psql, &format!("GRANT pg_write_all_data TO {role}")).await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 1);
+    wait_counter!(ExtOwnerWarnings, "ext_owner_warnings", |n| n == 1);
+    rounds(2).await;
+    assert_eq!(counter(Counter::ExtOwnerProblems), 0, "accepting the member leaves the alert resolved");
     // A start-up goes on (the install is unchanged, so no DDL runs): it warns, it does not refuse.
     vitral::extwrites::ensure(server.pool(), &Config::parse("orders").unwrap())
         .await
@@ -805,9 +811,10 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
     rounds(2).await;
-    assert_eq!(counter(Counter::ExtOwnerProblems), 3);
+    assert_eq!(counter(Counter::ExtOwnerProblems), 2);
+    assert_eq!(counter(Counter::ExtOwnerWarnings), 1);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
     assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
 
@@ -815,12 +822,14 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
         &mut psql,
         &format!(
             "REVOKE INSERT (changes) ON ext_pending FROM {role}; \
-             REVOKE UPDATE (cursor) ON ext_reconcile_state FROM {role}; \
-             REVOKE pg_write_all_data FROM {role}"
+             REVOKE UPDATE (cursor) ON ext_reconcile_state FROM {role}"
         ),
     )
     .await;
     wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    assert_eq!(counter(Counter::ExtOwnerWarnings), 1, "the member is still there");
+    run(&mut psql, &format!("REVOKE pg_write_all_data FROM {role}")).await;
+    wait_counter!(ExtOwnerWarnings, "ext_owner_warnings", |n| n == 0);
     server.shutdown().await;
 }
 
@@ -870,10 +879,13 @@ async fn a_member_that_cannot_connect_to_the_database_is_not_counted() {
         .unwrap();
 
     // The role is a member, and cannot connect: nothing to report.
-    let found = vitral::extwrites::ownership_problems(&pool).await.unwrap();
-    assert!(found.is_empty(), "{found:?}");
+    let found = vitral::extwrites::ownership(&pool).await.unwrap();
+    assert!(found.problems.is_empty() && found.warnings.is_empty(), "{found:?}");
     run(&mut admin, &format!("GRANT CONNECT ON DATABASE \"{db}\" TO \"{role}\"")).await;
-    let found = vitral::extwrites::ownership_problems(&pool).await.unwrap();
+    // Warnings, not problems.
+    let found = vitral::extwrites::ownership(&pool).await.unwrap();
+    assert!(found.problems.is_empty(), "{found:?}");
+    let found = found.warnings;
     assert_eq!(found.len(), groups.len(), "{found:?}");
     for group in &groups {
         assert!(

@@ -153,6 +153,33 @@ async fn spawn_commit(
     (pid, task)
 }
 
+type Outcome = Result<sqlx::postgres::PgQueryResult, sqlx::Error>;
+
+/// The same, for a statement that is expected to be cancelled: what the session returns is the
+/// outcome, not a panic.
+async fn spawn_cancellable(server: &TestServer, sql: String) -> (i32, tokio::task::JoinHandle<Outcome>) {
+    let mut conn = raw(server).await;
+    let pid = pid(&mut conn).await;
+    let task = tokio::spawn(async move { sqlx::Executor::execute(&mut conn, sql.as_str()).await });
+    (pid, task)
+}
+
+/// Ends the wait of backend `pid` by cancelling its statement, which then fails with 57014.
+async fn cancel(server: &TestServer, pid: i32, task: tokio::task::JoinHandle<Outcome>) {
+    let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .fetch_one(server.pool())
+        .await
+        .unwrap();
+    assert!(cancelled);
+    let err = tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("the cancelled statement fails");
+    assert_eq!(err.as_database_error().and_then(|e| e.code()).as_deref(), Some("57014"));
+}
+
 #[tokio::test]
 async fn only_table_wide_external_commits_wait_for_the_gate() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -193,8 +220,8 @@ async fn only_table_wide_external_commits_wait_for_the_gate() {
 #[tokio::test]
 async fn the_hint_function_table_wide_goes_through_the_gate() {
     let _one = ONE_AT_A_TIME.lock().await;
-    const GAP_MS: i64 = 1_500;
-    let server = start(GAP_MS as u64).await;
+    // A minute: far longer than the test, so what each commit does does not depend on the clock.
+    let server = start(60_000).await;
     let gate = hold_gate(&server).await;
     let mut psql = raw(&server).await;
 
@@ -218,17 +245,17 @@ async fn the_hint_function_table_wide_goes_through_the_gate() {
     tokio::time::timeout(WAIT, hint).await.unwrap().unwrap();
     assert_eq!(wide_times(server.pool()).await.len(), 1);
 
-    // And the next one is spaced like any other.
-    tokio::time::timeout(
-        WAIT,
-        run(&mut psql, "BEGIN; SELECT vitral_ext_hint('orders'); COMMIT"),
+    // And the next one is spaced like any other: it sleeps for the rest of the interval (it is
+    // counted before it does), and is cancelled there.
+    let (second_pid, second) = spawn_cancellable(
+        &server,
+        "BEGIN; SELECT vitral_ext_hint('orders'); COMMIT".to_string(),
     )
-    .await
-    .unwrap();
-    let times = wide_times(server.pool()).await;
-    assert_eq!(times.len(), 2);
+    .await;
+    wait_for(server.pool(), second_pid, "Timeout/PgSleep").await;
     assert_eq!(throttled(server.pool()).await, 1);
-    assert!(times[1] - times[0] >= GAP_MS - 100, "{} ms apart", times[1] - times[0]);
+    cancel(&server, second_pid, second).await;
+    assert_eq!(wide_times(server.pool()).await.len(), 1, "the cancelled COMMIT recorded nothing");
     server.shutdown().await;
 }
 
@@ -282,7 +309,8 @@ async fn the_engine_is_not_blocked_while_a_table_wide_commit_sleeps() {
     server.shutdown().await;
 }
 
-/// The spacing itself, with a short interval.
+/// The spacing itself, with a short interval: the only test that has to wait one out. It measures
+/// the gap between the commits instead of counting exactly which of them waited.
 #[tokio::test]
 async fn table_wide_commits_are_spaced_by_the_interval() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -299,8 +327,11 @@ async fn table_wide_commits_are_spaced_by_the_interval() {
     for pair in times.windows(2) {
         assert!(pair[1] - pair[0] >= GAP_MS - 100, "table-wide commits {} ms apart", pair[1] - pair[0]);
     }
-    // The first one after a quiet period was not delayed; the other two were.
-    assert_eq!(throttled(server.pool()).await, 2);
+    // The first one after a quiet period was not delayed; the others normally were. Whether a
+    // later one found its interval already over depends on the machine, so only that some waited
+    // is asserted (the gaps above are what the limit promises).
+    let waited = throttled(server.pool()).await;
+    assert!((1..=2).contains(&waited), "{waited} commits waited");
     server.shutdown().await;
 }
 
@@ -319,10 +350,10 @@ async fn a_commit_that_holds_a_lock_on_documents_that_blocks_the_engine_does_not
     assert_eq!(throttled(server.pool()).await, 0);
 
     // TRUNCATE is a global change, so its COMMIT goes through the limit. It takes its lock first
-    // and commits in a statement of its own, so the engine's put below runs while it holds it.
+    // and commits in a statement of its own. The interval is a minute and the COMMIT is given far
+    // less: had it slept, the timeout would fail the test.
     run(&mut psql, "BEGIN; TRUNCATE documents").await;
     let started = std::time::Instant::now();
-    let pid = pid(&mut psql).await;
     let commit = tokio::spawn(async move {
         run(&mut psql, "COMMIT").await;
         psql
@@ -332,7 +363,6 @@ async fn a_commit_that_holds_a_lock_on_documents_that_blocks_the_engine_does_not
         .expect("the COMMIT of a TRUNCATE does not sleep out the interval")
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
-    assert_ne!(waiting_on(server.pool(), pid).await, "Timeout/PgSleep");
     assert_eq!(throttled(server.pool()).await, 0, "it did not wait for its turn");
     tokio::time::timeout(WAIT, engine_put(&c, "after-truncate"))
         .await
@@ -543,12 +573,16 @@ async fn an_install_without_the_state_is_upgraded_and_watched() {
 #[tokio::test]
 async fn the_watchdog_reports_the_flushes_that_waited_and_who_holds_the_lock() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let mut cfg = config(300);
+    // A minute, so which commit waits does not depend on the clock: the second one sleeps (it is
+    // counted before it does) and is cancelled there.
+    let mut cfg = config(60_000);
     cfg.watchdog_secs = 1;
     let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
     let mut psql = raw(&server).await;
     run(&mut psql, &wide_sql("w1")).await;
-    run(&mut psql, &wide_sql("w2")).await;
+    let (sleeper_pid, sleeper) = spawn_cancellable(&server, wide_sql("w2")).await;
+    wait_for(server.pool(), sleeper_pid, "Timeout/PgSleep").await;
+    cancel(&server, sleeper_pid, sleeper).await;
     assert_eq!(throttled(server.pool()).await, 1);
     // A round copies the database's count into the gauge. The gauge is the process's and an earlier
     // test may have left a 1 in it: put in a value that only a round of this server can replace.
@@ -561,14 +595,24 @@ async fn the_watchdog_reports_the_flushes_that_waited_and_who_holds_the_lock() {
 
     // A writer that keeps the scope lock after its flush (`SET CONSTRAINTS ALL IMMEDIATE`, then
     // stays in the transaction) is found; the engine's own sessions are not. Nothing is cancelled.
+    // It takes the scope lock first, as the documented workaround does: the interval is a minute,
+    // and a transaction that holds the lock does not wait for it.
     let mut holder = raw(&server).await;
     let holder_pid = pid(&mut holder).await;
-    run(&mut holder, &format!("BEGIN; SET CONSTRAINTS ALL IMMEDIATE; {}", wide_sql("held"))).await;
+    run(
+        &mut holder,
+        &format!(
+            "BEGIN; SELECT pg_advisory_xact_lock(58234, 0); SET CONSTRAINTS ALL IMMEDIATE; {}",
+            wide_sql("held")
+        ),
+    )
+    .await;
     let found = extwrites::wide_lock_holders(server.pool(), 0).await.unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].pid, Some(holder_pid));
     assert_eq!(found[0].gid, None);
     assert_eq!(found[0].application_name, "psql");
+    assert!(!found[0].shared && found[0].started_micros > 0, "{found:?}");
     assert!(
         extwrites::wide_lock_holders(server.pool(), 3_600).await.unwrap().is_empty(),
         "a transaction younger than the threshold is not reported"
@@ -587,6 +631,107 @@ async fn the_watchdog_reports_the_flushes_that_waited_and_who_holds_the_lock() {
     run(&mut engine, "BEGIN; SELECT pg_advisory_xact_lock(58234, 0)").await;
     assert!(extwrites::wide_lock_holders(server.pool(), 0).await.unwrap().is_empty());
     run(&mut engine, "COMMIT").await;
+    server.shutdown().await;
+}
+
+/// A writer that holds the *shared* scope lock for long (row-level flushes under `SET CONSTRAINTS
+/// ALL IMMEDIATE`, then idle in its transaction) stops every engine commit as soon as a table-wide
+/// flush, or an engine commit of a whole table, waits for the exclusive lock: Postgres queues the
+/// later shared requests behind that one. It is reported then, and not before.
+#[tokio::test]
+async fn a_long_shared_hold_is_reported_only_while_an_exclusive_request_waits() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let server = start(0).await;
+    let mut holder = raw(&server).await;
+    let holder_pid = pid(&mut holder).await;
+    run(
+        &mut holder,
+        &format!("BEGIN; SET CONSTRAINTS ALL IMMEDIATE; {}", row_sql("r1", "A")),
+    )
+    .await;
+    // How row-level writers work: they hold the shared lock until they end, and nobody is hurt.
+    assert!(extwrites::wide_lock_holders(server.pool(), 0).await.unwrap().is_empty());
+
+    // The engine's own sessions are the engine's business, as for the exclusive lock. (This one
+    // must hold its lock before the request below: a later shared request queues behind it.)
+    let mut engine = {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let opts = vitral::db::options_for(&url, server.schema())
+            .unwrap()
+            .application_name("vitral-engine-test");
+        PgConnection::connect_with(&opts).await.unwrap()
+    };
+    run(&mut engine, "BEGIN; SELECT pg_advisory_xact_lock_shared(58234, 0)").await;
+
+    // A table-wide flush (the limit is off here) waits for the exclusive lock behind them.
+    let (waiter_pid, waiter) = spawn_cancellable(&server, wide_sql("w1")).await;
+    wait_for(server.pool(), waiter_pid, "Lock/advisory").await;
+    let found = extwrites::wide_lock_holders(server.pool(), 0).await.unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].pid, Some(holder_pid));
+    assert!(found[0].shared, "{found:?}");
+    assert!(found[0].held().contains("shared scope lock"), "{}", found[0].held());
+    assert!(
+        extwrites::wide_lock_holders(server.pool(), 3_600).await.unwrap().is_empty(),
+        "a transaction younger than the threshold is not reported"
+    );
+
+    cancel(&server, waiter_pid, waiter).await;
+    run(&mut engine, "COMMIT").await;
+    assert!(
+        extwrites::wide_lock_holders(server.pool(), 0).await.unwrap().is_empty(),
+        "nobody waits any more"
+    );
+    run(&mut holder, "ROLLBACK").await;
+    server.shutdown().await;
+}
+
+/// End to end, through the watchdog's own rounds: the gauge counts a hold that is over the
+/// threshold (`Config::wide_lock_long_secs`, 0 here so that no test waits for 30 seconds) and goes
+/// back to 0 when it ends. The two reads of a round do not hide each other: here the counter of
+/// the limit cannot be read at all (its sequence was replaced by a table), and the hold is still
+/// found.
+#[tokio::test]
+async fn the_gauge_of_long_holds_rises_and_falls_even_when_the_counter_cannot_be_read() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let mut cfg = config(1_000);
+    cfg.watchdog_secs = 1;
+    cfg.wide_lock_long_secs = 0;
+    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let mut psql = raw(&server).await;
+    // The sequence exists as far as the watchdog's check of the install goes (a relation of that
+    // name), but `SELECT is_called, last_value` on it fails.
+    run(&mut psql, "DROP SEQUENCE ext_wide_throttled; CREATE TABLE ext_wide_throttled (x integer)").await;
+
+    // The gauges belong to the process, and an earlier test may have left a value in them: put in
+    // one that only a round of this server replaces.
+    metrics::set(Counter::ExtWideLockLongHolds, u64::MAX);
+    let errors = counter(Counter::ExtWatchdogCheckErrors);
+    let until = |what: &'static str, want: u64| async move {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while counter(Counter::ExtWideLockLongHolds) != want {
+            assert!(tokio::time::Instant::now() < deadline, "{what}: the gauge never got to {want}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    until("no holder", 0).await;
+    assert!(counter(Counter::ExtWatchdogCheckErrors) > errors, "the counter read failed");
+
+    run(&mut psql, "BEGIN; SELECT pg_advisory_xact_lock(58234, 0)").await;
+    until("a holder", 1).await;
+    run(&mut psql, "COMMIT").await;
+    until("the hold is over", 0).await;
+
+    // The same for the shared lock with a request for the exclusive one waiting.
+    run(&mut psql, "BEGIN; SELECT pg_advisory_xact_lock_shared(58234, 0)").await;
+    let (waiter_pid, waiter) =
+        spawn_cancellable(&server, "BEGIN; SELECT pg_advisory_xact_lock(58234, 0); COMMIT".to_string()).await;
+    wait_for(server.pool(), waiter_pid, "Lock/advisory").await;
+    until("a shared holder with a waiter", 1).await;
+    cancel(&server, waiter_pid, waiter).await;
+    until("nobody waits", 0).await;
+    run(&mut psql, "ROLLBACK").await;
+    run(&mut psql, "DROP TABLE ext_wide_throttled").await;
     server.shutdown().await;
 }
 
@@ -640,7 +785,9 @@ async fn a_holder_whose_role_was_dropped_is_still_reported() {
 }
 
 /// A prepared transaction keeps the lock after its session is gone, and has no backend: it is found
-/// through `pg_prepared_xacts`. Needs `max_prepared_transactions` above 0 on the test database.
+/// through `pg_prepared_xacts`. Needs `max_prepared_transactions` above 0 on the test database (the
+/// Postgres of the CI job and of the compose files is started with it): skipped on one that does
+/// not have it, except in CI, where a skip would leave the join on `virtualtransaction` untested.
 #[tokio::test]
 async fn a_prepared_transaction_that_holds_the_scope_lock_is_found() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -650,6 +797,10 @@ async fn a_prepared_transaction_that_holds_the_scope_lock_is_found() {
         .await
         .unwrap();
     if max == "0" {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "the CI database must start with -c max_prepared_transactions=10"
+        );
         eprintln!("skipped: the test database has max_prepared_transactions = 0");
         server.shutdown().await;
         return;

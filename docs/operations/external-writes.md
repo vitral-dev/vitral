@@ -19,8 +19,11 @@
 > - A table-wide raw commit takes the exclusive scope lock and stops every engine commit while it
 >   is held. How **often** a writer can take it is limited: a table-wide COMMIT waits, holding no
 >   scope lock, until `VITRAL_EXT_WIDE_LOCK_MIN_MS` (default 1000) has passed since the previous
->   one took it. How **long** a writer holds it is not limited by the engine: a writer that stays in
->   its transaction after the commit step keeps it (the [watchdog](#the-watchdog) reports it; set
+>   one took it. A COMMIT that holds a lock on `documents` that blocks the engine's own writes
+>   (`TRUNCATE`, `ALTER TABLE documents DISABLE TRIGGER`, `LOCK TABLE documents IN SHARE MODE`) is
+>   not limited at all: sleeping with that lock held would stop every engine read and write. How
+>   **long** a writer holds it is not limited by the engine: a writer that stays in its
+>   transaction after the commit step keeps it (the [watchdog](#the-watchdog) reports it; set
 >   `idle_in_transaction_session_timeout` and `statement_timeout` on writer roles). The limit
 >   does not promise the engine a gap between two holds, and it holds back writers that are
 >   careless, not hostile ones. The delivery spacing (`VITRAL_EXT_GLOBAL_MIN_SECS`) does not soften
@@ -135,36 +138,45 @@ install found its fingerprint already recorded and ran no DDL) and looks at ever
 - Every `vitral_*` function the install creates (`vitral_ext_hint` and `vitral_ext_stage_as`
   included), the tables `ext_pending`, `ext_mark`, `ext_reconcile_state` and
   `ext_reconcile_skipped`, `documents` (the capture triggers belong to its owner), `commits` (the
-  flush writes it as the owner) and the sequences `ext_wide_last` and `ext_wide_throttled` (the
-  state of the [limit on table-wide commits](#how-often-the-scope-lock-is-taken); they follow no
-  table, so their owner is looked at) are owned by a trusted role: the engine's role, the schema's
-  owner, or a member of the schema's owner (so, on a schema owned by `pg_database_owner`, the
-  database owner). A role the engine's role is a member of may own one too, but only if every
-  member of that role is trusted as well: any other member can act as the owner and replace the
-  function. When the engine's role is a superuser, any other superuser may own one as well: it can
-  already do anything. An object that does not exist is not reported here: the triggers and the
-  fingerprint cover an incomplete install. The same goes for a table that inherits from
-  `documents` or `commits`, or is a partition of one: it has an owner and privileges of its own.
+  flush writes it as the owner), `schema_state` (the install writes its fingerprint there as the
+  owner) and the sequences `ext_wide_last` and `ext_wide_throttled` (the state of the [limit on
+  table-wide commits](#how-often-the-scope-lock-is-taken); they follow no table, so their owner is
+  looked at) are owned by a trusted role: the engine's role, the schema's owner, or a member of the
+  schema's owner (so, on a schema owned by `pg_database_owner`, the database owner). A role the
+  engine's role is a member of may own one too, but only if it cannot log in and every member of
+  it is trusted as well: any other member, or anybody who logs in as it, can act as the owner and
+  replace the function. On PostgreSQL 16+ a membership counts only if it lets the engine's role
+  use the other one (`INHERIT` or `SET`): a role that the engine's role only administers, which is
+  what `CREATEROLE` gives it for every role it creates, is a stranger. When the engine's role is a
+  superuser, any other superuser may own one as well: it can already do anything. An object that
+  does not exist is not reported here: the triggers and the fingerprint cover an incomplete
+  install. The same goes for a table that inherits from `documents`, `commits` or `schema_state`,
+  or is a partition of one: it has an owner and privileges of its own.
 - No role other than the owner and the trusted roles holds any of these privileges, and `PUBLIC`
   holds none:
   - `EXECUTE` on a capture function. The exception is `EXECUTE` on `vitral_ext_hint` for the roles
     you granted it to (never `PUBLIC`).
   - `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `TRIGGER`, `REFERENCES` or `MAINTAIN` (PostgreSQL 17)
-    on the four staging tables and on `commits`, and `INSERT`, `UPDATE` or `REFERENCES` on single
-    columns of them. A foreign key to one of them would make the flush's deletes fail.
+    on the four staging tables, on `commits` and on `schema_state`, and `INSERT`, `UPDATE` or
+    `REFERENCES` on single columns of them. A foreign key to one of them would make the flush's
+    deletes fail. A role that can `DELETE` the fingerprint in `schema_state` makes every process
+    reinstall the capture and announce a change to every table at its next round, which is a cheap
+    way to keep the engine busy; `TRIGGER` on it runs code as the engine, because the install
+    writes that row as the engine.
   - `TRIGGER` on `documents`: a trigger runs as whoever writes next, the capture's owner included.
   - `UPDATE` on the sequences those tables own (`ext_pending_seq_seq`, the two of `commits`):
     `setval` to the maximum makes every write that takes a number from them fail. The same on
     `ext_wide_last` and `ext_wide_throttled`: `setval` on the first can push the time of the last
     table-wide commit into the future, so that every one sleeps for the whole interval, or into the
-    past, so that none does.
+    past, so that none does. `USAGE` is closed on those two as well: `nextval` on one inflates the
+    count of commits that waited, or moves the time of the last by a millisecond.
 
   A role that the engine's role is a member of is not trusted with a privilege: every other member
   of it holds the privilege too. So a grant to such a role is reported, which matters most on
   hosted platforms, where the admin role is often a member of the API roles and default privileges
   grant those roles everything. A grant to a superuser is not looked at: it can do anything
-  anyway. `SELECT`, `USAGE` on a sequence and the DML grants on `documents` (your writers need
-  them) are not looked at either.
+  anyway. `SELECT`, `USAGE` on any other sequence and the DML grants on `documents` (your writers
+  need them) are not looked at either.
 - Every trigger on `documents`, `commits` or a staging table (or on a table that inherits from one
   of them) that is not the capture's runs a function owned by a trusted role or by a superuser.
   Whoever owns that function can replace its body, and it runs as whoever writes the table next,
@@ -175,25 +187,38 @@ install found its fingerprint already recorded and ran no DDL) and looks at ever
   DEFINER` and still pin `search_path = pg_catalog, <schema>, pg_temp`.
 
 A start refused by the first read has installed nothing and changed nothing. One refused by the
-second, which is what a restore without privileges or an altered function looks like (the
-fingerprint matches, so no DDL ran), leaves the capture triggers installed, and they keep staging
-changes that no engine drains: fix the list, or unset `VITRAL_EXTERNAL_WRITES` and start, which
-removes them.
+second leaves the capture triggers installed, and they keep staging changes that no engine
+drains: fix the list, or unset `VITRAL_EXTERNAL_WRITES` and start, which removes them.
+
+**What the install puts right, the start puts right.** An install that finds the fingerprint it
+wants and every trigger in place runs no DDL, so a restore without privileges (which leaves
+`PUBLIC` able to execute every function) or a function altered since is not repaired by it. When
+the second read finds nothing else wrong than that (`PUBLIC` can `EXECUTE` a function, or a
+function lost `SECURITY DEFINER` or its pinned `search_path`) and the engine's role can replace
+every capture function (it owns it, belongs to the role that does, or is a superuser), the engine
+does not refuse: it logs how many problems it found, runs the install in full whatever the
+fingerprint says, and reads again. Only what is left is refused. That is the case after `vitral
+backup restore`, so there is nothing to run by hand (see
+[Backups](backups.md#what-a-restore-does-to-them)). A grant to another role, a foreign owner or a
+function the engine's role cannot replace is not something an install fixes, and refuses as
+before. The grant of `vitral_ext_hint` that a restore without privileges takes away is yours to
+give again.
 
 The error names each object, who owns it or who holds the privilege, and the statement to run:
 `ALTER FUNCTION ... OWNER TO`, `ALTER TABLE ... OWNER TO`, `REVOKE ...`, `DROP TRIGGER ...` (or
 `ALTER FUNCTION ... OWNER TO` for the trigger's function), or `ALTER FUNCTION ... SECURITY DEFINER
-SET search_path = ...`. The objects are left in place. An install that runs (a changed allowlist
-or version) puts back the revokes on `PUBLIC` and the `SECURITY DEFINER` settings itself; it
-cannot change an owner or revoke from another role. When Postgres refuses an install or a repair
-(SQLSTATE `42501`, `must be owner of function ...` or `permission denied for function ...`), the
-error adds who owns what, and for `permission denied for schema ...` that the engine's role needs
-`USAGE` and `CREATE` on the schema. A database restored by another role with `pg_restore
---no-owner`, or by `vitral backup restore` (which also drops the revokes), is caught here even
+SET search_path = ...`. The objects are left in place. An install that runs puts back the revokes
+on `PUBLIC` and the `SECURITY DEFINER` settings itself; it cannot change an owner or revoke from
+another role. When Postgres refuses an install or a repair (SQLSTATE `42501`, `must be owner of
+function ...` or `permission denied for function ...`), the error adds who owns what (only that:
+the objects the engine's role does not own and cannot act as the owner of, not the grants), and
+for `permission denied for schema ...` that the engine's role needs `USAGE` and `CREATE` on the
+schema. A database restored by another role with `pg_restore --no-owner` is caught here even
 though its fingerprint matches (see [Backups](backups.md#what-a-restore-does-to-them)). The
-[watchdog](#the-watchdog) repeats the check while the engine runs, and only reports. The check
-reads the catalogs only: it takes no lock on `documents`. It does not read the bodies of the
-functions. A superuser can do anything and is outside it, as everywhere else on this page.
+[watchdog](#the-watchdog) repeats the check while the engine runs, and only reports: it does not
+run the install for these. The check reads the catalogs only: it takes no lock on `documents`. It
+does not read the bodies of the functions. A superuser can do anything and is outside it, as
+everywhere else on this page.
 
 **A role that writes every table is warned about, not refused.** A member of `pg_write_all_data`
 (PostgreSQL 14+) or `pg_maintain` (PostgreSQL 17+) writes or locks every table without a grant,
@@ -201,10 +226,12 @@ the capture's own included. It gains no way to run code as the engine's role, bu
 forge or delay deliveries and write `commits`. The membership is cluster-wide, and often belongs to
 another application on the same cluster or to a role the platform manages, so it does not stop the
 start: the engine logs a warning that names each member and the `REVOKE` that removes it, and the
-[watchdog](#the-watchdog) logs and counts the same (`ext_owner_problems`). Superusers, the roles
-the check trusts, and roles that cannot connect to this database (no `CONNECT`) are left out.
-Members that you cannot change (a platform's admin role, say) are yours to accept, with the
-warning and the alert in place.
+[watchdog](#the-watchdog) logs the same and counts the members in `ext_owner_warnings`, a gauge of
+their own that no alert reads. They are not in `ext_owner_problems`, so a deployment that accepts
+them does not keep that alert firing, and a real problem that comes later still changes it.
+Superusers, the roles the check trusts, and roles that cannot connect to this database (no
+`CONNECT`) are left out. Members that you cannot change (a platform's admin role, say) are yours
+to accept.
 
 **Default privileges.** `ALTER DEFAULT PRIVILEGES ... GRANT ... ON TABLES` (or `FUNCTIONS`,
 `SEQUENCES`) for the engine's role, or for a role the platform created it with, grants on every
@@ -213,8 +240,9 @@ staging tables, their sequences and the functions it creates in that run (it loo
 before it starts), in the same transaction, so such defaults cannot make the first start refuse,
 nor an upgrade that has to drop and create a function. What exists already keeps its grants: the
 `EXECUTE` on `vitral_ext_hint` that you granted, or a `SELECT` on a staging table that you gave a
-monitoring role. Defaults still matter for objects the install does not create, `documents` and
-`commits` among them (a default `GRANT ALL ON TABLES` gives a writer role `TRIGGER` on `documents`),
+monitoring role. Defaults still matter for objects the install does not create, `documents`,
+`commits` and `schema_state` among them (a default `GRANT ALL ON TABLES` gives a writer role
+`TRIGGER` on `documents` and `DELETE` on the fingerprint),
 and for a capture installed by an older version: there, fix the defaults first (`\ddp` in `psql`
 shows them; `ALTER DEFAULT PRIVILEGES FOR ROLE <engine role> [IN SCHEMA <schema>] REVOKE ALL ON
 TABLES FROM <role>`, and the same for `SEQUENCES` and `FUNCTIONS`), then run the `REVOKE`
@@ -473,7 +501,13 @@ What it does not limit, and what it costs:
   lock until that transaction ends. The [watchdog](#the-watchdog) logs such a holder (a prepared
   transaction included) and counts it in `ext_wide_lock_long_holds`, and cancels nothing. The fix is
   on the writer's role: `idle_in_transaction_session_timeout` and `statement_timeout` (and
-  `lock_timeout`), as in [What the writer must know](#what-the-writer-must-know).
+  `lock_timeout`), as in [What the writer must know](#what-the-writer-must-know). It also reports a
+  writer that holds the **shared** scope lock for long, which row-level flushes under `SET
+  CONSTRAINTS ALL IMMEDIATE` leave held to the end of the transaction, but only while a request
+  for the exclusive lock is waiting for it: Postgres queues every later shared request, so every
+  engine commit, behind that waiting request, so the engine is stopped as surely as by an
+  exclusive holder. A long shared hold nobody waits for is how such a writer works, and is not
+  reported.
 - **The gap between two holds.** The interval runs from the moment the previous table-wide commit
   **took** the lock, not from when it let it go. If a holder keeps the lock longer than the interval
   (deferred checks that run after the COMMIT-time step, a slow COMMIT), the next table-wide commit
@@ -482,9 +516,13 @@ What it does not limit, and what it costs:
 - **Writers that do not cooperate.** The limit holds back a careless writer, not a hostile one.
   `pg_advisory_xact_lock(58234, 0)` can be called by any role (`PUBLIC` has `EXECUTE` on it unless
   you revoked it), so a writer can take the scope lock directly, with no gate and no sleep; the
-  documented `SET CONSTRAINTS ALL IMMEDIATE` path does the same. The engine does not trust a
-  setting a session can write: the gate is skipped only for a transaction that the lock table
-  (`pg_locks`) shows holding the scope lock. Writers are trusted with `documents` as before (see
+  documented `SET CONSTRAINTS ALL IMMEDIATE` path does the same. So can a writer that locks the
+  table itself (`LOCK TABLE documents IN SHARE MODE`), because a COMMIT that holds such a lock
+  skips the gate (see above); that costs the writer more than it saves, since it blocks every
+  engine write to `documents` for as long as it holds the lock, but it is a way around the limit.
+  The engine does not trust a setting a session can write: the gate is skipped only for a
+  transaction that the lock table (`pg_locks`) shows holding the scope lock, or a blocking lock
+  on `documents`. Writers are trusted with `documents` as before (see
   [What it does not do](#what-it-does-not-do)); the watchdog finds a long hold, whoever causes it.
 - **Engine commits that touch a row the waiting writer changed.** An engine mutation writes its
   document rows before it asks for the scope lock. If it writes a row the waiting writer inserted,
@@ -558,7 +596,8 @@ the catalogs, on a connection of its own, and checks that:
   the capture is reinstalled like a missing hint function (nothing is announced), because a
   table-wide COMMIT fails without them;
 - no session other than the engine's, and no prepared transaction, has held the exclusive scope
-  lock for a transaction older than 30 seconds (see below).
+  lock for a transaction older than 30 seconds, nor the shared one while a request for the
+  exclusive one waits (see below).
 
 **A missing or disabled trigger, or no recorded fingerprint** is logged as an error that names
 what is wrong, and the capture is reinstalled with the install of start-up: the same advisory lock,
@@ -607,28 +646,35 @@ when none). The engine does not stop, and it does not revoke anything. A repair 
 round reinstalls the `SECURITY DEFINER` functions all the same (see above): fix the privilege, or
 the functions stay exposed.
 
-**An object another role owns or can use** (a function, staging table, `documents` or `commits`
-with a foreign owner; an extra `EXECUTE`, write, column or `TRIGGER` grant, including one to a role
-the engine's role is a member of; `UPDATE` on a sequence; a trigger of another role's function on
-`documents` or `commits`; a member of `pg_write_all_data` or `pg_maintain` that can connect to the
-database, which start-up only warns about; a function that is no longer `SECURITY DEFINER` or has
-another `search_path`) is logged as an error that lists each problem with the statement that fixes it, and
-counted in `ext_owner_problems`: a gauge with the number of problems as of the last round (`0` when
-there are none). It is logged again only when the list changes, and once more when it is empty
-again. The watchdog **does not reinstall** for it: a repair cannot change an owner, and a role that
-does not own the objects cannot replace them. The engine does not stop and does not change owners
-or privileges, so the capture keeps working while you fix it, but a function that runs as another
-role is only as trustworthy as that role. A repair made in the same round for a missing trigger
-runs first, and puts back the revokes and the `SECURITY DEFINER` settings if the engine's role
-owns the functions; the check then reads what is left. The grant of `vitral_ext_hint` to a role is
-not a problem. With the checks off (`VITRAL_EXT_WATCHDOG_SECS=0`) a change is not seen until the
-next start.
+**An object another role owns or can use** (a function, staging table, `documents`, `commits` or
+`schema_state` with a foreign owner; an extra `EXECUTE`, write, column or `TRIGGER` grant, including
+one to a role the engine's role is a member of; `UPDATE`, or `USAGE` on the two sequences of the
+limit, on a sequence; a trigger of another role's function on `documents` or `commits`; a function
+that is no longer `SECURITY DEFINER` or has another `search_path`) is logged as an error that lists
+each problem with the statement that fixes it, and counted in `ext_owner_problems`: a gauge with
+the number of problems as of the last round (`0` when there are none). It is logged again only when
+the list changes, and once more when it is empty again. The watchdog **does not reinstall** for it:
+a repair cannot change an owner, and a role that does not own the objects cannot replace them. The
+engine does not stop and does not change owners or privileges, so the capture keeps working while
+you fix it, but a function that runs as another role is only as trustworthy as that role. A repair
+made in the same round for a missing trigger runs first, and puts back the revokes and the
+`SECURITY DEFINER` settings if the engine's role owns the functions; the check then reads what is
+left. The grant of `vitral_ext_hint` to a role is not a problem. With the checks off
+(`VITRAL_EXT_WATCHDOG_SECS=0`) a change is not seen until the next start.
 
-**A long hold of the exclusive scope lock** is logged once for each backend (its pid, role,
+**A member of `pg_write_all_data` or `pg_maintain` that can connect to the database**, which
+start-up only warns about, is logged once as a warning (again when the list changes) and counted in
+`ext_owner_warnings`, apart from the problems above.
+
+**A long hold of the scope lock** is logged once for each transaction (the backend's pid, role,
 `application_name` and the age of its transaction) and counted in `ext_wide_lock_long_holds`, a
-gauge with the number of such backends as of the last round. The check reads `pg_locks` for the
-exclusive advisory lock `(58234, 0)` and `pg_stat_activity` for the sessions that do not carry the
-engine's `application_name`; the age is that of the **transaction**, not of the lock. (A session
+gauge with the number of such backends and prepared transactions as of the last round. The check
+reads `pg_locks` for the advisory lock `(58234, 0)`, held in exclusive mode, or in shared mode while
+a request for the exclusive mode is waiting (every engine commit then queues behind that request;
+a shared hold that nobody waits for is how row-level writers work and is not reported), and
+`pg_stat_activity` for the sessions that do not carry the engine's `application_name`; the age is
+that of the **transaction**, not of the lock, and a later long transaction of the same backend is
+logged again. (A session
 whose `application_name` starts with `vitral-engine` is taken for the engine's own and is not
 reported, as everywhere in this feature.) A **prepared transaction** has no backend: it is found
 through `pg_prepared_xacts`, logged by its identifier (`gid`) and owner, and its age is the time
@@ -646,7 +692,9 @@ ALTER ROLE loader SET statement_timeout = '60s';
 ```
 
 The same round copies the number of table-wide commits that slept for the limit
-(`VITRAL_EXT_WIDE_LOCK_MIN_MS`) into the `ext_wide_throttled` gauge.
+(`VITRAL_EXT_WIDE_LOCK_MIN_MS`) into the `ext_wide_throttled` gauge. The two reads do not depend on
+each other: if one cannot run (the sequence is gone and could not be repaired, say), the other still
+does, and each failure is counted in `ext_watchdog_check_errors`.
 
 ### Processes with different settings
 
@@ -698,14 +746,18 @@ further round, while it lasts).
 - `ext_owner_problems`: the gauge of the ownership and privilege problems above. Left alone by
   `POST /metrics` too. A check that could not run is counted in `ext_watchdog_check_errors`, not
   here.
+- `ext_owner_warnings`: the gauge of the roles that can connect and reach every table through
+  `pg_write_all_data` or `pg_maintain`. Rewritten at each round and left alone by `POST /metrics`.
+  No alert: it stays at the number of members you accepted.
 - `ext_wide_throttled`: a gauge, the database's count of table-wide commits that slept for the rest
   of `VITRAL_EXT_WIDE_LOCK_MIN_MS` since the install (the sequence resets with a reinstall that
   recreates it); a commit that only waited for its turn at the gate is not counted. Rewritten at
   each round, so it needs the watchdog on; `POST /metrics` leaves it alone. No alert.
 - `ext_wide_lock_long_holds`: a gauge, the backends and prepared transactions found holding the
-  exclusive scope lock in a transaction older than 30 seconds (above): the age is that of the
-  transaction, not of the lock. `0` when none, and also `0` when the engine's role cannot see other
-  roles' sessions (see above). No alert.
+  exclusive scope lock, or the shared one while a request for the exclusive one waits, in a
+  transaction older than 30 seconds (above): the age is that of the transaction, not of the lock.
+  `0` when none, and also `0` when the engine's role cannot see other roles' sessions (see above).
+  No alert.
 - `ext_commits`: external commits the drain has seen: raw writes, and announcements from the admin
   route and the watchdog; the reconciler's own commits are not counted.
 
@@ -994,10 +1046,10 @@ curl -sS -H "Authorization: Bearer $VITRAL_METRICS_TOKEN" https://<deployment>/m
 ```
 
 The `ext_*` counters are in `counters`; `ext_reconcile_lag` is a histogram at the top level. They
-are counted from process start, and `POST /metrics` resets them. Three are gauges that a
-[watchdog](#the-watchdog) round rewrites (`ext_schema_create_exposed`, `ext_wide_throttled`,
-`ext_wide_lock_long_holds`) and a reset leaves alone. The state that outlives a restart is in the
-tables below.
+are counted from process start, and `POST /metrics` resets them. Five are gauges that a
+[watchdog](#the-watchdog) round rewrites (`ext_schema_create_exposed`, `ext_owner_problems`,
+`ext_owner_warnings`, `ext_wide_throttled`, `ext_wide_lock_long_holds`) and a reset leaves alone.
+The state that outlives a restart is in the tables below.
 
 | metric | what it counts | what is normal |
 |---|---|---|
@@ -1012,7 +1064,9 @@ tables below.
 | `ext_wide_commits` | table-wide and global changes (raw writes and `table` hints) | Low. See the alert below. |
 | `ext_wide_delayed` | of those, the ones held for a later delivery | Stays at `0` with `VITRAL_EXT_GLOBAL_MIN_SECS=0`. |
 | `ext_wide_throttled` | gauge: table-wide commits that slept for `VITRAL_EXT_WIDE_LOCK_MIN_MS` | Low. Growing means a writer commits table-wide changes in a loop: find it (see the alert below). |
-| `ext_wide_lock_long_holds` | gauge: sessions and prepared transactions holding the exclusive scope lock in a transaction over 30 s (the age of the transaction, not of the lock) | `0`. |
+| `ext_wide_lock_long_holds` | gauge: sessions and prepared transactions holding the exclusive scope lock (or the shared one, while a request for the exclusive one waits) in a transaction over 30 s (the age of the transaction, not of the lock) | `0`. |
+| `ext_owner_problems` | gauge: ownership and privilege problems of the capture objects (see the alert below) | `0`. |
+| `ext_owner_warnings` | gauge: roles that can connect and reach every table through `pg_write_all_data` or `pg_maintain` | `0`, or the members you accepted. No alert. |
 
 Two checks in Postgres, in the engine's schema:
 
@@ -1050,12 +1104,14 @@ engine's schema:
 -- schema's owner, a member of it, a role the engine's role belongs to)
 SELECT p.proname AS object, pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS definer, p.proacl::text AS acl
 FROM pg_proc p
-WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'vitral\_%'
+WHERE p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+  AND p.proname LIKE 'vitral\_%'
 UNION ALL
 SELECT c.relname, pg_get_userbyid(c.relowner), NULL, c.relacl::text
 FROM pg_class c
-WHERE c.relnamespace = current_schema()::regnamespace
-  AND (c.relname IN ('documents', 'commits', 'ext_pending', 'ext_mark', 'ext_reconcile_state', 'ext_reconcile_skipped')
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+  AND (c.relname IN ('documents', 'commits', 'schema_state', 'ext_pending', 'ext_mark',
+                     'ext_reconcile_state', 'ext_reconcile_skipped')
        -- the sequences of those tables: ext_pending_seq_seq, commits_num_seq, commits_id_seq
        OR (c.relkind = 'S' AND (c.relname LIKE 'ext\_%' OR c.relname LIKE 'commits\_%')))
 ORDER BY 1;
@@ -1064,18 +1120,19 @@ SELECT c.relname AS "table", t.tgname AS trigger, p.oid::regprocedure AS functio
 FROM pg_trigger t
 JOIN pg_class c ON c.oid = t.tgrelid
 JOIN pg_proc p ON p.oid = t.tgfoid
-WHERE c.relnamespace = current_schema()::regnamespace
-  AND c.relname IN ('documents', 'commits', 'ext_pending', 'ext_mark', 'ext_reconcile_state', 'ext_reconcile_skipped')
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+  AND c.relname IN ('documents', 'commits', 'schema_state', 'ext_pending', 'ext_mark',
+                    'ext_reconcile_state', 'ext_reconcile_skipped')
   AND NOT t.tgisinternal AND p.proname NOT LIKE 'vitral\_ext\_%';
 ```
 
 In an ACL, an entry with no role before the `=` is `PUBLIC`. A function should show only the owner
-(`owner=X/owner`), plus the roles you granted `vitral_ext_hint` to. After a restore with `--no-privileges` the ACL is
-empty (`NULL`) for every function, which means `PUBLIC` can execute it: see
-[Backups](backups.md#what-a-restore-does-to-them). Deleting the fingerprint (`DELETE FROM
-schema_state WHERE name = 'ext_capture'`) and restarting makes the install run in full as the
-engine's role, which puts back the revokes and the `SECURITY DEFINER` settings; it cannot change an
-owner.
+(`owner=X/owner`), plus the roles you granted `vitral_ext_hint` to. After a restore with
+`--no-privileges` the ACL is empty (`NULL`) for every function, which means `PUBLIC` can execute it:
+a start finds that and puts the revokes and the `SECURITY DEFINER` settings back by running the
+install in full as the engine's role (see [Backups](backups.md#what-a-restore-does-to-them)). A
+running engine's watchdog only reports it; restart the engine to have it put right. No install
+changes an owner.
 
 **`ext_wide_flood`** (warning): more than 30 table-wide changes per minute for two minutes. Every
 one takes the exclusive scope lock, which stops all engine commits while it is held, and conflicts

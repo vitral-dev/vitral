@@ -285,14 +285,18 @@ role in `DATABASE_URL`:
 - **Privileges.** `--no-privileges` skips the grants and revokes of the dump. The DML grants on
   `documents` that your writer roles hold are lost, so every direct writer fails with `permission
   denied` until you grant them again (step 2 below). So is the `EXECUTE` on `vitral_ext_hint` that
-  you granted to the roles that call it (step 4 below). The `REVOKE EXECUTE ... FROM PUBLIC` the
-  install put on the `vitral_*` functions is lost too (see
-  [Privileges](external-writes.md#turn-it-on)). The restored fingerprint is the one of the backup,
-  and at the next start the engine runs no DDL when the fingerprint matches its settings and all
-  five triggers are present and `ENABLE ALWAYS`. It does not put the revokes back, and the start
-  then **refuses**, because `PUBLIC` can call the capture functions (the ownership check above
-  lists them with the `REVOKE` to run); step 4 below removes the fingerprint so that the install
-  puts the revokes back before the check.
+  you granted to the roles that call it (grant it again in step 2 if the function was in the
+  backup, otherwise after step 4). The `REVOKE EXECUTE ... FROM PUBLIC` the install put on the
+  `vitral_*` functions is lost too (see [Privileges](external-writes.md#turn-it-on)). The restored
+  fingerprint is the one of the backup, and at the next start the engine runs no DDL when the
+  fingerprint matches its settings and all five triggers are present and `ENABLE ALWAYS`, so it
+  does not put the revokes back by itself. Its check then finds that `PUBLIC` can call the capture
+  functions. When that, and the `SECURITY DEFINER` settings, are all that is wrong, and the
+  engine's role owns the functions (it does after `vitral backup restore`), the engine logs it,
+  runs the install in full whatever the fingerprint says, and checks again: nothing for you to do.
+  When another role owns a function the engine's role cannot replace, or anything else is wrong,
+  the start **refuses** and lists each problem with the statement to run (see the ownership
+  paragraph above).
 - **The cursor and the failed documents.** `ext_reconcile_state` comes back as it was at the
   backup. If the dump has none (the backup is older than the first start with the feature on) the
   live table is left alone, and its cursor can be higher than the restored commit numbers: the
@@ -312,13 +316,14 @@ role in `DATABASE_URL`:
    feature on), run `DELETE FROM ext_reconcile_state` and `DELETE FROM ext_reconcile_skipped`. The
    engine creates the cursor row again at 0. Otherwise leave both: the reconciler resumes from the
    restored cursor and the restored failure counts.
-4. Run `DELETE FROM schema_state WHERE name = 'ext_capture'`, set `VITRAL_EXTERNAL_WRITES` and
-   start the engine (step 3 of Restoring). With no fingerprint the install runs in full, the
-   revokes included, and the capture is back. Then run `GRANT EXECUTE ON FUNCTION
-   <schema>.vitral_ext_hint(text, text, text[], boolean)` to the writer roles that call it again
+4. Set `VITRAL_EXTERNAL_WRITES` and start the engine (step 3 of Restoring). If the install the
+   backup holds is the one this engine wants, the engine runs it in full anyway to put the revokes
+   back (see Privileges above), and the capture is back; if the backup was taken with the feature
+   off, or by another version or with other settings, this is an ordinary install. If the function
+   `vitral_ext_hint` was not in the backup, run `GRANT EXECUTE ON FUNCTION
+   <schema>.vitral_ext_hint(text, text, text[], boolean)` now, to the writer roles that call it
    (the function exists only once the install has run; until then those writers get `42501`).
-   Writers can start again. If the backup was taken with the feature off there is no such row, and
-   the `DELETE` changes nothing.
+   Writers can start again.
 5. Only for a partial restore, or for raw writes made while the feature was off: announce each
    table whose documents the restore replaced, if live queries read it, with
    `POST /admin/external-write` and `"tenantId": "*"` (the route answers 409 until the feature is
