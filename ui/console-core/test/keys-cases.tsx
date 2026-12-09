@@ -22,7 +22,7 @@ import { createOssConsole } from "../src/oss";
 import { createConsole } from "../src/registry";
 import { ConsoleApp } from "../src/ui/shell";
 import { envModule } from "../src/ui/pages/env";
-import { keysModule, type KeyClipboard } from "../src/ui/pages/keys";
+import { keysModule, type KeyClipboard, type KeysPageOptions } from "../src/ui/pages/keys";
 import {
   fakeId,
   fakeKeyText,
@@ -533,5 +533,85 @@ describe("keys page through the console server", () => {
     }
     expect(document.body.innerHTML).not.toContain(ADMIN_TOKEN);
     for (const key of engine.issued) expectKeyNowhereButThePanel(key);
+  });
+});
+
+describe("keys page options for a host", () => {
+  function renderWith(client: KeysClient, options: Omit<KeysPageOptions, "client" | "clipboard">) {
+    go("/keys");
+    return render(
+      <ConsoleApp console={createConsole({ modules: [keysModule({ client, clipboard: fakeClipboard().clipboard, ...options })] })} session={session} />,
+    );
+  }
+
+  test("defaults: the tenant field, the data-browser section, and Revoke on every active row", async () => {
+    const { client, calls } = fakeClient();
+    renderKeys(client);
+    await loaded();
+    const form = screen.getByRole("form", { name: "Create an API key" });
+    expect(within(form).getByLabelText("Tenant (optional)")).toBeTruthy();
+    expect(screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual(["API keys", "Data-browser keys"]);
+    expect(calls.listDataBrowser).toBe(1);
+    expect(document.querySelector(".vc-keys-read-only")).toBeNull();
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
+  test("fixedTenant hides the tenant field, always sends that tenant, and lists only its keys", async () => {
+    const { client, calls } = fakeClient();
+    renderWith(client, { fixedTenant: "acme" });
+    // `backend` (no tenant) is not listed; the two `acme` keys are.
+    await loaded(2, 2);
+    expect(rowsOf("API keys").map((item) => item.dataset.keyId)).toEqual([fakeId("A", 2), fakeId("A", 3)]);
+    const form = screen.getByRole("form", { name: "Create an API key" });
+    expect(within(form).queryByLabelText("Tenant (optional)")).toBeNull();
+    expect(form.textContent).toContain("scoped to tenant acme");
+
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: " ci " } });
+    fireEvent.click(within(form).getByRole("button", { name: "Create API key" }));
+    await screen.findByRole("region", { name: "New API key" });
+    expect(calls.createApi).toEqual([{ name: "ci", tenant: "acme" }]);
+    await loaded(3, 2);
+  });
+
+  test("fixedTenant with no keys of that tenant says so", async () => {
+    const { client } = fakeClient();
+    renderWith(client, { fixedTenant: "beta" });
+    expect(await screen.findByText("No API keys for tenant beta yet. Create one above.")).toBeTruthy();
+  });
+
+  test("dataBrowserKeys: false hides that section and never calls its endpoints", async () => {
+    const { client, calls } = fakeClient();
+    renderWith(client, { dataBrowserKeys: false });
+    await waitFor(() => expect(rowsOf("API keys")).toHaveLength(3));
+    expect(screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual(["API keys"]);
+    expect(screen.queryByRole("form", { name: "Create a data-browser key" })).toBeNull();
+    expect(screen.queryByRole("table", { name: "Data-browser keys" })).toBeNull();
+    expect(screen.queryByText(/They are not interchangeable/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(calls.listApi).toBe(2));
+    expect(calls.listDataBrowser).toBe(0);
+    expect(calls.createDataBrowser).toEqual([]);
+    expect(calls.revokeDataBrowser).toEqual([]);
+  });
+
+  test("reservedNames makes those rows read-only with the reason and refuses creating that name", async () => {
+    const { client, calls } = fakeClient();
+    const reason = "Managed by the host; it cannot be changed here.";
+    renderWith(client, { reservedNames: (name) => (name === "backend" || name === "browser-read" ? reason : null) });
+    await loaded();
+    for (const id of [fakeId("A", 1), fakeId("B", 1)]) {
+      expect(within(row(id)).queryByRole("button")).toBeNull();
+      expect(within(row(id)).getByRole("note", { name: `Read-only: ${reason}` }).textContent).toBe(reason);
+    }
+    // Other active rows keep Revoke.
+    expect(within(row(fakeId("A", 3))).getAllByRole("button").map((button) => button.textContent)).toEqual(["Revoke"]);
+
+    createApi(" backend ");
+    expect((await screen.findByRole("alert")).textContent).toBe(reason);
+    createDataBrowser("browser-read", "data:read");
+    await waitFor(() => expect(screen.getAllByRole("alert").map((alert) => alert.textContent)).toEqual([reason, reason]));
+    expect(calls.createApi).toEqual([]);
+    expect(calls.createDataBrowser).toEqual([]);
+    expect(calls.revokeApi).toEqual([]);
   });
 });

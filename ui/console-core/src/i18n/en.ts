@@ -126,7 +126,9 @@ export const en: ConsoleMessages = {
       after: "No lines after #{after} yet. Refresh to check again, or go back to the latest lines.",
       filtered: "No log lines match these filters.",
       none: "No log lines yet. A line is stored when a function calls console.log (or another console method) or fails.",
+      noneTenant: "No log lines for tenant {tenant} yet. Lines without a tenant are not shown here.",
     },
+    fixedTenant: "Lines are limited to tenant `{tenant}`. Lines without a tenant are not shown.",
     errors: {
       unknown: "The logs could not be loaded.",
       badRequest: "The engine rejected these filters.",
@@ -148,6 +150,9 @@ export const en: ConsoleMessages = {
     revokeLabel: "Revoke {name}",
     confirmLabel: "Confirm revoking {name}",
     invalidReference: "That is not a key name or id.",
+    introApiOnly:
+      "API keys (`vtk_`) call `/api/query` and `/api/mutation` from your server. Only the admin token creates, lists, or revokes them.",
+    readOnlyLabel: "Read-only: {reason}",
     api: {
       heading: "API keys",
       intro:
@@ -158,6 +163,8 @@ export const en: ConsoleMessages = {
       tenantPlaceholder: "all tenants",
       create: "Create API key",
       formHint: "Name and tenant: 1 to {max} letters, digits, `_`, `.`, or `-`. Without a tenant the key is project-wide.",
+      formHintTenant: "Name: 1 to {max} letters, digits, `_`, `.`, or `-`. Keys created here are scoped to tenant `{tenant}`.",
+      emptyTenant: "No API keys for tenant {tenant} yet. Create one above.",
       issuedRegion: "New API key",
       issuedTitle: "New API key {name}",
       secretLabel: "The API key {name}",
@@ -225,6 +232,7 @@ export const en: ConsoleMessages = {
     title: "Env vars",
     intro:
       "The environment variables your scene functions read. The list shows names only; reveal one value when you need it. A change applies without restarting the engine, and every live subscription runs again.",
+    readOnly: "Variables are managed elsewhere. This page lists their names and sources but cannot show, set, or remove them.",
     formLabel: "Set a variable",
     name: "Name",
     value: "Value",
@@ -243,6 +251,7 @@ export const en: ConsoleMessages = {
     notRemoved: "{name} was not removed.",
     loadFailed: "The variables could not be loaded.",
     empty: "No variables yet. Save one above, or set `VITRAL_ENV_<NAME>` in the container.",
+    emptyReadOnly: "No variables yet.",
     columns: {
       name: "Name",
       source: "Source",
@@ -267,6 +276,8 @@ export const en: ConsoleMessages = {
     hide: "Hide",
     hideLabel: "Hide {name}",
     emptyString: "(empty string)",
+    lockedLabel: "{name} is read-only: {reason}",
+    noticeLabel: "Notice",
     legend: {
       label: "Sources",
       container: "Set as `VITRAL_ENV_<NAME>` in the container. Change or remove it in your deployment settings; that restarts the container.",
@@ -279,6 +290,7 @@ export const en: ConsoleMessages = {
     title: "SQL readers",
     intro:
       "Read-only Postgres logins for reporting tools such as Metabase or Looker. A reader sees the `vitral_read` views of this deployment and cannot write: writes still go through mutations. The password is shown only once, when the reader is created. Only the admin token creates, changes, or revokes readers.",
+    readOnly: "SQL readers are managed elsewhere. This page lists them but cannot create, change, or revoke them.",
     create: {
       heading: "Create a reader",
       formLabel: "Create a SQL reader",
@@ -291,6 +303,8 @@ export const en: ConsoleMessages = {
       allowedIpsPlaceholder: "203.0.113.0/24, 198.51.100.7",
       submit: "Create reader",
       hint: "Name: 1 to {maxName} lowercase letters, digits, or `_`, starting with a letter; the Postgres user is `<database>_<name>`. Without tenants the reader sees every tenant, including the `members` table. Connections: 1 to {maxConnections} at once. Allowed IPs: up to {maxIps} networks (`1.2.3.4` counts as `/32`). To change the password or the tenants, revoke the reader and create it again.",
+      hintFixedTenants:
+        "Name: 1 to {maxName} lowercase letters, digits, or `_`, starting with a letter; the Postgres user is `<database>_<name>`. Readers created here see only these tenants: {tenants}. Connections: 1 to {maxConnections} at once. Allowed IPs: up to {maxIps} networks (`1.2.3.4` counts as `/32`). To change the password, revoke the reader and create it again.",
     },
     problems: {
       nameRequired: "Enter a name for the reader.",
@@ -306,6 +320,7 @@ export const en: ConsoleMessages = {
       tableLabel: "SQL readers",
       loadFailed: "The SQL readers could not be loaded.",
       empty: "No SQL readers yet. Create one above, or run vitral sql readers create NAME.",
+      emptyReadOnly: "No SQL readers yet.",
       columns: {
         role: "Role",
         tenants: "Tenants",
@@ -378,6 +393,9 @@ export const en: ConsoleMessages = {
     updatedAt: "Updated at {time}",
     notReported: "not reported",
     none: "none",
+    tenantScope:
+      "Showing tenant `{tenant}`. Busiest tenants and Alerts list only this tenant; the sections marked engine-wide cover every tenant of this engine process.",
+    engineWide: "Engine-wide: all tenants",
     jobs: {
       title: "Job queue",
       missing: "The engine did not report the job queue.",
@@ -403,6 +421,7 @@ export const en: ConsoleMessages = {
       missing: "The engine did not report alerts.",
       off: "Alerts are off on the engine. See `docs/operations/alerts.md` to turn them on.",
       noneFiring: "No alerts firing.",
+      noneFiringTenant: "No alerts firing for tenant {tenant}.",
       firingLabel: "Firing alerts",
       rule: "Rule",
       tenant: "Tenant",
@@ -457,6 +476,9 @@ export const en: ConsoleMessages = {
       missing: "The engine did not report tenants.",
       tracked: "Tenants tracked: {count}",
       noCalls: "No tenant calls yet.",
+      hintTenant: "Calls of tenant `{tenant}` since the engine process started.",
+      tenantNotReported:
+        "Tenant {tenant} is not among the tenants the engine reports. It may have had no calls since the engine process started, or not be among the busiest ones.",
       tableLabel: "Busiest tenants",
       tenant: "Tenant",
       calls: "Calls",

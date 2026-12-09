@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { FetchLike } from "../../../client/http";
 import {
   createEnvClient,
@@ -25,6 +25,22 @@ export interface EnvPageOptions {
   client?: EnvClient;
   /** Text for this page only, over the `env` section of `ConsoleMessagesProvider`. */
   messages?: DeepPartial<EnvMessages>;
+  /**
+   * A reason when a variable is locked, else `null`. A locked row is
+   * read-only (no reveal, set, or remove) and shows the reason; saving a
+   * variable with that name is refused before any request. A UI
+   * convenience; the host's server still decides what is allowed.
+   */
+  lockedNames?: (name: string) => string | null;
+  /** A banner at the top of the page. */
+  notice?: ReactNode;
+  /**
+   * List names and sources only: no reveal, no set form, no edit or remove,
+   * and those endpoints are never called. A note says variables are managed
+   * elsewhere. A UI convenience; the host's server still decides what is
+   * allowed. Default `false`.
+   */
+  readOnly?: boolean;
 }
 
 export interface EnvPageProps extends EnvPageOptions {
@@ -57,7 +73,7 @@ export function EnvPage({ messages, ...props }: EnvPageProps) {
   );
 }
 
-function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
+function EnvView({ engineBase, fetch: transport, client, lockedNames, notice: banner, readOnly = false }: EnvPageProps) {
   const t = useConsoleMessages();
   const m = t.env;
   const runtime = useConsoleRuntime();
@@ -80,6 +96,8 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
   const [confirming, setConfirming] = useState<string | null>(null);
   const valueField = useRef<HTMLTextAreaElement>(null);
 
+  const locked = (name: string): string | null => lockedNames?.(name) ?? null;
+
   function hide(name: string) {
     reveals.current.get(name)?.abort();
     reveals.current.delete(name);
@@ -98,6 +116,7 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
   }
 
   function reveal(name: string) {
+    if (readOnly) return;
     reveals.current.get(name)?.abort();
     const controller = new AbortController();
     reveals.current.set(name, controller);
@@ -184,9 +203,15 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
 
   async function save(event: FormEvent) {
     event.preventDefault();
+    if (readOnly) return;
     const name = draft.name.trim();
     if (!isValidEnvName(name)) {
       setDraftError(format(m.invalidName, { max: ENV_NAME_MAX_LENGTH }));
+      return;
+    }
+    const reason = locked(name);
+    if (reason !== null) {
+      setDraftError(reason);
       return;
     }
     setDraftError(null);
@@ -201,6 +226,7 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
   }
 
   async function remove(row: EnvVarEntry) {
+    if (readOnly) return;
     setConfirming(null);
     await write(
       row.name,
@@ -220,65 +246,77 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
 
   return (
     <div className="vc-page vc-page-env">
+      {banner !== undefined && banner !== null && (
+        <div className="vc-page-notice" role="note" aria-label={m.noticeLabel}>
+          {banner}
+        </div>
+      )}
       <header className="vc-env-head">
         <h1>{m.title}</h1>
         <p className="vc-hint">{rich(m.intro)}</p>
-      </header>
-
-      <form className="vc-env-form" aria-label={m.formLabel} onSubmit={save}>
-        <label className="vc-env-field vc-env-field-name">
-          <span className="vc-label">{m.name}</span>
-          <input
-            className="vc-input"
-            name="name"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={m.namePlaceholder}
-            maxLength={ENV_NAME_MAX_LENGTH}
-            value={draft.name}
-            onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
-          />
-        </label>
-        <label className="vc-env-field vc-env-field-value">
-          <span className="vc-label">{m.value}</span>
-          <textarea
-            ref={valueField}
-            className="vc-input vc-env-value-input"
-            name="value"
-            rows={2}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            value={draft.value}
-            onChange={(event) => setDraft((previous) => ({ ...previous, value: event.target.value }))}
-          />
-        </label>
-        <div className="vc-env-actions">
-          <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
-            {m.save}
-          </button>
-          {(draft.name !== "" || draft.value !== "") && (
-            <button
-              type="button"
-              className="vc-button vc-button-ghost"
-              disabled={pending}
-              onClick={() => {
-                setDraft(EMPTY_DRAFT);
-                setDraftError(null);
-              }}
-            >
-              {m.clear}
-            </button>
-          )}
-        </div>
-        {draftError && (
-          <p className="vc-error vc-env-invalid" role="alert">
-            {draftError}
+        {readOnly && (
+          <p className="vc-hint vc-page-read-only" role="note">
+            {rich(m.readOnly)}
           </p>
         )}
-        <p className="vc-hint vc-env-hint">{rich(m.formHint, { bytes: valueBytes, max: ENV_VALUE_MAX_BYTES })}</p>
-      </form>
+      </header>
+
+      {!readOnly && (
+        <form className="vc-env-form" aria-label={m.formLabel} onSubmit={save}>
+          <label className="vc-env-field vc-env-field-name">
+            <span className="vc-label">{m.name}</span>
+            <input
+              className="vc-input"
+              name="name"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={m.namePlaceholder}
+              maxLength={ENV_NAME_MAX_LENGTH}
+              value={draft.name}
+              onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
+            />
+          </label>
+          <label className="vc-env-field vc-env-field-value">
+            <span className="vc-label">{m.value}</span>
+            <textarea
+              ref={valueField}
+              className="vc-input vc-env-value-input"
+              name="value"
+              rows={2}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              value={draft.value}
+              onChange={(event) => setDraft((previous) => ({ ...previous, value: event.target.value }))}
+            />
+          </label>
+          <div className="vc-env-actions">
+            <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
+              {m.save}
+            </button>
+            {(draft.name !== "" || draft.value !== "") && (
+              <button
+                type="button"
+                className="vc-button vc-button-ghost"
+                disabled={pending}
+                onClick={() => {
+                  setDraft(EMPTY_DRAFT);
+                  setDraftError(null);
+                }}
+              >
+                {m.clear}
+              </button>
+            )}
+          </div>
+          {draftError && (
+            <p className="vc-error vc-env-invalid" role="alert">
+              {draftError}
+            </p>
+          )}
+          <p className="vc-hint vc-env-hint">{rich(m.formHint, { bytes: valueBytes, max: ENV_VALUE_MAX_BYTES })}</p>
+        </form>
+      )}
 
       <div className="vc-env-toolbar">
         <button type="button" className="vc-button" disabled={loading} onClick={refresh}>
@@ -295,7 +333,7 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
       {loading && rows.length === 0 ? (
         <p className="vc-env-empty">{t.common.loading}</p>
       ) : rows.length === 0 && listError === null ? (
-        <p className="vc-env-empty">{rich(m.empty)}</p>
+        <p className="vc-env-empty">{rich(readOnly ? m.emptyReadOnly : m.empty)}</p>
       ) : rows.length > 0 ? (
         <div className="vc-env-table-wrap">
           <table className="vc-env-table">
@@ -304,8 +342,8 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
                 <th scope="col">{m.columns.name}</th>
                 <th scope="col">{m.columns.source}</th>
                 <th scope="col">{m.columns.updated}</th>
-                <th scope="col">{m.columns.value}</th>
-                <th scope="col">{m.columns.actions}</th>
+                {!readOnly && <th scope="col">{m.columns.value}</th>}
+                {!readOnly && <th scope="col">{m.columns.actions}</th>}
               </tr>
             </thead>
             <tbody>
@@ -313,6 +351,8 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
                 <EnvRow
                   key={row.name}
                   row={row}
+                  locked={locked(row.name)}
+                  readOnly={readOnly}
                   reveal={revealed.get(row.name)}
                   pending={pending}
                   confirming={confirming === row.name}
@@ -336,6 +376,10 @@ function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
 
 interface EnvRowProps {
   row: EnvVarEntry;
+  /** Why the host locked this variable, or `null`. A locked row has no reveal, edit, or remove. */
+  locked: string | null;
+  /** No value or actions cells. */
+  readOnly: boolean;
   reveal: Reveal | undefined;
   pending: boolean;
   confirming: boolean;
@@ -347,7 +391,7 @@ interface EnvRowProps {
   onRemove: () => void;
 }
 
-function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, onAskRemove, onCancelRemove, onRemove }: EnvRowProps) {
+function EnvRow({ row, locked, readOnly, reveal, pending, confirming, onReveal, onHide, onEdit, onAskRemove, onCancelRemove, onRemove }: EnvRowProps) {
   const t = useConsoleMessages();
   const m = t.env;
   const inTable = isTableSource(row.source);
@@ -366,35 +410,43 @@ function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, on
           <span className="vc-env-none">{m.fromContainer}</span>
         )}
       </td>
-      <td className="vc-env-value">
-        <ValueCell name={row.name} reveal={reveal} onReveal={onReveal} onHide={onHide} />
-      </td>
-      <td className="vc-env-row-actions">
-        {confirming ? (
-          <div className="vc-env-confirm" role="group" aria-label={format(m.confirmLabel, { name: row.name })}>
-            <span>{row.source === "table (overrides container)" ? m.confirmRemoveOverride : m.confirmRemove}</span>
-            <button type="button" className="vc-button vc-env-danger" disabled={pending} onClick={onRemove}>
-              {m.remove}
-            </button>
-            <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRemove}>
-              {t.common.cancel}
-            </button>
-          </div>
-        ) : (
-          <div className="vc-env-buttons">
-            <button type="button" className="vc-button" aria-label={format(inTable ? m.editLabel : m.overrideLabel, { name: row.name })} disabled={pending} onClick={onEdit}>
-              {inTable ? m.edit : m.override}
-            </button>
-            {inTable ? (
-              <button type="button" className="vc-button" aria-label={format(m.removeFromTableLabel, { name: row.name })} disabled={pending} onClick={onAskRemove}>
-                {m.removeFromTable}
-              </button>
+      {!readOnly && (
+        <>
+          <td className="vc-env-value">
+            {locked === null && <ValueCell name={row.name} reveal={reveal} onReveal={onReveal} onHide={onHide} />}
+          </td>
+          <td className="vc-env-row-actions">
+            {locked !== null ? (
+              <span className="vc-env-none vc-env-locked" role="note" aria-label={format(m.lockedLabel, { name: row.name, reason: locked })}>
+                {locked}
+              </span>
+            ) : confirming ? (
+              <div className="vc-env-confirm" role="group" aria-label={format(m.confirmLabel, { name: row.name })}>
+                <span>{row.source === "table (overrides container)" ? m.confirmRemoveOverride : m.confirmRemove}</span>
+                <button type="button" className="vc-button vc-env-danger" disabled={pending} onClick={onRemove}>
+                  {m.remove}
+                </button>
+                <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRemove}>
+                  {t.common.cancel}
+                </button>
+              </div>
             ) : (
-              <span className="vc-env-none">{m.containerOnly}</span>
+              <div className="vc-env-buttons">
+                <button type="button" className="vc-button" aria-label={format(inTable ? m.editLabel : m.overrideLabel, { name: row.name })} disabled={pending} onClick={onEdit}>
+                  {inTable ? m.edit : m.override}
+                </button>
+                {inTable ? (
+                  <button type="button" className="vc-button" aria-label={format(m.removeFromTableLabel, { name: row.name })} disabled={pending} onClick={onAskRemove}>
+                    {m.removeFromTable}
+                  </button>
+                ) : (
+                  <span className="vc-env-none">{m.containerOnly}</span>
+                )}
+              </div>
             )}
-          </div>
-        )}
-      </td>
+          </td>
+        </>
+      )}
     </tr>
   );
 }

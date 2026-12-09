@@ -288,3 +288,74 @@ describe("metrics page through the console server", () => {
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
   });
 });
+
+describe("metrics page for one tenant", () => {
+  /** The fixture with alerts for two tenants and one for the whole deployment. */
+  function mixedSnapshot() {
+    const snapshot = metricsSnapshot();
+    const alerts = snapshot.alerts as Record<string, unknown>;
+    alerts.firing = [
+      { rule: "error_rate", tenant: "acme", value: 0.125, firing_secs: 95 },
+      { rule: "error_rate", tenant: "beta", value: 0.5, firing_secs: 10 },
+      { rule: "queue_depth", tenant: null, value: 40, firing_secs: 5 },
+    ];
+    return snapshot;
+  }
+
+  function renderTenant(tenant: string) {
+    const { client } = fakeClient([() => mixedSnapshot()]);
+    go("/metrics");
+    return render(<ConsoleApp console={createConsole({ modules: [metricsModule({ client, tenant })] })} session={session} />);
+  }
+
+  const ENGINE_WIDE = ["Job queue", "Pressure and CPU", "Latency", "Limits", "Counters"];
+
+  test("default: every tenant and alert, and nothing is labeled engine-wide", async () => {
+    const { client } = fakeClient([() => mixedSnapshot()]);
+    renderMetrics(client);
+    const tenants = await screen.findByRole("table", { name: "Busiest tenants" });
+    expect([...tenants.querySelectorAll("tbody tr")].map((row) => row.getAttribute("data-tenant"))).toEqual(["acme", "(no tenant)"]);
+    expect(within(region("Alerts")).getByRole("table", { name: "Firing alerts" }).querySelectorAll("tbody tr")).toHaveLength(3);
+    expect(within(region("Busiest tenants")).getByText("Tenants tracked: 3")).toBeTruthy();
+    expect(screen.queryByText("Engine-wide: all tenants")).toBeNull();
+    expect(document.querySelector("[data-engine-wide]")).toBeNull();
+    expect(screen.queryByText(/Showing tenant/)).toBeNull();
+  });
+
+  test("tenant shows only its row and its alerts, and labels the other figures as engine-wide", async () => {
+    renderTenant("acme");
+    const tenants = await screen.findByRole("table", { name: "Busiest tenants" });
+    expect([...tenants.querySelectorAll("tbody tr")].map((row) => row.getAttribute("data-tenant"))).toEqual(["acme"]);
+    expect(within(region("Busiest tenants")).queryByText(/Tenants tracked/)).toBeNull();
+    expect(region("Busiest tenants").textContent).toContain("Calls of tenant acme since the engine process started.");
+
+    const firing = within(region("Alerts")).getByRole("table", { name: "Firing alerts" });
+    expect([...firing.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual(["error_rate", "acme", "0.125", "1 min 35 s"]);
+
+    const scope = document.querySelector<HTMLElement>(".vc-metrics-tenant-scope");
+    expect(scope?.getAttribute("role")).toBe("note");
+    expect(scope?.textContent).toContain("Showing tenant acme.");
+    for (const name of ENGINE_WIDE) {
+      expect(region(name).dataset.engineWide).toBe("true");
+      expect(within(region(name)).getByText("Engine-wide: all tenants")).toBeTruthy();
+    }
+    expect(region("Busiest tenants").dataset.engineWide).toBeUndefined();
+    expect(region("Alerts").dataset.engineWide).toBeUndefined();
+    // The alert delivery figures are the engine's.
+    expect(within(region("Alerts")).getByText("Engine-wide: all tenants")).toBeTruthy();
+    expect(screen.queryByText(/is not among the tenants/)).toBeNull();
+  });
+
+  test("a tenant the engine does not report gets a notice and no other tenant's row or alert", async () => {
+    renderTenant("gamma");
+    await screen.findByRole("region", { name: "Busiest tenants" });
+    const notice = within(region("Busiest tenants")).getByRole("note");
+    expect(notice.textContent).toBe(
+      "Tenant gamma is not among the tenants the engine reports. It may have had no calls since the engine process started, or not be among the busiest ones.",
+    );
+    expect(screen.queryByRole("table", { name: "Busiest tenants" })).toBeNull();
+    expect(screen.queryByRole("table", { name: "Firing alerts" })).toBeNull();
+    expect(within(region("Alerts")).getByText("No alerts firing for tenant gamma.")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("beta");
+  });
+});

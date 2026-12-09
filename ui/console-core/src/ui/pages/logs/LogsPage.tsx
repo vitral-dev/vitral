@@ -30,6 +30,12 @@ export interface LogsPageOptions {
   maxLiveRows?: number;
   /** Text for this page only, over the `logs` section of `ConsoleMessagesProvider`. */
   messages?: DeepPartial<LogsMessages>;
+  /**
+   * Show only this tenant's lines: every request carries `tenant`, the
+   * tenant filter and column are hidden, and `tenant` is never written to
+   * the URL. A UI convenience; the host's server still decides what is read.
+   */
+  fixedTenant?: string;
 }
 
 export interface LogsPageProps extends LogsPageOptions {
@@ -51,7 +57,7 @@ export function LogsPage({ messages, ...props }: LogsPageProps) {
   );
 }
 
-function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows = DEFAULT_MAX_LIVE_ROWS }: LogsPageProps) {
+function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows = DEFAULT_MAX_LIVE_ROWS, fixedTenant }: LogsPageProps) {
   const t = useConsoleMessages();
   const m = t.logs;
   const runtime = useConsoleRuntime();
@@ -60,7 +66,10 @@ function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows =
     [client, engineBase, transport, runtime],
   );
   const { pathname, navigate } = context;
-  const query = useMemo(() => logsQueryFromSearch(context.search), [context.search]);
+  // `urlQuery` is what the URL and the form hold; `query` is what the engine is asked.
+  const urlQuery = useMemo(() => withoutFixedTenant(logsQueryFromSearch(context.search), fixedTenant), [context.search, fixedTenant]);
+  const urlKey = logsParams(urlQuery).toString();
+  const query = useMemo(() => (fixedTenant === undefined ? urlQuery : { ...urlQuery, tenant: fixedTenant }), [urlQuery, fixedTenant]);
   const queryKey = logsParams(query).toString();
 
   const [rows, setRows] = useState<LogEntry[]>([]);
@@ -126,9 +135,9 @@ function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows =
   }, [logs, queryKey, following, maxLiveRows]);
 
   function go(next: LogsQuery, history: "push" | "replace" = "push") {
-    const search = logsParams(next).toString();
+    const search = logsParams(withoutFixedTenant(next, fixedTenant)).toString();
     const to = `${pathname}${search ? `?${search}` : ""}`;
-    if (search === queryKey) setReload((count) => count + 1);
+    if (search === urlKey) setReload((count) => count + 1);
     else navigate(to, { replace: history === "replace" });
   }
 
@@ -141,9 +150,20 @@ function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows =
       <header className="vc-logs-head">
         <h1>{m.title}</h1>
         <p className="vc-hint">{rich(m.intro)}</p>
+        {fixedTenant !== undefined && (
+          <p className="vc-hint vc-logs-fixed-tenant" role="note">
+            {rich(m.fixedTenant, { tenant: fixedTenant })}
+          </p>
+        )}
       </header>
 
-      <FilterForm key={queryKey} query={query} onApply={(next) => go({ ...next, after: undefined })} onReset={() => go({})} />
+      <FilterForm
+        key={urlKey}
+        query={urlQuery}
+        showTenant={fixedTenant === undefined}
+        onApply={(next) => go({ ...next, after: undefined })}
+        onReset={() => go({})}
+      />
 
       <div className="vc-logs-toolbar">
         <button
@@ -182,12 +202,19 @@ function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows =
       {loading && rows.length === 0 ? (
         <p className="vc-logs-empty">{t.common.loading}</p>
       ) : rows.length === 0 && error === null ? (
-        <EmptyNotice query={query} following={following} />
+        <EmptyNotice query={urlQuery} following={following} fixedTenant={fixedTenant} />
       ) : rows.length > 0 ? (
-        <LogTable rows={rows} />
+        <LogTable rows={rows} showTenant={fixedTenant === undefined} />
       ) : null}
     </div>
   );
+}
+
+/** The query without `tenant` when the page is fixed to one tenant: the URL and the form never carry it then. */
+function withoutFixedTenant(query: LogsQuery, fixedTenant: string | undefined): LogsQuery {
+  if (fixedTenant === undefined) return query;
+  const { tenant: _ignored, ...rest } = query;
+  return rest;
 }
 
 function keepLast(rows: LogEntry[], max: number): LogEntry[] {
@@ -211,7 +238,17 @@ function statusText(m: LogsMessages, live: LiveState, count: number, max: number
   }
 }
 
-function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (next: LogsQuery) => void; onReset: () => void }) {
+function FilterForm({
+  query,
+  showTenant,
+  onApply,
+  onReset,
+}: {
+  query: LogsQuery;
+  showTenant: boolean;
+  onApply: (next: LogsQuery) => void;
+  onReset: () => void;
+}) {
   const m = useConsoleMessages().logs.filters;
   const [draft, setDraft] = useState<LogsQuery>(query);
   const [invalid, setInvalid] = useState<string | null>(null);
@@ -237,10 +274,12 @@ function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (n
         <span className="vc-label">{m.function}</span>
         <input className="vc-input" name="function" autoComplete="off" spellCheck={false} placeholder={m.anyPlaceholder} {...field("function")} />
       </label>
-      <label className="vc-logs-field">
-        <span className="vc-label">{m.tenant}</span>
-        <input className="vc-input" name="tenant" autoComplete="off" spellCheck={false} placeholder={m.anyPlaceholder} {...field("tenant")} />
-      </label>
+      {showTenant && (
+        <label className="vc-logs-field">
+          <span className="vc-label">{m.tenant}</span>
+          <input className="vc-input" name="tenant" autoComplete="off" spellCheck={false} placeholder={m.anyPlaceholder} {...field("tenant")} />
+        </label>
+      )}
       <label className="vc-logs-field vc-logs-field-narrow">
         <span className="vc-label">{m.level}</span>
         <select className="vc-input" name="level" {...field("level")}>
@@ -278,7 +317,7 @@ function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (n
   );
 }
 
-function LogTable({ rows }: { rows: LogEntry[] }) {
+function LogTable({ rows, showTenant }: { rows: LogEntry[]; showTenant: boolean }) {
   const m = useConsoleMessages().logs;
   const c = m.columns;
   return (
@@ -290,7 +329,7 @@ function LogTable({ rows }: { rows: LogEntry[] }) {
             <th scope="col">{c.level}</th>
             <th scope="col">{c.function}</th>
             <th scope="col">{c.kind}</th>
-            <th scope="col">{c.tenant}</th>
+            {showTenant && <th scope="col">{c.tenant}</th>}
             <th scope="col">{c.call}</th>
             <th scope="col">{c.result}</th>
             <th scope="col">{c.message}</th>
@@ -307,7 +346,7 @@ function LogTable({ rows }: { rows: LogEntry[] }) {
               </td>
               <td className="vc-log-function">{row.function}</td>
               <td className="vc-log-kind">{row.kind}</td>
-              <td className="vc-log-tenant">{row.tenant ?? <span className="vc-log-none">{m.noTenant}</span>}</td>
+              {showTenant && <td className="vc-log-tenant">{row.tenant ?? <span className="vc-log-none">{m.noTenant}</span>}</td>}
               <td className="vc-log-exec" title={format(m.callTitle, { id: row.execId })}>
                 {row.execId}
               </td>
@@ -333,13 +372,14 @@ function displayTime(ts: string): string {
   return match ? `${match[1]} ${match[2]}` : ts;
 }
 
-function EmptyNotice({ query, following }: { query: LogsQuery; following: boolean }) {
+function EmptyNotice({ query, following, fixedTenant }: { query: LogsQuery; following: boolean; fixedTenant: string | undefined }) {
   const m = useConsoleMessages().logs.empty;
   const filtered = Boolean(query.function || query.tenant || query.level || query.since);
   let text: string;
   if (following) text = m.following;
   else if (query.after !== undefined) text = format(m.after, { after: query.after });
   else if (filtered) text = m.filtered;
+  else if (fixedTenant !== undefined) text = format(m.noneTenant, { tenant: fixedTenant });
   else text = m.none;
   return <p className="vc-logs-empty">{text}</p>;
 }

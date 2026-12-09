@@ -202,6 +202,27 @@ The shell's self-host labels are props with defaults: `editionLabel` (sidebar fo
 <ConsoleApp console={console} editionLabel="Acme edition" identityLabel={user.email} identityTitle={`Signed in as ${user.email}`} />
 ```
 
+### Page options for a host
+
+A host that mounts pages one by one can narrow them to one tenant, lock some values, or make a page read-only. These options only change the UI; the host's server must still enforce the same rules. Without them each page behaves as above.
+
+| Page | Option | Effect |
+|---|---|---|
+| Logs | `fixedTenant?: string` | Every request asks for that tenant. The tenant filter and column are hidden, `tenant` is never written to the URL, and a note says lines are limited to that tenant (lines without a tenant are not shown). |
+| Keys | `fixedTenant?: string` | The tenant field is hidden, every new API key is created with that tenant, and only that tenant's API keys are listed (filtered in the page). |
+| Keys | `dataBrowserKeys?: boolean` | `false` hides the data-browser key section and never calls its endpoints. Default `true`. |
+| Keys | `reservedNames?: (name) => string \| null` | A non-null reason makes that key's row read-only (no Revoke) and shows the reason; creating a key with that name is refused with the reason. |
+| SQL readers | `fixedTenants?: string[]` | The tenants field is hidden and every reader is created with these tenants. |
+| SQL readers | `readOnly?: boolean` | `true` lists readers only: no create form, no allowed-IPs editor, no Revoke, and those endpoints are never called. A note says readers are managed elsewhere. Default `false`. |
+| Metrics | `tenant?: string` | Busiest tenants and Alerts show only that tenant; the other sections are labeled engine-wide. A note says when the engine does not report that tenant. |
+| Env vars | `lockedNames?: (name) => string \| null` | A non-null reason makes that row read-only (no Reveal, Edit, or Remove) and shows the reason; saving a variable with that name is refused with the reason. |
+| Env vars | `notice?: ReactNode` | A banner at the top of the page. |
+| Env vars | `readOnly?: boolean` | `true` lists names and sources only: no Reveal, no set form, no Edit or Remove, and those endpoints are never called. A note says variables are managed elsewhere. Default `false`. |
+
+```tsx
+keysModule({ fixedTenant: "acme", dataBrowserKeys: false, reservedNames: (name) => (name === "host" ? "Managed by the host." : null) });
+```
+
 ## Translating the console
 
 The shell and the logs, env vars, keys, SQL readers, and metrics pages read their text from a message catalog. English is the default and is what the self-host console shows. A host translates the console by wrapping it in `ConsoleMessagesProvider` with any part of the catalog; whatever it leaves out stays English.
