@@ -66,6 +66,24 @@ export function isSameOriginApiRequest(request: Request): boolean {
   return true;
 }
 
+/**
+ * Pass an engine response on to the browser the way the console proxy does.
+ * Only the headers the pages read come back from the engine. The body is
+ * passed on as a stream, never buffered, so a log follow (NDJSON) reaches
+ * the browser line by line (an engine `{"error":…}` line included). Set
+ * `stream` for a streaming call (see `isStreamCall`).
+ */
+export function relayEngineResponse(upstream: Response, stream = false): Response {
+  const headers = new Headers({ "cache-control": "no-store" });
+  for (const name of ["content-type", "retry-after"]) {
+    const value = upstream.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  // Asks a buffering reverse proxy (nginx and the like) to pass each line on as it comes.
+  if (stream) headers.set("x-accel-buffering", "no");
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
 /** Read at most `limit` bytes of the body. `null` when it is larger. */
 export async function readBody(request: Request, limit: number): Promise<ArrayBuffer | null> {
   const declared = request.headers.get("content-length");

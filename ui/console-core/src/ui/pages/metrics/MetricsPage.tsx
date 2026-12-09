@@ -642,13 +642,24 @@ interface MetricsFormat {
 
 /**
  * Number and time formats of this page. Without a locale from
- * `ConsoleMessagesProvider` they are the built-in ones (`en-US` numbers,
- * `en-GB` times, `toFixed` decimals).
+ * `ConsoleMessagesProvider`, or with one `Intl` rejects, they are the
+ * built-in ones (`en-US` numbers, `en-GB` times, `toFixed` decimals).
  */
 function useMetricsFormat(): MetricsFormat {
   const units = useConsoleMessages().metrics.units;
   const locale = useConsoleLocale();
-  return useMemo(() => metricsFormat(units, locale), [units, locale]);
+  return useMemo(() => metricsFormat(units, supportedLocale(locale)), [units, locale]);
+}
+
+/** `locale` if `Intl` accepts it, else `undefined` (the built-in formats) instead of a render error. */
+function supportedLocale(locale: string | undefined): string | undefined {
+  if (locale === undefined) return undefined;
+  try {
+    new Intl.NumberFormat(locale);
+    return locale;
+  } catch {
+    return undefined;
+  }
 }
 
 function metricsFormat(units: MetricsMessages["units"], locale: string | undefined): MetricsFormat {

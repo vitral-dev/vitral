@@ -1,6 +1,7 @@
 import type { MouseEvent, ReactNode } from "react";
 import { en } from "../../i18n/en";
 import { useConsoleMessages } from "../../i18n/context";
+import type { ConsoleMessages } from "../../i18n/messages";
 import type { ConsoleDefinition, ConsoleModule } from "../../registry";
 import { Logo } from "./Logo";
 import { navigate } from "./router";
@@ -43,7 +44,8 @@ export function Shell({
   identityLabel,
   identityTitle,
 }: ShellProps) {
-  const t = useConsoleMessages().shell;
+  const messages = useConsoleMessages();
+  const t = messages.shell;
   return (
     <div className="vc-shell">
       <aside className="vc-sidebar">
@@ -61,7 +63,7 @@ export function Shell({
                   aria-current={active?.id === module.id ? "page" : undefined}
                   onClick={(event) => follow(event, module.path)}
                 >
-                  {moduleTitle(module, t.moduleTitles)}
+                  {moduleTitle(module, messages)}
                 </a>
               </li>
             ))}
@@ -88,10 +90,30 @@ export function Shell({
   );
 }
 
-/** A module's label: the catalog's `shell.moduleTitles[id]`, else the module's own title. */
-export function moduleTitle(module: ConsoleModule, titles: Record<string, string>): string {
-  const title = Object.prototype.hasOwnProperty.call(titles, module.id) ? titles[module.id] : undefined;
-  return title ?? module.title;
+/** Catalog section of each built-in page whose `title` names its module. */
+const SECTION_BY_MODULE_ID = {
+  logs: "logs",
+  keys: "keys",
+  env: "env",
+  "sql-readers": "sqlReaders",
+  metrics: "metrics",
+} as const satisfies Record<string, keyof ConsoleMessages>;
+
+/**
+ * A module's label in the navigation and the document title. First match wins:
+ *
+ * 1. `shell.moduleTitles[id]` in the catalog;
+ * 2. the module's own `title`, when it is not the built-in English one (a
+ *    page's `messages.title` option, or a host's own module);
+ * 3. for a built-in page, its catalog section's `title` (`logs.title`, …);
+ * 4. the module's own `title`.
+ */
+export function moduleTitle(module: ConsoleModule, messages: ConsoleMessages): string {
+  const titles = messages.shell.moduleTitles;
+  if (Object.prototype.hasOwnProperty.call(titles, module.id) && typeof titles[module.id] === "string") return titles[module.id]!;
+  if (!Object.prototype.hasOwnProperty.call(SECTION_BY_MODULE_ID, module.id)) return module.title;
+  const section = SECTION_BY_MODULE_ID[module.id as keyof typeof SECTION_BY_MODULE_ID];
+  return module.title === en[section].title ? messages[section].title : module.title;
 }
 
 /** Client-side navigation for a plain left click; anything else keeps the browser default. */

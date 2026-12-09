@@ -10,3 +10,4 @@ await import("./keys-cases");
 await import("./sql-readers-cases");
 await import("./metrics-cases");
 await import("./i18n-cases");
+await import("./embed-cases");
