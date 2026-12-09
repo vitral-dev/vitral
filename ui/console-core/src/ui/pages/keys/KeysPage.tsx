@@ -34,6 +34,20 @@ export interface KeysPageOptions {
   clipboard?: KeyClipboard;
   /** Text for this page only, over the `keys` section of `ConsoleMessagesProvider`. */
   messages?: DeepPartial<KeysMessages>;
+  /**
+   * Scope the API keys to this tenant: the tenant field is hidden, every new
+   * key is created with this tenant, and only this tenant's keys are listed.
+   * A UI convenience; the host's server still decides what is allowed.
+   */
+  fixedTenant?: string;
+  /** Show the data-browser key section and call its endpoints. Default `true`. */
+  dataBrowserKeys?: boolean;
+  /**
+   * A reason when a key name is reserved, else `null`. A reserved key's row
+   * is read-only (no revoke) and shows the reason; creating a key with that
+   * name is refused before any request.
+   */
+  reservedNames?: (name: string) => string | null;
 }
 
 export interface KeysPageProps extends KeysPageOptions {
@@ -126,7 +140,7 @@ export function KeysPage({ messages, ...props }: KeysPageProps) {
   );
 }
 
-function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageProps) {
+function KeysView({ engineBase, fetch: transport, client, clipboard, fixedTenant, dataBrowserKeys = true, reservedNames }: KeysPageProps) {
   const t = useConsoleMessages();
   const m = t.keys;
   const runtime = useConsoleRuntime();
@@ -138,8 +152,17 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
 
   const [apiReload, setApiReload] = useState(0);
   const [dataBrowserReload, setDataBrowserReload] = useState(0);
-  const loadApi = useCallback((signal: AbortSignal) => keys.listApiKeys(signal), [keys]);
-  const loadDataBrowser = useCallback((signal: AbortSignal) => keys.listDataBrowserKeys(signal), [keys]);
+  const loadApi = useCallback(
+    async (signal: AbortSignal) => {
+      const rows = await keys.listApiKeys(signal);
+      return fixedTenant === undefined ? rows : rows.filter((row) => row.tenant === fixedTenant);
+    },
+    [keys, fixedTenant],
+  );
+  const loadDataBrowser = useCallback(
+    (signal: AbortSignal) => (dataBrowserKeys ? keys.listDataBrowserKeys(signal) : Promise.resolve<DataBrowserKeyEntry[]>([])),
+    [keys, dataBrowserKeys],
+  );
   const api = useKeyList(loadApi, apiReload);
   const dataBrowser = useKeyList(loadDataBrowser, dataBrowserReload);
   const apiWrites = useWrites();
@@ -151,6 +174,8 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
   const [dataBrowserDraft, setDataBrowserDraft] = useState<DataBrowserDraft>(EMPTY_DATA_BROWSER_DRAFT);
   const [dataBrowserDraftError, setDataBrowserDraftError] = useState<string | null>(null);
 
+  const reserved = (name: string): string | null => reservedNames?.(name) ?? null;
+
   function refresh() {
     setIssued(null);
     setApiReload((count) => count + 1);
@@ -160,9 +185,14 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
   async function createApiKey(event: FormEvent) {
     event.preventDefault();
     const name = apiDraft.name.trim();
-    const tenant = apiDraft.tenant.trim();
+    const tenant = fixedTenant ?? apiDraft.tenant.trim();
     if (name === "") {
       setApiDraftError(m.nameRequired);
+      return;
+    }
+    const apiReason = reserved(name);
+    if (apiReason !== null) {
+      setApiDraftError(apiReason);
       return;
     }
     setApiDraftError(null);
@@ -185,6 +215,11 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
     const scope = dataBrowserDraft.scope;
     if (name === "") {
       setDataBrowserDraftError(m.nameRequired);
+      return;
+    }
+    const dataBrowserReason = reserved(name);
+    if (dataBrowserReason !== null) {
+      setDataBrowserDraftError(dataBrowserReason);
       return;
     }
     if (scope === "") {
@@ -239,7 +274,7 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
     <div className="vc-page vc-page-keys">
       <header className="vc-keys-head">
         <h1>{m.title}</h1>
-        <p className="vc-hint">{rich(m.intro)}</p>
+        <p className="vc-hint">{rich(dataBrowserKeys ? m.intro : m.introApiOnly)}</p>
         <div className="vc-keys-toolbar">
           <button type="button" className="vc-button" disabled={loading} onClick={refresh}>
             {t.common.refresh}
@@ -265,19 +300,21 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
               onChange={(event) => setApiDraft((previous) => ({ ...previous, name: event.target.value }))}
             />
           </label>
-          <label className="vc-keys-field">
-            <span className="vc-label">{m.api.tenant}</span>
-            <input
-              className="vc-input"
-              name="tenant"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={m.api.tenantPlaceholder}
-              maxLength={KEY_NAME_MAX_LENGTH}
-              value={apiDraft.tenant}
-              onChange={(event) => setApiDraft((previous) => ({ ...previous, tenant: event.target.value }))}
-            />
-          </label>
+          {fixedTenant === undefined && (
+            <label className="vc-keys-field">
+              <span className="vc-label">{m.api.tenant}</span>
+              <input
+                className="vc-input"
+                name="tenant"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={m.api.tenantPlaceholder}
+                maxLength={KEY_NAME_MAX_LENGTH}
+                value={apiDraft.tenant}
+                onChange={(event) => setApiDraft((previous) => ({ ...previous, tenant: event.target.value }))}
+              />
+            </label>
+          )}
           <div className="vc-keys-actions">
             <button type="submit" className="vc-button vc-button-primary" disabled={apiWrites.pending}>
               {m.api.create}
@@ -288,7 +325,11 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
               {apiDraftError}
             </p>
           )}
-          <p className="vc-hint vc-keys-form-hint">{rich(m.api.formHint, { max: KEY_NAME_MAX_LENGTH })}</p>
+          <p className="vc-hint vc-keys-form-hint">
+            {fixedTenant === undefined
+              ? rich(m.api.formHint, { max: KEY_NAME_MAX_LENGTH })
+              : rich(m.api.formHintTenant, { max: KEY_NAME_MAX_LENGTH, tenant: fixedTenant })}
+          </p>
         </form>
 
         {issued?.family === "api" && (
@@ -301,7 +342,7 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
           label={m.api.tableLabel}
           list={api}
           loadError={m.api.loadFailed}
-          empty={m.api.empty}
+          empty={fixedTenant === undefined ? m.api.empty : format(m.api.emptyTenant, { tenant: fixedTenant })}
           headers={[
             m.api.columns.name,
             m.api.columns.prefix,
@@ -316,6 +357,7 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
               key={row.id}
               row={row}
               confirmRevoke={m.api.confirmRevoke}
+              readOnly={reserved(row.name)}
               pending={apiWrites.pending}
               confirming={apiWrites.confirming === row.id}
               onAskRevoke={() => apiWrites.setConfirming(row.id)}
@@ -337,109 +379,112 @@ function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageP
         />
       </section>
 
-      <section className="vc-keys-section" aria-labelledby="vc-keys-data-browser-title">
-        <h2 id="vc-keys-data-browser-title">{m.dataBrowser.heading}</h2>
-        <p className="vc-hint">{rich(m.dataBrowser.intro)}</p>
+      {dataBrowserKeys && (
+        <section className="vc-keys-section" aria-labelledby="vc-keys-data-browser-title">
+          <h2 id="vc-keys-data-browser-title">{m.dataBrowser.heading}</h2>
+          <p className="vc-hint">{rich(m.dataBrowser.intro)}</p>
 
-        <form className="vc-keys-form" aria-label={m.dataBrowser.formLabel} onSubmit={createDataBrowserKey}>
-          <label className="vc-keys-field">
-            <span className="vc-label">{m.name}</span>
-            <input
-              className="vc-input"
-              name="name"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={m.dataBrowser.namePlaceholder}
-              maxLength={KEY_NAME_MAX_LENGTH}
-              value={dataBrowserDraft.name}
-              onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, name: event.target.value }))}
-            />
-          </label>
-          <label className="vc-keys-field">
-            <span className="vc-label">{m.dataBrowser.scope}</span>
-            <select
-              className="vc-input"
-              name="scope"
-              value={dataBrowserDraft.scope}
-              onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, scope: event.target.value as DataBrowserKeyScope | "" }))}
-            >
-              <option value="">{m.dataBrowser.chooseScope}</option>
+          <form className="vc-keys-form" aria-label={m.dataBrowser.formLabel} onSubmit={createDataBrowserKey}>
+            <label className="vc-keys-field">
+              <span className="vc-label">{m.name}</span>
+              <input
+                className="vc-input"
+                name="name"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={m.dataBrowser.namePlaceholder}
+                maxLength={KEY_NAME_MAX_LENGTH}
+                value={dataBrowserDraft.name}
+                onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, name: event.target.value }))}
+              />
+            </label>
+            <label className="vc-keys-field">
+              <span className="vc-label">{m.dataBrowser.scope}</span>
+              <select
+                className="vc-input"
+                name="scope"
+                value={dataBrowserDraft.scope}
+                onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, scope: event.target.value as DataBrowserKeyScope | "" }))}
+              >
+                <option value="">{m.dataBrowser.chooseScope}</option>
+                {DATA_BROWSER_KEY_SCOPES.map((scope) => (
+                  <option key={scope} value={scope}>
+                    {scope}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="vc-keys-actions">
+              <button type="submit" className="vc-button vc-button-primary" disabled={dataBrowserWrites.pending}>
+                {m.dataBrowser.create}
+              </button>
+            </div>
+            {dataBrowserDraftError && (
+              <p className="vc-error vc-keys-invalid" role="alert">
+                {dataBrowserDraftError}
+              </p>
+            )}
+            <dl className="vc-keys-scopes vc-keys-form-hint" aria-label={m.dataBrowser.scopesLabel}>
               {DATA_BROWSER_KEY_SCOPES.map((scope) => (
-                <option key={scope} value={scope}>
-                  {scope}
-                </option>
+                <div key={scope}>
+                  <dt>
+                    <code>{scope}</code>
+                  </dt>
+                  <dd>{m.dataBrowser.scopeHints[scope]}</dd>
+                </div>
               ))}
-            </select>
-          </label>
-          <div className="vc-keys-actions">
-            <button type="submit" className="vc-button vc-button-primary" disabled={dataBrowserWrites.pending}>
-              {m.dataBrowser.create}
-            </button>
-          </div>
-          {dataBrowserDraftError && (
-            <p className="vc-error vc-keys-invalid" role="alert">
-              {dataBrowserDraftError}
-            </p>
+            </dl>
+          </form>
+
+          {issued?.family === "data-browser" && (
+            <OneTimeKeyPanel text={m.dataBrowser} created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
           )}
-          <dl className="vc-keys-scopes vc-keys-form-hint" aria-label={m.dataBrowser.scopesLabel}>
-            {DATA_BROWSER_KEY_SCOPES.map((scope) => (
-              <div key={scope}>
-                <dt>
-                  <code>{scope}</code>
-                </dt>
-                <dd>{m.dataBrowser.scopeHints[scope]}</dd>
-              </div>
-            ))}
-          </dl>
-        </form>
 
-        {issued?.family === "data-browser" && (
-          <OneTimeKeyPanel text={m.dataBrowser} created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
-        )}
+          <WriteStatus label={m.dataBrowser.statusLabel} pending={dataBrowserWrites.pending} notice={dataBrowserWrites.notice} />
 
-        <WriteStatus label={m.dataBrowser.statusLabel} pending={dataBrowserWrites.pending} notice={dataBrowserWrites.notice} />
-
-        <KeyTable
-          label={m.dataBrowser.tableLabel}
-          list={dataBrowser}
-          loadError={m.dataBrowser.loadFailed}
-          empty={m.dataBrowser.empty}
-          headers={[
-            m.dataBrowser.columns.name,
-            m.dataBrowser.columns.prefix,
-            m.dataBrowser.columns.scope,
-            m.dataBrowser.columns.created,
-            m.dataBrowser.columns.status,
-            m.dataBrowser.columns.actions,
-          ]}
-          renderRow={(row) => (
-            <KeyRow
-              key={row.id}
-              row={row}
-              confirmRevoke={m.dataBrowser.confirmRevoke}
-              pending={dataBrowserWrites.pending}
-              confirming={dataBrowserWrites.confirming === row.id}
-              onAskRevoke={() => dataBrowserWrites.setConfirming(row.id)}
-              onCancelRevoke={() => dataBrowserWrites.setConfirming(null)}
-              onRevoke={() => void revokeDataBrowserKey(row)}
-              cells={
-                <>
-                  <td>
-                    {row.scopes.map((scope) => (
-                      <span key={scope} className="vc-keys-scope">
-                        {scope}
-                      </span>
-                    ))}
-                  </td>
-                  <td className="vc-keys-time">
-                    <TimeText value={row.createdAt} />
-                  </td>
-                </>
-              }
-            />
-          )}
-        />
-      </section>
+          <KeyTable
+            label={m.dataBrowser.tableLabel}
+            list={dataBrowser}
+            loadError={m.dataBrowser.loadFailed}
+            empty={m.dataBrowser.empty}
+            headers={[
+              m.dataBrowser.columns.name,
+              m.dataBrowser.columns.prefix,
+              m.dataBrowser.columns.scope,
+              m.dataBrowser.columns.created,
+              m.dataBrowser.columns.status,
+              m.dataBrowser.columns.actions,
+            ]}
+            renderRow={(row) => (
+              <KeyRow
+                key={row.id}
+                row={row}
+                confirmRevoke={m.dataBrowser.confirmRevoke}
+                readOnly={reserved(row.name)}
+                pending={dataBrowserWrites.pending}
+                confirming={dataBrowserWrites.confirming === row.id}
+                onAskRevoke={() => dataBrowserWrites.setConfirming(row.id)}
+                onCancelRevoke={() => dataBrowserWrites.setConfirming(null)}
+                onRevoke={() => void revokeDataBrowserKey(row)}
+                cells={
+                  <>
+                    <td>
+                      {row.scopes.map((scope) => (
+                        <span key={scope} className="vc-keys-scope">
+                          {scope}
+                        </span>
+                      ))}
+                    </td>
+                    <td className="vc-keys-time">
+                      <TimeText value={row.createdAt} />
+                    </td>
+                  </>
+                }
+              />
+            )}
+          />
+        </section>
+      )}
     </div>
   );
 }
@@ -551,6 +596,8 @@ interface KeyRowProps {
   confirmRevoke: string;
   /** The cells between Prefix and Status. */
   cells: ReactNode;
+  /** Why the host made this key read-only, or `null`. A read-only row has no revoke. */
+  readOnly: string | null;
   pending: boolean;
   confirming: boolean;
   onAskRevoke: () => void;
@@ -558,7 +605,7 @@ interface KeyRowProps {
   onRevoke: () => void;
 }
 
-function KeyRow({ row, confirmRevoke, cells, pending, confirming, onAskRevoke, onCancelRevoke, onRevoke }: KeyRowProps) {
+function KeyRow({ row, confirmRevoke, cells, readOnly, pending, confirming, onAskRevoke, onCancelRevoke, onRevoke }: KeyRowProps) {
   const t = useConsoleMessages();
   const m = t.keys;
   const revoked = row.revokedAt !== null;
@@ -575,7 +622,11 @@ function KeyRow({ row, confirmRevoke, cells, pending, confirming, onAskRevoke, o
         )}
       </td>
       <td className="vc-keys-row-actions">
-        {revoked ? null : confirming ? (
+        {readOnly !== null ? (
+          <span className="vc-keys-none vc-keys-read-only" role="note" aria-label={format(m.readOnlyLabel, { reason: readOnly })}>
+            {readOnly}
+          </span>
+        ) : revoked ? null : confirming ? (
           <div className="vc-keys-confirm" role="group" aria-label={format(m.confirmLabel, { name: row.name })}>
             <span>{confirmRevoke}</span>
             <button type="button" className="vc-button vc-keys-danger" disabled={pending} onClick={onRevoke}>

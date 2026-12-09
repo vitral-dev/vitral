@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { FetchLike } from "../../../client/http";
 import {
   createMetricsClient,
@@ -33,6 +33,12 @@ export interface MetricsPageOptions {
   refreshIntervalMs?: number;
   /** Text for this page only, over the `metrics` section of `ConsoleMessagesProvider`. */
   messages?: DeepPartial<MetricsMessages>;
+  /**
+   * Show only this tenant's row in Busiest tenants and only its firing
+   * alerts, and mark the other sections as engine-wide. The snapshot itself
+   * is the engine's; the host's server decides who may read it.
+   */
+  tenant?: string;
 }
 
 export interface MetricsPageProps extends MetricsPageOptions {
@@ -55,7 +61,7 @@ export function MetricsPage({ messages, ...props }: MetricsPageProps) {
   );
 }
 
-function MetricsView({ engineBase, fetch: transport, client, refreshIntervalMs }: MetricsPageProps) {
+function MetricsView({ engineBase, fetch: transport, client, refreshIntervalMs, tenant }: MetricsPageProps) {
   const t = useConsoleMessages();
   const m = t.metrics;
   const f = useMetricsFormat();
@@ -121,6 +127,11 @@ function MetricsView({ engineBase, fetch: transport, client, refreshIntervalMs }
       <header className="vc-keys-head">
         <h1>{m.title}</h1>
         <p className="vc-hint">{rich(m.intro)}</p>
+        {tenant !== undefined && (
+          <p className="vc-hint vc-metrics-tenant-scope" role="note">
+            {rich(m.tenantScope, { tenant })}
+          </p>
+        )}
         <div className="vc-metrics-toolbar">
           <button type="button" className="vc-button" disabled={loading} onClick={load}>
             {t.common.refresh}
@@ -141,25 +152,46 @@ function MetricsView({ engineBase, fetch: transport, client, refreshIntervalMs }
         loading && error === null ? <p className="vc-keys-empty">{t.common.loading}</p> : null
       ) : (
         <>
-          <div className="vc-metrics-overview">
-            <JobsSection jobs={snapshot.jobs} />
-            <PressureSection pressure={snapshot.pressure} cpu={snapshot.cpu} />
-          </div>
-          <AlertsSection alerts={snapshot.alerts} />
-          <LatencySection rows={snapshot.histograms} />
-          <TenantsSection tenants={snapshot.tenants} />
-          <LimitsSection limits={snapshot.limits} />
-          <CountersSection counters={snapshot.counters} />
+          <EngineWideContext.Provider value={tenant !== undefined}>
+            <div className="vc-metrics-overview">
+              <JobsSection jobs={snapshot.jobs} />
+              <PressureSection pressure={snapshot.pressure} cpu={snapshot.cpu} />
+            </div>
+            <AlertsSection alerts={snapshot.alerts} tenant={tenant} />
+            <LatencySection rows={snapshot.histograms} />
+            <TenantsSection tenants={snapshot.tenants} tenant={tenant} />
+            <LimitsSection limits={snapshot.limits} />
+            <CountersSection counters={snapshot.counters} />
+          </EngineWideContext.Provider>
         </>
       )}
     </div>
   );
 }
 
-function Section({ id, title, children, hint }: { id: string; title: string; hint?: ReactNode; children: ReactNode }) {
+/** `true` when the page shows one tenant: sections that cover every tenant say so. */
+const EngineWideContext = createContext(false);
+
+function Section({
+  id,
+  title,
+  children,
+  hint,
+  scoped = false,
+}: {
+  id: string;
+  title: string;
+  hint?: ReactNode;
+  /** The section already shows only the page's tenant: no engine-wide label. */
+  scoped?: boolean;
+  children: ReactNode;
+}) {
+  const engineWide = useContext(EngineWideContext) && !scoped;
+  const m = useConsoleMessages().metrics;
   return (
-    <section className="vc-keys-section vc-metrics-section" aria-labelledby={id}>
+    <section className="vc-keys-section vc-metrics-section" aria-labelledby={id} data-engine-wide={engineWide ? "true" : undefined}>
       <h2 id={id}>{title}</h2>
+      {engineWide && <p className="vc-keys-badge vc-metrics-engine-wide">{m.engineWide}</p>}
       {hint && <p className="vc-hint">{hint}</p>}
       {children}
     </section>
@@ -259,7 +291,7 @@ function PressureSection({ pressure, cpu }: { pressure: MetricsPressure | null; 
   );
 }
 
-function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
+function AlertsSection({ alerts, tenant }: { alerts: MetricsAlerts | null; tenant: string | undefined }) {
   const t = useConsoleMessages().metrics;
   const m = t.alerts;
   const { count, decimal, age } = useMetricsFormat();
@@ -277,10 +309,11 @@ function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
       </Section>
     );
   }
+  const firing = tenant === undefined ? alerts.firing : alerts.firing.filter((alert) => alert.tenant === tenant);
   return (
-    <Section id="vc-metrics-alerts" title={m.title}>
-      {alerts.firing.length === 0 ? (
-        <p className="vc-keys-empty">{m.noneFiring}</p>
+    <Section id="vc-metrics-alerts" title={m.title} scoped>
+      {firing.length === 0 ? (
+        <p className="vc-keys-empty">{tenant === undefined ? m.noneFiring : format(m.noneFiringTenant, { tenant })}</p>
       ) : (
         <div className="vc-keys-table-wrap">
           <table className="vc-keys-table vc-metrics-table" aria-label={m.firingLabel}>
@@ -293,7 +326,7 @@ function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
               </tr>
             </thead>
             <tbody>
-              {alerts.firing.map((alert, index) => (
+              {firing.map((alert, index) => (
                 <tr key={`${alert.rule}:${alert.tenant ?? ""}:${index}`} className="vc-metrics-firing">
                   <td className="vc-keys-mono">{alert.rule}</td>
                   <td className="vc-keys-mono">{alert.tenant ?? <span className="vc-keys-none">{m.deployment}</span>}</td>
@@ -305,6 +338,7 @@ function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
           </table>
         </div>
       )}
+      {tenant !== undefined && <p className="vc-keys-badge vc-metrics-engine-wide">{t.engineWide}</p>}
       <Stats
         label={m.deliveryLabel}
         items={[
@@ -402,18 +436,23 @@ function HistogramTable({ label, rows }: { label: string; rows: MetricsHistogram
   );
 }
 
-function TenantsSection({ tenants }: { tenants: MetricsTenants | null }) {
+function TenantsSection({ tenants, tenant: only }: { tenants: MetricsTenants | null; tenant: string | undefined }) {
   const t = useConsoleMessages().metrics;
   const m = t.tenants;
   const { count, duration } = useMetricsFormat();
+  const top = tenants === null ? [] : only === undefined ? tenants.top : tenants.top.filter((row) => row.tenant === only);
   return (
-    <Section id="vc-metrics-tenants" title={m.title} hint={rich(m.hint)}>
+    <Section id="vc-metrics-tenants" title={m.title} hint={only === undefined ? rich(m.hint) : rich(m.hintTenant, { tenant: only })} scoped>
       {tenants === null ? (
         <p className="vc-keys-empty">{m.missing}</p>
       ) : (
         <>
-          <p className="vc-keys-status">{rich(m.tracked, { count: count(tenants.tracked) })}</p>
-          {tenants.top.length === 0 ? (
+          {only === undefined && <p className="vc-keys-status">{rich(m.tracked, { count: count(tenants.tracked) })}</p>}
+          {only !== undefined && top.length === 0 ? (
+            <p className="vc-keys-empty vc-metrics-tenant-missing" role="note">
+              {format(m.tenantNotReported, { tenant: only })}
+            </p>
+          ) : top.length === 0 ? (
             <p className="vc-keys-empty">{m.noCalls}</p>
           ) : (
             <div className="vc-keys-table-wrap">
@@ -434,7 +473,7 @@ function TenantsSection({ tenants }: { tenants: MetricsTenants | null }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {tenants.top.map((tenant) => {
+                  {top.map((tenant) => {
                     const limited = Object.entries(tenant.limited);
                     return (
                       <tr key={tenant.tenant} data-tenant={tenant.tenant}>

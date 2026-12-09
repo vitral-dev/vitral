@@ -39,6 +39,19 @@ export interface SqlReadersPageOptions {
   clipboard?: SqlReaderClipboard;
   /** Text for this page only, over the `sqlReaders` section of `ConsoleMessagesProvider`. */
   messages?: DeepPartial<SqlReadersMessages>;
+  /**
+   * Create every reader with these tenants and hide the tenants field. A UI
+   * convenience; the host's server still decides what is allowed. An empty
+   * list sends no tenants, which the engine reads as every tenant.
+   */
+  fixedTenants?: string[];
+  /**
+   * List readers only: no create form, no allowed-IPs editor, no revoke, and
+   * those endpoints are never called. A note says readers are managed
+   * elsewhere. A UI convenience; the host's server still decides what is
+   * allowed. Default `false`.
+   */
+  readOnly?: boolean;
 }
 
 export interface SqlReadersPageProps extends SqlReadersPageOptions {
@@ -105,7 +118,7 @@ export function SqlReadersPage({ messages, ...props }: SqlReadersPageProps) {
   );
 }
 
-function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: SqlReadersPageProps) {
+function SqlReadersView({ engineBase, fetch: transport, client, clipboard, fixedTenants, readOnly = false }: SqlReadersPageProps) {
   const t = useConsoleMessages();
   const m = t.sqlReaders;
   const runtime = useConsoleRuntime();
@@ -158,6 +171,7 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
 
   async function create(event: FormEvent) {
     event.preventDefault();
+    if (readOnly) return;
     const name = draft.name.trim();
     const problem = draftProblem(m, name, draft);
     if (problem) {
@@ -166,7 +180,7 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
     }
     setDraftError(null);
     setIssued(null);
-    const tenants = splitList(draft.tenants, TENANT_SEPARATORS);
+    const tenants = fixedTenants ? [...fixedTenants] : splitList(draft.tenants, TENANT_SEPARATORS);
     const allowedIps = splitList(draft.allowedIps);
     const connections = Number(draft.connections.trim());
     const ok = await run(async () => {
@@ -179,7 +193,7 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
 
   async function saveIps(event: FormEvent, row: SqlReaderEntry) {
     event.preventDefault();
-    if (!editor || editor.role !== row.role) return;
+    if (readOnly || !editor || editor.role !== row.role) return;
     const allowedIps = splitList(editor.text);
     if (allowedIps.length > SQL_READER_MAX_ALLOWED_IPS) {
       setEditor({ ...editor, error: format(m.problems.tooManyIps, { max: SQL_READER_MAX_ALLOWED_IPS }) });
@@ -193,6 +207,7 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
   }
 
   async function revoke(row: SqlReaderEntry) {
+    if (readOnly) return;
     setIssued((previous) => (previous?.role === row.role ? null : previous));
     if (editor?.role === row.role) setEditor(null);
     await run(async () => {
@@ -206,6 +221,11 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
       <header className="vc-keys-head">
         <h1>{m.title}</h1>
         <p className="vc-hint">{rich(m.intro)}</p>
+        {readOnly && (
+          <p className="vc-hint vc-page-read-only" role="note">
+            {rich(m.readOnly)}
+          </p>
+        )}
         <div className="vc-keys-toolbar">
           <button type="button" className="vc-button" disabled={list.loading} onClick={refresh}>
             {t.common.refresh}
@@ -215,82 +235,87 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
 
       {list.data?.hardening && list.data.hardening.status !== "ok" && <HardeningWarning hardening={list.data.hardening} />}
 
-      <section className="vc-keys-section" aria-labelledby="vc-sql-create-title">
-        <h2 id="vc-sql-create-title">{m.create.heading}</h2>
-        {/* noValidate: the page checks the fields itself and says what is wrong in its own words. */}
-        <form className="vc-keys-form" aria-label={m.create.formLabel} noValidate onSubmit={create}>
-          <label className="vc-keys-field">
-            <span className="vc-label">{m.create.name}</span>
-            <input
-              className="vc-input"
-              name="name"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={m.create.namePlaceholder}
-              maxLength={SQL_READER_NAME_MAX_LENGTH}
-              value={draft.name}
-              onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
-            />
-          </label>
-          <label className="vc-keys-field vc-sql-connections">
-            <span className="vc-label">{m.create.connections}</span>
-            <input
-              className="vc-input"
-              name="connections"
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={SQL_READER_MAX_CONNECTIONS}
-              step={1}
-              value={draft.connections}
-              onChange={(event) => setDraft((previous) => ({ ...previous, connections: event.target.value }))}
-            />
-          </label>
-          <label className="vc-keys-field vc-sql-list-field">
-            <span className="vc-label">{m.create.tenants}</span>
-            <textarea
-              className="vc-input vc-sql-textarea"
-              name="tenants"
-              rows={2}
-              spellCheck={false}
-              placeholder={m.create.tenantsPlaceholder}
-              value={draft.tenants}
-              onChange={(event) => setDraft((previous) => ({ ...previous, tenants: event.target.value }))}
-            />
-          </label>
-          <label className="vc-keys-field vc-sql-list-field">
-            <span className="vc-label">{m.create.allowedIps}</span>
-            <textarea
-              className="vc-input vc-sql-textarea"
-              name="allowedIps"
-              rows={2}
-              spellCheck={false}
-              placeholder={m.create.allowedIpsPlaceholder}
-              value={draft.allowedIps}
-              onChange={(event) => setDraft((previous) => ({ ...previous, allowedIps: event.target.value }))}
-            />
-          </label>
-          <div className="vc-keys-actions">
-            <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
-              {m.create.submit}
-            </button>
-          </div>
-          {draftError && (
-            <p className="vc-error vc-keys-invalid" role="alert">
-              {draftError}
+      {!readOnly && (
+        <section className="vc-keys-section" aria-labelledby="vc-sql-create-title">
+          <h2 id="vc-sql-create-title">{m.create.heading}</h2>
+          {/* noValidate: the page checks the fields itself and says what is wrong in its own words. */}
+          <form className="vc-keys-form" aria-label={m.create.formLabel} noValidate onSubmit={create}>
+            <label className="vc-keys-field">
+              <span className="vc-label">{m.create.name}</span>
+              <input
+                className="vc-input"
+                name="name"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={m.create.namePlaceholder}
+                maxLength={SQL_READER_NAME_MAX_LENGTH}
+                value={draft.name}
+                onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
+              />
+            </label>
+            <label className="vc-keys-field vc-sql-connections">
+              <span className="vc-label">{m.create.connections}</span>
+              <input
+                className="vc-input"
+                name="connections"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={SQL_READER_MAX_CONNECTIONS}
+                step={1}
+                value={draft.connections}
+                onChange={(event) => setDraft((previous) => ({ ...previous, connections: event.target.value }))}
+              />
+            </label>
+            {fixedTenants === undefined && (
+              <label className="vc-keys-field vc-sql-list-field">
+                <span className="vc-label">{m.create.tenants}</span>
+                <textarea
+                  className="vc-input vc-sql-textarea"
+                  name="tenants"
+                  rows={2}
+                  spellCheck={false}
+                  placeholder={m.create.tenantsPlaceholder}
+                  value={draft.tenants}
+                  onChange={(event) => setDraft((previous) => ({ ...previous, tenants: event.target.value }))}
+                />
+              </label>
+            )}
+            <label className="vc-keys-field vc-sql-list-field">
+              <span className="vc-label">{m.create.allowedIps}</span>
+              <textarea
+                className="vc-input vc-sql-textarea"
+                name="allowedIps"
+                rows={2}
+                spellCheck={false}
+                placeholder={m.create.allowedIpsPlaceholder}
+                value={draft.allowedIps}
+                onChange={(event) => setDraft((previous) => ({ ...previous, allowedIps: event.target.value }))}
+              />
+            </label>
+            <div className="vc-keys-actions">
+              <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
+                {m.create.submit}
+              </button>
+            </div>
+            {draftError && (
+              <p className="vc-error vc-keys-invalid" role="alert">
+                {draftError}
+              </p>
+            )}
+            <p className="vc-hint vc-keys-form-hint">
+              {rich(fixedTenants === undefined ? m.create.hint : m.create.hintFixedTenants, {
+                maxName: SQL_READER_NAME_MAX_LENGTH,
+                maxConnections: SQL_READER_MAX_CONNECTIONS,
+                maxIps: SQL_READER_MAX_ALLOWED_IPS,
+                tenants: fixedTenants?.length ? fixedTenants.join(", ") : m.allTenants,
+              })}
             </p>
-          )}
-          <p className="vc-hint vc-keys-form-hint">
-            {rich(m.create.hint, {
-              maxName: SQL_READER_NAME_MAX_LENGTH,
-              maxConnections: SQL_READER_MAX_CONNECTIONS,
-              maxIps: SQL_READER_MAX_ALLOWED_IPS,
-            })}
-          </p>
-        </form>
+          </form>
 
-        {issued && <IssuedPanel key={issued.role} created={issued} clipboard={copy} onDismiss={() => setIssued(null)} />}
-      </section>
+          {issued && <IssuedPanel key={issued.role} created={issued} clipboard={copy} onDismiss={() => setIssued(null)} />}
+        </section>
+      )}
 
       <section className="vc-keys-section" aria-labelledby="vc-sql-list-title">
         <h2 id="vc-sql-list-title">{m.list.heading}</h2>
@@ -304,6 +329,7 @@ function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: Sql
         <ReaderTable
           list={list}
           rows={rows}
+          readOnly={readOnly}
           pending={pending}
           confirming={confirming}
           editor={editor}
@@ -456,6 +482,8 @@ function IssuedPanel({
 interface ReaderTableProps {
   list: ListState;
   rows: SqlReaderEntry[];
+  /** No actions column: no allowed-IPs editor and no revoke. */
+  readOnly: boolean;
   pending: boolean;
   confirming: string | null;
   editor: IpEditor | null;
@@ -469,18 +497,20 @@ interface ReaderTableProps {
 }
 
 function ReaderTable(props: ReaderTableProps) {
-  const { list, rows } = props;
+  const { list, rows, readOnly } = props;
   const t = useConsoleMessages();
   const m = t.sqlReaders.list;
   if (list.error !== null) return <ErrorNotice title={m.loadFailed} error={list.error} />;
   if (list.loading && list.data === null) return <p className="vc-keys-empty">{t.common.loading}</p>;
-  if (rows.length === 0) return <p className="vc-keys-empty">{m.empty}</p>;
+  if (rows.length === 0) return <p className="vc-keys-empty">{readOnly ? m.emptyReadOnly : m.empty}</p>;
+  const headers = [m.columns.role, m.columns.tenants, m.columns.allowedIps, m.columns.created, m.columns.status];
+  if (!readOnly) headers.push(m.columns.actions);
   return (
     <div className="vc-keys-table-wrap">
       <table className="vc-keys-table" aria-label={m.tableLabel}>
         <thead>
           <tr>
-            {[m.columns.role, m.columns.tenants, m.columns.allowedIps, m.columns.created, m.columns.status, m.columns.actions].map((header) => (
+            {headers.map((header) => (
               <th key={header} scope="col">
                 {header}
               </th>
@@ -499,6 +529,7 @@ function ReaderTable(props: ReaderTableProps) {
 
 function ReaderRow({
   row,
+  readOnly,
   pending,
   confirming,
   editor,
@@ -565,30 +596,32 @@ function ReaderRow({
       <td>
         <ReaderStatus row={row} />
       </td>
-      <td className="vc-keys-row-actions">
-        {confirming === row.role ? (
-          <div className="vc-keys-confirm" role="group" aria-label={format(m.confirmLabel, { role: row.role })}>
-            <span>{m.confirmRevoke}</span>
-            <button type="button" className="vc-button vc-keys-danger" disabled={pending} onClick={() => onRevoke(row)}>
-              {t.common.revoke}
-            </button>
-            <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRevoke}>
-              {t.common.cancel}
-            </button>
-          </div>
-        ) : (
-          <div className="vc-sql-row-actions">
-            {!editing && (
-              <button type="button" className="vc-button" aria-label={format(m.ipEditor.editLabel, { role: row.role })} disabled={pending} onClick={() => onEdit(row)}>
-                {m.ipEditor.edit}
+      {!readOnly && (
+        <td className="vc-keys-row-actions">
+          {confirming === row.role ? (
+            <div className="vc-keys-confirm" role="group" aria-label={format(m.confirmLabel, { role: row.role })}>
+              <span>{m.confirmRevoke}</span>
+              <button type="button" className="vc-button vc-keys-danger" disabled={pending} onClick={() => onRevoke(row)}>
+                {t.common.revoke}
               </button>
-            )}
-            <button type="button" className="vc-button" aria-label={format(m.revokeLabel, { role: row.role })} disabled={pending} onClick={() => onAskRevoke(row.role)}>
-              {t.common.revoke}
-            </button>
-          </div>
-        )}
-      </td>
+              <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRevoke}>
+                {t.common.cancel}
+              </button>
+            </div>
+          ) : (
+            <div className="vc-sql-row-actions">
+              {!editing && (
+                <button type="button" className="vc-button" aria-label={format(m.ipEditor.editLabel, { role: row.role })} disabled={pending} onClick={() => onEdit(row)}>
+                  {m.ipEditor.edit}
+                </button>
+              )}
+              <button type="button" className="vc-button" aria-label={format(m.revokeLabel, { role: row.role })} disabled={pending} onClick={() => onAskRevoke(row.role)}>
+                {t.common.revoke}
+              </button>
+            </div>
+          )}
+        </td>
+      )}
     </tr>
   );
 }

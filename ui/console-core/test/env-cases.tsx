@@ -11,7 +11,7 @@ import { createSessionClient, EnvRequestError, type EnvClient, type EnvVarEntry,
 import { createOssConsole } from "../src/oss";
 import { createConsole } from "../src/registry";
 import { ConsoleApp } from "../src/ui/shell";
-import { envModule } from "../src/ui/pages/env";
+import { envModule, type EnvPageOptions } from "../src/ui/pages/env";
 import { envEngine, SECRET_VALUE } from "./env-engine";
 import { ADMIN_TOKEN, engineJson, ORIGIN, testServer } from "./helpers";
 
@@ -373,5 +373,121 @@ describe("env vars page through the console server", () => {
     }
     expect(document.body.innerHTML).not.toContain(ADMIN_TOKEN);
     expectValueNowhereButTheScreen("test-value");
+  });
+});
+
+describe("env vars page options for a host", () => {
+  const REASON = "Set by the host. Change it in your project settings.";
+
+  function renderWith(client: EnvClient, options: Omit<EnvPageOptions, "client">) {
+    go("/env");
+    return render(<ConsoleApp console={createConsole({ modules: [envModule({ client, ...options })] })} session={session} />);
+  }
+
+  test("defaults: no banner and no locked row", async () => {
+    const { client } = fakeClient();
+    renderEnv(client);
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(document.querySelector(".vc-page-notice, .vc-env-locked")).toBeNull();
+    for (const name of ["API_TOKEN", "LOG_LEVEL", "REGION"]) {
+      expect(within(row(name)).getByRole("button", { name: `Reveal ${name}` })).toBeTruthy();
+    }
+  });
+
+  test("lockedNames makes a row read-only with the reason: no reveal, set, or remove", async () => {
+    const { client, calls } = fakeClient();
+    renderWith(client, { lockedNames: (name) => (name === "API_TOKEN" || name === "REGION" ? REASON : null) });
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    for (const name of ["API_TOKEN", "REGION"]) {
+      const locked = within(row(name));
+      expect(locked.queryByRole("button")).toBeNull();
+      expect(locked.getByRole("note", { name: `${name} is read-only: ${REASON}` }).textContent).toBe(REASON);
+    }
+    // An unlocked row keeps its buttons.
+    expect(within(row("LOG_LEVEL")).getAllByRole("button").map((button) => button.textContent)).toEqual(["Reveal", "Edit", "Remove from table"]);
+    expect(calls.get).toEqual([]);
+  });
+
+  test("saving a locked name is refused in the form and nothing is sent", async () => {
+    const { client, calls } = fakeClient();
+    renderWith(client, { lockedNames: (name) => (name.startsWith("HOST_") ? REASON : null) });
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    setForm(" HOST_URL ", "test-value");
+    expect((await screen.findByRole("alert")).textContent).toBe(REASON);
+    expect(calls.set).toEqual([]);
+    setForm("OTHER", "test-value");
+    await waitFor(() => expect(calls.set).toEqual([["OTHER", "test-value"]]));
+  });
+
+  test("notice shows a banner at the top of the page", async () => {
+    const { client } = fakeClient();
+    renderWith(client, {
+      notice: (
+        <p>
+          Changes apply to <strong>every</strong> environment.
+        </p>
+      ),
+    });
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    const banner = screen.getByRole("note", { name: "Notice" });
+    expect(banner.textContent).toBe("Changes apply to every environment.");
+    expect(banner.querySelector("strong")?.textContent).toBe("every");
+    expect(document.querySelector(".vc-page-env")?.firstElementChild).toBe(banner);
+  });
+});
+
+describe("env vars page, read-only", () => {
+  const NOTE = "Variables are managed elsewhere. This page lists their names and sources but cannot show, set, or remove them.";
+
+  function renderReadOnly(client: EnvClient, options: Omit<EnvPageOptions, "client" | "readOnly"> = {}) {
+    go("/env");
+    return render(<ConsoleApp console={createConsole({ modules: [envModule({ client, readOnly: true, ...options })] })} session={session} />);
+  }
+
+  test("default: the form, reveal, and actions are shown", async () => {
+    const { client } = fakeClient();
+    renderEnv(client);
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    expect(screen.getByRole("form", { name: "Set a variable" })).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(document.querySelectorAll("thead th")).toHaveLength(5);
+  });
+
+  test("lists names and sources with a note, and no reveal, set, edit, or remove", async () => {
+    const { client, calls } = fakeClient();
+    renderReadOnly(client);
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    expect(screen.getByRole("note").textContent).toBe(NOTE);
+    expect(screen.queryByRole("form", { name: "Set a variable" })).toBeNull();
+    expect(document.querySelectorAll("thead th")).toHaveLength(3);
+    for (const name of ["API_TOKEN", "LOG_LEVEL", "REGION"]) {
+      expect(row(name).querySelectorAll("td")).toHaveLength(3);
+      expect(within(row(name)).queryByRole("button")).toBeNull();
+    }
+    const page = document.querySelector<HTMLElement>(".vc-page-env");
+    expect(within(page!).getAllByRole("button").map((button) => button.textContent)).toEqual(["Refresh"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(calls.list).toBe(2));
+    expect(calls.get).toEqual([]);
+    expect(calls.set).toEqual([]);
+    expect(calls.remove).toEqual([]);
+    expect(document.body.textContent).not.toContain(SECRET_VALUE);
+  });
+
+  test("an empty list does not point to the form", async () => {
+    const { client } = fakeClient([]);
+    renderReadOnly(client);
+    expect(await screen.findByText("No variables yet.")).toBeTruthy();
+  });
+
+  test("works with a notice and lockedNames: still nothing to change", async () => {
+    const { client } = fakeClient();
+    renderReadOnly(client, { notice: <p>Hosted.</p>, lockedNames: () => "Set by the host." });
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    expect(screen.getByRole("note", { name: "Notice" }).textContent).toBe("Hosted.");
+    expect(within(document.querySelector<HTMLElement>(".vc-page-env")!).getAllByRole("button").map((button) => button.textContent)).toEqual(["Refresh"]);
+    expect(document.querySelector(".vc-env-locked")).toBeNull();
   });
 });
