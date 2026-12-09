@@ -38,7 +38,8 @@ export {
   withSecurityHeaders,
 } from "./http";
 export type { ErrorBody } from "./http";
+export { CLOUD_UPSELL_META } from "../protocol";
 export { emptyAssets, renderPage, THEME_COOKIE } from "./page";
-export type { AssetSource, Theme } from "./page";
+export type { AssetSource, PageOptions, Theme } from "./page";
 export { createSessionStore, SESSION_COOKIE, SECURE_SESSION_COOKIE } from "./session";
 export type { SessionPayload, SessionStore } from "./session";

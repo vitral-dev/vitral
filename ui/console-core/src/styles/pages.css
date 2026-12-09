@@ -919,6 +919,95 @@
   margin-bottom: 0.5rem;
 }
 
+/* --- Vitral Cloud ---------------------------------------------------------- */
+
+.vc-page-cloud {
+  gap: 1rem;
+  padding: 1.25rem 1.5rem 2rem;
+}
+
+.vc-cloud-head h1 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.vc-cloud-head .vc-hint {
+  max-width: 44rem;
+  margin-top: 0.25rem;
+}
+
+.vc-cloud-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vc-cloud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  height: 100%;
+  padding: 1rem;
+  border: 1px solid var(--lead);
+  border-radius: var(--r);
+  background: var(--surface-1);
+}
+
+.vc-cloud-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.vc-cloud-card-head h2 {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.vc-cloud-badge {
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background: var(--cobalt-wash);
+  color: var(--cobalt-text);
+  font-size: 0.6875rem;
+  font-weight: 500;
+}
+
+.vc-cloud-card-text {
+  flex: 1;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.vc-cloud-card .vc-cloud-cta,
+.vc-cloud-card-link {
+  align-self: flex-start;
+}
+
+.vc-cloud-card-link {
+  color: var(--cobalt-text);
+  font-size: 0.8125rem;
+}
+
+.vc-cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.vc-cloud-cta,
+.vc-cloud-actions .vc-button {
+  text-decoration: none;
+}
+
 /* Host page options (only rendered when a host sets them). */
 .vc-page-notice {
   padding: 0.875rem;

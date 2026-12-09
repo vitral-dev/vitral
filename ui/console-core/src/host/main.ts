@@ -50,6 +50,8 @@ function main(): void {
     trustedProxies: config.trustedProxies,
     // Sent only to the engine's GET /metrics; never logged or sent to the browser.
     metricsToken: config.metricsToken,
+    // Links out to Vitral Cloud; on unless VITRAL_CONSOLE_CLOUD_UPSELL=0. The console sends nothing for it.
+    upsell: config.upsell,
     assets: fileAssets(DIST),
   });
 

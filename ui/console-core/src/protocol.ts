@@ -11,3 +11,9 @@ export const SESSION_PATH = "/api/session";
 
 /** Plain theme cookie (`dark` or `light`). Not a session cookie. */
 export const THEME_COOKIE = "vitral_console_theme";
+
+/**
+ * `<meta name="…" content="on">` in the page when the host shows the
+ * Vitral Cloud links (`VITRAL_CONSOLE_CLOUD_UPSELL`). Absent: they are off.
+ */
+export const CLOUD_UPSELL_META = "vitral-console-cloud-upsell";

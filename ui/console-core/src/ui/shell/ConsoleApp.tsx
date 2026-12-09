@@ -16,13 +16,15 @@ export interface ConsoleAppProps extends ShellLabels {
   console: ConsoleDefinition;
   /** Operator session calls. Default: the console server's `/api/session`. */
   session?: SessionClient;
+  /** Passed to `Shell`: the sidebar's Vitral Cloud links. Default `false`. */
+  upsell?: boolean;
 }
 
 /**
  * The whole console: `/login`, then the shell with the module that owns the
  * current path. Routes and navigation come only from `console`.
  */
-export function ConsoleApp({ console: definition, session, editionLabel, identityLabel, identityTitle }: ConsoleAppProps) {
+export function ConsoleApp({ console: definition, session, upsell = false, editionLabel, identityLabel, identityTitle }: ConsoleAppProps) {
   const client = useMemo(() => session ?? createSessionClient(), [session]);
   const location = useConsoleLocation();
   const messages = useConsoleMessages();
@@ -79,6 +81,7 @@ export function ConsoleApp({ console: definition, session, editionLabel, identit
         console={definition}
         active={active}
         onSignOut={() => void runtime.signOut()}
+        upsell={upsell}
         editionLabel={editionLabel}
         identityLabel={identityLabel}
         identityTitle={identityTitle}

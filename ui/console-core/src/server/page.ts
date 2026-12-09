@@ -4,10 +4,11 @@
  * The page holds no session data: no token, no user, nothing from the
  * cookie. The only per-request value is the theme (`dark` or `light`), read
  * from a plain theme cookie so the first paint has the right colors without
- * an inline script.
+ * an inline script. The host may add one setting: a meta tag that turns on
+ * the Vitral Cloud links.
  */
 
-import { THEME_COOKIE } from "../protocol";
+import { CLOUD_UPSELL_META, THEME_COOKIE } from "../protocol";
 import { readCookie } from "./session";
 
 export { THEME_COOKIE };
@@ -30,7 +31,12 @@ export function themeFrom(request: Request): Theme {
   return readCookie(request.headers.get("cookie"), THEME_COOKIE) === "light" ? "light" : "dark";
 }
 
-export function renderPage(theme: Theme): string {
+export interface PageOptions {
+  /** Add the `CLOUD_UPSELL_META` tag. Default `false`. */
+  upsell?: boolean;
+}
+
+export function renderPage(theme: Theme, options: PageOptions = {}): string {
   return [
     "<!doctype html>",
     `<html lang="en" data-theme="${theme}">`,
@@ -38,6 +44,7 @@ export function renderPage(theme: Theme): string {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<meta name="robots" content="noindex, nofollow">',
+    ...(options.upsell === true ? [`<meta name="${CLOUD_UPSELL_META}" content="on">`] : []),
     "<title>Vitral console</title>",
     '<link rel="icon" href="/favicon.svg" type="image/svg+xml">',
     `<link rel="stylesheet" href="${GRID_STYLE}">`,

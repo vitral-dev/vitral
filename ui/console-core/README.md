@@ -140,6 +140,7 @@ CONSOLE_SESSION_SECRET=$(openssl rand -hex 32) VITRAL_URL=http://vitral:8787 CON
 | `CONSOLE_TRUSTED_PROXIES` | unset | Comma-separated IPs or CIDRs of the proxies allowed to name the client. |
 | `CONSOLE_TRUSTED_PROXY_HEADER` | unset | One header name, for example `X-Forwarded-For`. Read only when the TCP peer is in `CONSOLE_TRUSTED_PROXIES`. |
 | `VITRAL_METRICS_TOKEN` | unset | The engine's metrics token (same value, 16+ characters). Optional: without it the Metrics screen says it is not configured. Sent only to the engine's `GET /metrics`. |
+| `VITRAL_CONSOLE_CLOUD_UPSELL` | `1` | `0` hides the Vitral Cloud links (the sidebar's "Try Vitral Cloud" and "See plans", and the "Vitral Cloud" section). See "Vitral Cloud links". |
 
 The public development secret is refused on a non-loopback `CONSOLE_HOST` (`0.0.0.0`, `::`, or any other address), whether it comes from `CONSOLE_DEV=1` or is set as `CONSOLE_SESSION_SECRET`: anyone who knows it could forge a session cookie.
 
@@ -154,13 +155,19 @@ The header is read only when the TCP peer is in the list. The client is the righ
 
 The theme (dark by default, or light) is stored in a plain `vitral_console_theme` cookie that holds only the theme name.
 
+### Vitral Cloud links
+
+Some products exist only on Vitral Cloud, the hosted Vitral service. The self-host console shows where to find them: a "Try Vitral Cloud" button and a "See plans" link at the bottom of the sidebar, and a "Vitral Cloud" section (last in the navigation) with one card per product. They are plain links that open in a new tab. The console makes no request for them and sends nothing about the deployment; the only thing added to each URL is `utm_source=console&utm_medium=upgrade_link&utm_campaign=<link id>`, and `rel="noreferrer"` keeps the console's address out of the request. The destinations are fixed in `src/upsell/catalog.ts`.
+
+They are on by default in the self-host console. Set `VITRAL_CONSOLE_CLOUD_UPSELL=0` (or `false`) to hide them. Another host that builds its own console does not show them unless it passes `upsell` to `ConsoleApp` (or `Shell`) and `ossModules({ upsell: true })`.
+
 ## Package entry points
 
 | Entry | What it is |
 |---|---|
 | `./registry` | `createConsole`, `ConsoleModule`, `OSS_CAPABILITY_IDS`. Navigation and routes come from the registered modules. No React at runtime. |
-| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser`, `logs`, `env`, `keys`, `sql-readers`, then `metrics`). |
-| `./shell` | `ConsoleApp`, `Shell`, `LoginPage`, theme helpers, and `ConsoleRuntimeContext` for a host's own session handling. |
+| `./oss` | `ossModules()` and `createOssConsole()`: the modules this package registers (today, `data-browser`, `logs`, `env`, `keys`, `sql-readers`, then `metrics`; with `{ upsell: true }`, also the "Vitral Cloud" section). |
+| `./shell` | `ConsoleApp`, `Shell`, `LoginPage`, theme helpers, and `ConsoleRuntimeContext` for a host's own session handling. Also the Vitral Cloud link components (`UpgradeToCloudLink`, `SeePlansLink`, `LockedFeatureCard`, `CloudUpsellPage`, `cloudUpsellModule`); `ConsoleApp` and `Shell` take `upsell` (default `false`). |
 | `./pages/data-browser` | `DataBrowserPage`, `dataBrowserModule`, and the proxy adapters for `@vitral-dev/data-browser`. |
 | `./pages/logs` | `LogsPage`, `logsModule`, and the logs client (`createLogsClient`). |
 | `./pages/env` | `EnvPage`, `envModule`, and the env client (`createEnvClient`). |
@@ -234,7 +241,7 @@ const es: DeepPartial<ConsoleMessages> = {
 </ConsoleMessagesProvider>;
 ```
 
-- **Catalog**: `src/i18n/en.ts` holds every English string, in sections: `common` (shared buttons and engine error reasons), `shell` (navigation, sign-in, theme toggle, document title), `logs`, `keys`, `env`, `sqlReaders`, and `metrics`. `ConsoleMessages` in `src/i18n/messages.ts` is its type.
+- **Catalog**: `src/i18n/en.ts` holds every English string, in sections: `common` (shared buttons and engine error reasons), `shell` (navigation, sign-in, theme toggle, document title), `logs`, `keys`, `env`, `sqlReaders`, `metrics`, and `upsell` (the Vitral Cloud links; product names stay as written in `src/upsell/catalog.ts`). `ConsoleMessages` in `src/i18n/messages.ts` is its type.
 - **Placeholders**: `{name}` is filled in by the console; keep it in the translation. Text between backticks is shown as code (a command, a path, an environment variable): keep those tokens as they are.
 - **Counts**: messages that depend on a count have `one` and `other` forms.
 - **Stable objects**: the provider merges its `messages` whenever the object changes. Define the catalog at module level or memoize it (`useMemo`) so it is not rebuilt on every render.
@@ -307,7 +314,7 @@ bun run embed-css     # regenerate src/styles/embed.css after changing tokens.cs
 
 `@vitral-dev/data-browser` comes from `../data-browser` (`file:` dependency). Bun copies it into `node_modules`, so run `bun install` again after changing that package.
 
-The frontier test fails if this package's sources or docs name a managed-only product, or import anything outside React, the data browser, and Bun/Node built-ins.
+The frontier test fails if this package's sources or docs name a managed-only product, or import anything outside React, the data browser, and Bun/Node built-ins. The one exception is `src/upsell/catalog.ts`, which lists the hosted-only products by name for the Vitral Cloud links; it imports nothing, and every other term stays forbidden there too.
 
 ## Brand
 

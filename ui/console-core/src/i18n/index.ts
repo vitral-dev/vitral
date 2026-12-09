@@ -23,4 +23,5 @@ export type {
   PluralMessage,
   ShellMessages,
   SqlReadersMessages,
+  UpsellMessages,
 } from "./messages";

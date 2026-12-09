@@ -528,4 +528,26 @@ export const en: ConsoleMessages = {
       tokenRejected: "The engine rejected the console's metrics token.",
     },
   },
+
+  upsell: {
+    title: "Vitral Cloud",
+    intro:
+      "Vitral Cloud is the hosted Vitral service. The products below are part of Vitral Cloud, not of the self-hosted engine, and some are still being rolled out. This console works the same without them.",
+    available: "Vitral Cloud product",
+    tryCloud: "Try Vitral Cloud",
+    seePlans: "See plans",
+    docs: "Read the docs",
+    docsLabel: "Read the {name} docs",
+    tryCloudLabel: "Try Vitral Cloud for {name}",
+    newTab: "(opens in a new tab)",
+    sidebarLabel: "Vitral Cloud",
+    listLabel: "Products on Vitral Cloud",
+    features: {
+      messaging: "Business messaging for your apps, on Vitral Cloud.",
+      channels: "Messaging channels for your apps, on Vitral Cloud.",
+      content: "Searchable content for your apps, on Vitral Cloud.",
+      gateway: "A managed gateway for your apps, on Vitral Cloud.",
+      flows: "Durable integrations and workflows on Vitral Cloud.",
+    },
+  },
 };

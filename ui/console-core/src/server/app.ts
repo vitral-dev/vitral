@@ -77,6 +77,13 @@ export interface ConsoleServerOptions {
    * never logged, put in a cookie, or sent to the browser.
    */
   metricsToken?: string | null;
+  /**
+   * Turn on the console's Vitral Cloud links (a sidebar call to action and a
+   * "Vitral Cloud" section): the page gets a meta tag the UI reads. Default
+   * `false`. The self-host entry sets it from `VITRAL_CONSOLE_CLOUD_UPSELL`.
+   * Nothing is fetched or sent for it; the links only open in a new tab.
+   */
+  upsell?: boolean;
 }
 
 export interface RequestInfo {
@@ -115,6 +122,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
   const limiter = new AttemptLimiter(limits.max, limits.windowMs, now);
   const trustedProxies = options.trustedProxies ?? NO_TRUSTED_PROXIES;
   const metricsToken = usableMetricsToken(options.metricsToken);
+  const upsell = options.upsell === true;
 
   async function handle(request: Request, info: RequestInfo): Promise<Response> {
     const url = new URL(request.url);
@@ -268,7 +276,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
   }
 
   function page(request: Request): Response {
-    return new Response(request.method === "HEAD" ? null : renderPage(themeFrom(request)), {
+    return new Response(request.method === "HEAD" ? null : renderPage(themeFrom(request), { upsell }), {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
