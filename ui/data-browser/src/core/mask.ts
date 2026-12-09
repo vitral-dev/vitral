@@ -23,7 +23,7 @@
  * `tokenId`, `otpEnabled`, `emailStatus`. A later `sensitive` flag on
  * `defineTable` is the real fix.
  *
- * Emails match the name (`email`, `email`, `e-mail`) or a value that is
+ * Emails match the name (`email`, `correo`, `e-mail`) or a value that is
  * only an email address. The preview is `j•••@d•••.com` (first character of
  * the local part, first character of the first domain label, last label).
  * A secret name wins over an email-shaped value. System columns `id`,
@@ -69,7 +69,7 @@ const NAME_EXCEPTIONS = ["passport", "compass", "tokenizer"] as const;
 
 const SECRET_WORD = /^(?:pass(?:word)?|passwd|secret|token|otp|totp|ssn|cvv|apikey|privatekey)s?$/;
 
-const EMAIL_WORD = /^(?:email|email)s?$/;
+const EMAIL_WORD = /^(?:email|correo)s?$/;
 
 /** Whole value, not an email mentioned inside a sentence. */
 const EMAIL_VALUE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;

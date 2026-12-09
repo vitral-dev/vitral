@@ -169,8 +169,11 @@ The theme (dark by default, or light) is stored in a plain `vitral_console_theme
 | `./pages/metrics` | `MetricsPage`, `metricsModule`, and the metrics client (`createMetricsClient`). |
 | `./i18n` | `ConsoleMessagesProvider`, `SectionMessages`, `useConsoleMessages`, `useConsoleLocale`, the English catalog (`en`), `mergeMessages`, the `format`/`rich`/`plural` helpers, and the types `ConsoleMessages`, `DeepPartial`, `ConsoleMessagesProviderProps`, `PluralMessage`, and one per section (`CommonMessages`, `CommonErrorMessages`, `ShellMessages`, `LoginMessages`, `LogsMessages`, `KeysMessages`, `EnvMessages`, `SqlReadersMessages`, `MetricsMessages`). See "Translating the console". |
 | `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, the env client, the keys client, the SQL readers client, and the metrics client. |
-| `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto; `metricsToken` for the metrics route), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
-| `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
+| `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto; `metricsToken` for the metrics route), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), config parsing, and the proxy helpers for a host's own proxy (see below). |
+| `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. Global: for the self-host page. |
+| `./embed.css` | The page styles and theme tokens, every rule under `.vc-embed`. No fonts, no globals. For pages embedded in another host. |
+
+Every `./pages/*` entry also exports `ConsoleRuntimeContext`, `useConsoleRuntime`, and the `ConsoleRuntime`, `ModuleRenderContext`, and `NavigateOptions` types, so a host can render a page without the shell.
 
 A host adds its own module with an `"<owner>:<name>"` id and leaves the registry unchanged:
 
@@ -223,13 +226,62 @@ The data browser page has its own catalog: pass `messages` and `locale` in its o
 
 `src/host/main.ts` is the self-host entry (`Bun.serve`). It is not exported; another host mounts `createConsoleServer(...).fetch` or provides its own server. A host with an idle timeout passes `onStream` in the second argument of `fetch` and lifts the timeout there, as `main.ts` does for the log follow.
 
+## Embedding pages in another host
+
+A React host with its own layout, router, session, and design system can render single pages without the console shell, router, or global stylesheet.
+
+**Styles.** Import `@vitral-dev/console/embed.css` (and, for the data browser page, `@vitral-dev/data-browser/styles.css`) instead of `styles.css`, and wrap the pages in a `.vc-embed` container. Every rule of `embed.css` is under `.vc-embed`: it sets no `:root`, `html`, `body`, or `*` rule and loads no font. The theme is the container's `data-theme` (`dark`, the default, or `light`). The host provides the semantic variables the data browser reads (`--background`, `--foreground`, `--primary`, `--border`, `--radius`, …); `embed.css` never sets them. The type uses `--font-sans` and `--font-mono` (Geist first, then system faces); set them on `.vc-embed` to use the host's faces. The container is a flex column: give it a height for the data browser page.
+
+**Runtime and render context.** A page reads two things from its host: a `ConsoleRuntime` (what to do when an API call answers 401, and how to sign out) through `ConsoleRuntimeContext`, and a `ModuleRenderContext` prop (`pathname`, `search`, `navigate`) that ties its filters to the host's router.
+
+```tsx
+import "@vitral-dev/console/embed.css";
+import { ConsoleRuntimeContext, LogsPage, type ConsoleRuntime, type ModuleRenderContext } from "@vitral-dev/console/pages/logs";
+
+// `host` and `HostRouter` stand for the host's own session and router.
+
+const runtime: ConsoleRuntime = {
+  onUnauthorized: () => host.signIn(),
+  signOut: () => host.signOut(),
+};
+
+export function HostLogs({ pathname, search, push, replace }: HostRouter) {
+  const context: ModuleRenderContext = {
+    pathname,
+    search, // "" or "?…"
+    navigate: (to, options) => (options?.replace ? replace(to) : push(to)),
+  };
+  return (
+    <ConsoleRuntimeContext.Provider value={runtime}>
+      <div className="vc-embed" data-theme="light">
+        <LogsPage context={context} engineBase="/api/engine" />
+      </div>
+    </ConsoleRuntimeContext.Provider>
+  );
+}
+```
+
+`engineBase` is the host's same-origin proxy prefix (default `/api/engine`). Every call from the page carries the `x-vitral-console: 1` header (`CONSOLE_REQUEST_HEADER`).
+
+**Proxy.** A host that does not mount `createConsoleServer` builds its own proxy from `@vitral-dev/console/server` with the same protections:
+
+- `isSameOriginApiRequest(request)`: the console header is present and `Sec-Fetch-Site` is not cross-site.
+- `matchEngineRoute(OSS_ENGINE_ROUTES, method, path)` and `routeQuery(route, url.searchParams)`: only allowlisted engine routes, only their documented query parameters.
+- `readBody(request, route.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES)`: the body, or `null` when it is over the limit.
+- `createEngineClient(...).call({ ..., stream: isStreamCall(route, query), signal })`: the engine call, with the browser's signal for a log follow.
+- `relayEngineResponse(upstream, stream)`: only `content-type` and `retry-after` from the engine, `cache-control: no-store`, and the body passed on as a stream, so an NDJSON log follow reaches the browser line by line.
+- `errorJson`, `json`, and `withSecurityHeaders` for the host's own answers.
+
+The host decides which credential goes to the engine and what an engine 401 means for its session; `createConsoleServer` (`src/server/app.ts`) is the reference.
+
 ## Develop
 
 ```sh
 bun install --frozen-lockfile
-bun test              # server, config, client, registry, logs, env, keys, SQL readers, and metrics proxy, frontier, brand, React, panel, and host-process tests
+bun test              # server, config, client, registry, logs, env, keys, SQL readers, and metrics proxy, host proxy helpers, embed styles, frontier, brand, React, panel, and host-process tests
 bun run typecheck     # strict TypeScript over this package
 bun run build         # typecheck, then bundle the UI into dist/
+bun run embed-css     # regenerate src/styles/embed.css after changing tokens.css, controls.css, or pages.css
 ```
 
 `@vitral-dev/data-browser` comes from `../data-browser` (`file:` dependency). Bun copies it into `node_modules`, so run `bun install` again after changing that package.
@@ -238,4 +290,4 @@ The frontier test fails if this package's sources or docs name a managed-only pr
 
 ## Brand
 
-The colors and type come from the console's theme tokens (`src/styles/tokens.css`) and Geist (`src/assets/fonts`, SIL OFL 1.1; see `SOURCE.md` there). The logos in `src/assets/brand` are the official files, unchanged. `src/styles/console.css` maps the data browser's semantic CSS variables (`--background`, `--foreground`, `--muted`, `--border`, `--ring`, `--card`, `--accent`, `--destructive`, `--input`) onto those tokens. "Vitral" and the logo are trademarks; the AGPL license does not grant rights to them.
+The colors and type come from the console's theme tokens (`src/styles/tokens.css`) and Geist (`src/assets/fonts`, SIL OFL 1.1; see `SOURCE.md` there). The logos in `src/assets/brand` are the official files, unchanged. `src/styles/globals.css` (imported by `console.css`) maps the data browser's semantic CSS variables (`--background`, `--foreground`, `--muted`, `--border`, `--ring`, `--card`, `--accent`, `--destructive`, `--input`) onto those tokens. "Vitral" and the logo are trademarks; the AGPL license does not grant rights to them.

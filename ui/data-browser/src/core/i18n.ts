@@ -45,7 +45,7 @@ function lookup(messages: Messages, key: string): string | undefined {
     if (typeof current !== "object" || current === null || !Object.prototype.hasOwnProperty.call(current, part)) {
       return undefined;
     }
-    const next = current[part];
+    const next: string | Messages | undefined = current[part];
     if (next === undefined) return undefined;
     current = next;
   }

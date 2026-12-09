@@ -97,13 +97,35 @@ test("known name hits stay masked and are labeled as such", () => {
   expect(KNOWN_NAME_HITS).toContain("emailStatus");
 });
 
-test("emails match by name, including email, and not by a metric suffix", () => {
-  for (const name of ["email", "ownerEmail", "Email", "user_email", "e-mail", "email", "emailElectronico", "email2"]) {
+test("emails match by name, including correo, and not by a metric suffix", () => {
+  for (const name of ["email", "ownerEmail", "Email", "user_email", "e-mail", "correo", "correoElectronico", "email2"]) {
     expect(isEmailColumn(name)).toBe(true);
   }
   expect(isEmailColumn("emailCount")).toBe(false);
   expect(isEmailColumn("mail")).toBe(false);
   expect(isSecretColumn("email")).toBe(false);
+});
+
+test("correo columns are masked by name, even when the value is not an email", () => {
+  for (const name of ["correo", "correoElectronico"]) {
+    for (const value of ["sin correo", "n/a", ""]) {
+      expect(maskCell(name, value)).toEqual({ t: "masked", kind: "email" });
+    }
+  }
+  expect(maskCell("correo", "maria@acme.com")).toEqual({ t: "masked", kind: "email", preview: "m•••@a•••.com" });
+  expect(isEmailColumn("correoCount")).toBe(false);
+  expect(maskCell("correoCount", "n/a")).toBe("n/a");
+
+  const masked = maskPage({
+    columns: ["correo", "correoElectronico"],
+    nextCursor: null,
+    elapsedMs: 1,
+    rows: [{ id: "c01", cells: ["sin correo", "n/a"] }],
+  });
+  expect(masked.rows[0]?.cells).toEqual([
+    { t: "masked", kind: "email" },
+    { t: "masked", kind: "email" },
+  ]);
 });
 
 test("partial email keeps the first characters and the last label", () => {
