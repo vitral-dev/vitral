@@ -1,0 +1,162 @@
+/*
+ * Self-host shell: sign-in screen, sidebar, top bar, main area. Only
+ * console.css uses it; an embedding host brings its own chrome.
+ */
+
+/* --- Login ----------------------------------------------------------------- */
+
+.vc-login {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+  padding: 2rem 1rem;
+  background: var(--bg-deep);
+}
+
+.vc-login-theme {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
+}
+
+.vc-login-card {
+  width: min(100%, 24rem);
+  padding: 2rem;
+  border: 1px solid var(--lead);
+  border-top-color: var(--edge-light);
+  border-radius: var(--r);
+  background: var(--surface-1);
+}
+
+.vc-login-logo {
+  width: 8.5rem;
+}
+
+.vc-login-title {
+  margin: 1.25rem 0 1.5rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.vc-login-submit {
+  justify-content: center;
+  width: 100%;
+  margin-top: 1.25rem;
+}
+
+/* --- Shell ----------------------------------------------------------------- */
+
+.vc-shell {
+  display: grid;
+  grid-template-columns: 13.5rem minmax(0, 1fr);
+  height: 100%;
+}
+
+.vc-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1rem 0.75rem;
+  border-right: 1px solid var(--lead);
+  background: var(--bg-deep);
+}
+
+.vc-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  color: var(--text-3);
+  text-decoration: none;
+}
+
+.vc-brand-label {
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--lead-strong);
+  font-size: 0.8125rem;
+}
+
+.vc-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vc-nav-link {
+  display: block;
+  padding: 0.375rem 0.625rem;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.vc-nav-link:hover {
+  background: var(--surface-1);
+  color: var(--text);
+}
+
+.vc-nav-link[aria-current="page"] {
+  background: var(--cobalt-wash);
+  box-shadow: inset 2px 0 0 var(--cobalt);
+  color: var(--text);
+}
+
+.vc-sidebar-foot {
+  margin-top: auto;
+  padding: 0 0.5rem;
+  color: var(--text-3);
+  font-size: 0.75rem;
+}
+
+.vc-frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.vc-topbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 1rem;
+  height: 3rem;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--lead);
+  background: var(--bg);
+}
+
+.vc-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+.vc-operator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0 0.5rem;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.vc-operator-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.vc-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}

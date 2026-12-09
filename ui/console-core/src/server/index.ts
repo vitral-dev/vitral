@@ -6,6 +6,7 @@ export { clientAddress, isLoopbackHost, NO_TRUSTED_PROXIES, parseIp, parseNetwor
 export type { IpAddress, IpNetwork, TrustedProxies } from "./client-address";
 export {
   DATA_BROWSER_ROUTES,
+  DEFAULT_MAX_BODY_BYTES,
   ENV_ROUTES,
   isStreamCall,
   KEYS_ROUTES,
@@ -13,6 +14,7 @@ export {
   matchEngineRoute,
   METRICS_ROUTES,
   OSS_ENGINE_ROUTES,
+  routeQuery,
   SQL_READER_ROUTES,
 } from "./engine-routes";
 export type { EngineCredential, EngineMethod, EngineRoute, RouteMatch } from "./engine-routes";
@@ -25,7 +27,17 @@ export {
   usableMetricsToken,
 } from "./engine";
 export type { EngineCall, EngineClient, EngineClientOptions, EngineFetch, TokenCheck } from "./engine";
-export { CONSOLE_REQUEST_HEADER, CONTENT_SECURITY_POLICY } from "./http";
+export {
+  CONSOLE_REQUEST_HEADER,
+  CONTENT_SECURITY_POLICY,
+  errorJson,
+  isSameOriginApiRequest,
+  json,
+  readBody,
+  relayEngineResponse,
+  withSecurityHeaders,
+} from "./http";
+export type { ErrorBody } from "./http";
 export { emptyAssets, renderPage, THEME_COOKIE } from "./page";
 export type { AssetSource, Theme } from "./page";
 export { createSessionStore, SESSION_COOKIE, SECURE_SESSION_COOKIE } from "./session";

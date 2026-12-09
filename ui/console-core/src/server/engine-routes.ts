@@ -122,6 +122,16 @@ export const OSS_ENGINE_ROUTES: readonly EngineRoute[] = [
   ...METRICS_ROUTES,
 ];
 
+/** The query forwarded to the engine: only the parameters `route.query` names, first value of each. */
+export function routeQuery(route: EngineRoute, params: URLSearchParams): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const name of route.query ?? []) {
+    const value = params.get(name);
+    if (value !== null) query.set(name, value);
+  }
+  return query;
+}
+
 /** True when `query` (already filtered to the route's allowlist) turns `route` into a stream. */
 export function isStreamCall(route: EngineRoute, query: URLSearchParams): boolean {
   if (!route.stream) return false;

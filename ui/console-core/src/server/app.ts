@@ -17,7 +17,14 @@
  * binds them to `Bun.serve`; another runtime can mount `fetch` the same way.
  */
 
-import { DEFAULT_MAX_BODY_BYTES, isStreamCall, matchEngineRoute, OSS_ENGINE_ROUTES, type EngineRoute } from "./engine-routes";
+import {
+  DEFAULT_MAX_BODY_BYTES,
+  isStreamCall,
+  matchEngineRoute,
+  OSS_ENGINE_ROUTES,
+  routeQuery,
+  type EngineRoute,
+} from "./engine-routes";
 import { clientAddress, NO_TRUSTED_PROXIES, type TrustedProxies } from "./client-address";
 import { checkAdminToken, createEngineClient, usableMetricsToken, type EngineClient, type EngineFetch } from "./engine";
 import {
@@ -27,6 +34,7 @@ import {
   isSameOriginApiRequest,
   json,
   readBody,
+  relayEngineResponse,
   withSecurityHeaders,
 } from "./http";
 import { emptyAssets, isAssetName, renderPage, themeFrom, type AssetSource } from "./page";
@@ -216,11 +224,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
       if (read === null) return engineError(400, "invalid_request", "Request body is too large.");
       body = read;
     }
-    const query = new URLSearchParams();
-    for (const name of route.query ?? []) {
-      const value = url.searchParams.get(name);
-      if (value !== null) query.set(name, value);
-    }
+    const query = routeQuery(route, url.searchParams);
 
     // A stream (log follow) ends when the browser goes away: its signal aborts the engine request.
     const stream = isStreamCall(route, query);
@@ -250,7 +254,7 @@ export function createConsoleServer(options: ConsoleServerOptions): ConsoleServe
       return endSession(session);
     }
     if (stream && upstream.ok) info.onStream?.();
-    return relay(upstream, stream);
+    return relayEngineResponse(upstream, stream);
   }
 
   function endSession(session: SessionPayload): Response {
@@ -295,22 +299,6 @@ const METRICS_DISABLED_ON_ENGINE =
   "The engine has no metrics endpoint (it answered 404). Set VITRAL_METRICS_TOKEN (16+ characters) on the engine, with the same value as the console.";
 const METRICS_TOKEN_REJECTED =
   "The engine rejected the console's metrics token (it answered 401). Set the same VITRAL_METRICS_TOKEN on the engine and the console.";
-
-/**
- * Only the headers the pages read come back from the engine. The body is
- * passed on as a stream, never buffered, so a log follow reaches the browser
- * line by line (an engine `{"error":…}` line included).
- */
-function relay(upstream: Response, stream = false): Response {
-  const headers = new Headers({ "cache-control": "no-store" });
-  for (const name of ["content-type", "retry-after"]) {
-    const value = upstream.headers.get(name);
-    if (value !== null) headers.set(name, value);
-  }
-  // Asks a buffering reverse proxy (nginx and the like) to pass each line on as it comes.
-  if (stream) headers.set("x-accel-buffering", "no");
-  return new Response(upstream.body, { status: upstream.status, headers });
-}
 
 /** Errors on the proxy use the engine's `{ error: { code, message } }` shape so the data browser can read `code`. */
 function engineError(status: number, code: string, message: string, headers?: Record<string, string>): Response {
