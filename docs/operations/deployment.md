@@ -93,8 +93,10 @@ session cookie): without it Compose refuses every command, so an existing deploy
 the next `up`. Put a TLS proxy in front of the console as well: the admin token is pasted there and
 the session cookie is `Secure`. Set `CONSOLE_TRUSTED_PROXIES` and `CONSOLE_TRUSTED_PROXY_HEADER`
 so the sign-in limiter sees each client instead of the proxy (see `ui/console-core/README.md`,
-"Behind a TLS proxy"). The engine gets `VITRAL_DATA_BROWSER_WRITES=1`, so the data browser can edit
-documents (audited, protected tables stay read-only); set it to `0` in `deploy/.env` for read-only.
+"Behind a TLS proxy"). The console shows a few outbound links to Vitral Cloud; set
+`VITRAL_CONSOLE_CLOUD_UPSELL=0` in `deploy/.env` to hide them. The engine gets
+`VITRAL_DATA_BROWSER_WRITES=1`, so the data browser can edit documents (audited, protected tables
+stay read-only); set it to `0` in `deploy/.env` for read-only.
 
 To run CLI commands against that deployment:
 

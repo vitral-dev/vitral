@@ -105,6 +105,35 @@
   color: var(--text);
 }
 
+.vc-sidebar-upsell {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.375rem;
+  margin-top: auto;
+  padding: 0 0.25rem;
+}
+
+.vc-sidebar-upsell .vc-cloud-cta {
+  justify-content: center;
+  font-size: 0.8125rem;
+}
+
+.vc-sidebar-upsell .vc-cloud-plans {
+  padding: 0 0.25rem;
+  color: var(--text-2);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.vc-sidebar-upsell .vc-cloud-plans:hover {
+  color: var(--text);
+}
+
+.vc-sidebar-upsell + .vc-sidebar-foot {
+  margin-top: 0.75rem;
+}
+
 .vc-sidebar-foot {
   margin-top: auto;
   padding: 0 0.5rem;

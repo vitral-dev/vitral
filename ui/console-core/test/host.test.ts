@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
-import { DEV_SESSION_SECRET } from "../src/server";
+import { CLOUD_UPSELL_META, DEV_SESSION_SECRET } from "../src/server";
 import { ADMIN_TOKEN, SESSION_SECRET, UI_HEADERS } from "./helpers";
 
 const root = join(import.meta.dir, "..");
@@ -87,6 +87,8 @@ describe("console host process", () => {
     const html = await login.text();
     expect(html).toContain('<html lang="en"');
     expect(html).toContain('<div id="root"></div>');
+    // The self-host page turns the Vitral Cloud links on by default.
+    expect(html).toContain(`<meta name="${CLOUD_UPSELL_META}" content="on">`);
     for (const pattern of MANAGED_ONLY) expect(html).not.toMatch(pattern);
     // Without a session the panel sends the browser to /login.
     const home = await fetch(`${base}/data`, { redirect: "manual" });
@@ -141,6 +143,7 @@ describe("console host with VITRAL_METRICS_TOKEN", () => {
       CONSOLE_PORT: String(port),
       CONSOLE_COOKIE_SECURE: "false",
       VITRAL_METRICS_TOKEN: METRICS_TOKEN,
+      VITRAL_CONSOLE_CLOUD_UPSELL: "0",
     });
     await waitFor(`${base}/healthz`, 15_000);
   });
@@ -149,6 +152,12 @@ describe("console host with VITRAL_METRICS_TOKEN", () => {
     host?.kill();
     await host?.exited;
     engine?.stop(true);
+  });
+
+  test("VITRAL_CONSOLE_CLOUD_UPSELL=0 leaves the Vitral Cloud links off", async () => {
+    const html = await (await fetch(`${base}/login`)).text();
+    expect(html).toContain('<div id="root"></div>');
+    expect(html).not.toContain(CLOUD_UPSELL_META);
   });
 
   test("the host sends its metrics token to GET /metrics only, and never prints it", async () => {

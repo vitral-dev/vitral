@@ -19,7 +19,7 @@ import { join, relative } from "node:path";
 import ts from "typescript";
 
 const root = join(import.meta.dir, "..");
-const SCANNED = ["src/ui/pages/logs", "src/ui/pages/keys", "src/ui/pages/env", "src/ui/pages/sql-readers", "src/ui/pages/metrics", "src/ui/shell"];
+const SCANNED = ["src/ui/pages/logs", "src/ui/pages/keys", "src/ui/pages/env", "src/ui/pages/sql-readers", "src/ui/pages/metrics", "src/ui/shell", "src/ui/upsell"];
 
 /**
  * Text that stays as written in every language: values the engine sends
@@ -157,7 +157,7 @@ export function scanSource(file: string, source: string): Hit[] {
 const files = SCANNED.flatMap((dir) => walk(join(root, dir)));
 
 describe("translatable text", () => {
-  test("the scan covers the shell and the five pages", () => {
+  test("the scan covers the shell, the five pages, and the Vitral Cloud links", () => {
     for (const dir of SCANNED) expect(files.some((file) => file.startsWith(join(root, dir)))).toBe(true);
     expect(files.some((file) => file.includes("data-browser"))).toBe(false);
   });
@@ -207,7 +207,7 @@ describe("translatable text", () => {
     expect(scanSource("sample.tsx", sample)).toEqual([]);
   });
 
-  test("no hard-coded user-visible strings in the shell and the pages", () => {
+  test("no hard-coded user-visible strings in the shell, the pages, and the Vitral Cloud links", () => {
     const hits = files.flatMap((file) => scanSource(relative(root, file), readFileSync(file, "utf8")));
     expect(hits.map((hit) => `${hit.file}:${hit.line}: ${hit.text}`)).toEqual([]);
   });

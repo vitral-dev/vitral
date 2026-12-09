@@ -13,6 +13,7 @@
  * | `CONSOLE_TRUSTED_PROXIES` | unset | Comma-separated IPs or CIDRs allowed to name the client |
  * | `CONSOLE_TRUSTED_PROXY_HEADER` | unset | One header name (e.g. `X-Forwarded-For`), read only from a trusted peer |
  * | `VITRAL_METRICS_TOKEN` | unset | The engine's metrics token (16+ characters). Optional: without it the Metrics screen says it is not configured |
+ * | `VITRAL_CONSOLE_CLOUD_UPSELL` | `1` | `0` hides the "Vitral Cloud" links and section |
  */
 
 import {
@@ -49,6 +50,11 @@ export interface ConsoleConfig {
    * Sent only to the engine's `GET /metrics`.
    */
   metricsToken: string | null;
+  /**
+   * Show the Vitral Cloud links (sidebar and a "Vitral Cloud" section).
+   * On unless `VITRAL_CONSOLE_CLOUD_UPSELL` is `0` or `false`.
+   */
+  upsell: boolean;
   /** Printed at startup. Never contains a secret. */
   warnings: string[];
 }
@@ -99,6 +105,7 @@ export function readConsoleConfig(env: Record<string, string | undefined>): Cons
 
   const trustedProxies = readTrustedProxies(env, warnings);
   const metricsToken = readMetricsToken(env, warnings);
+  const upsell = parseBool(env.VITRAL_CONSOLE_CLOUD_UPSELL, "VITRAL_CONSOLE_CLOUD_UPSELL") ?? true;
 
   return {
     engineUrl,
@@ -110,6 +117,7 @@ export function readConsoleConfig(env: Record<string, string | undefined>): Cons
     dev,
     trustedProxies,
     metricsToken,
+    upsell,
     warnings,
   };
 }

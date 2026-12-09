@@ -2,6 +2,12 @@
  * Frontier checks. This package is the open console: it must not name or
  * import managed-only products or private code. These are text checks over
  * the package's own sources and docs, not over node_modules.
+ *
+ * One exception: the products that exist only on the hosted Vitral Cloud
+ * are listed, by name, in `src/upsell/catalog.ts` (the console's optional
+ * "available on Vitral Cloud" links). Only those three names, and only in
+ * that file; every other term stays forbidden there too, and the file may
+ * not import anything.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -39,6 +45,20 @@ const FORBIDDEN: [string, RegExp][] = [
   ["Next.js", /\bnext\/(?:router|navigation|server|headers)\b/],
 ];
 
+/** The one file allowed to name hosted-only products, and the names it may use. */
+const UPSELL_CATALOG = "src/upsell/catalog.ts";
+const UPSELL_NAMES: ReadonlySet<string> = new Set(["WhatsApp", "Knowledge", "SI Gateway"]);
+
+/** Forbidden terms in one file, by its path relative to the package root. */
+function frontierHits(path: string, text: string): string[] {
+  const hits: string[] = [];
+  for (const [label, pattern] of FORBIDDEN) {
+    if (path === UPSELL_CATALOG && UPSELL_NAMES.has(label)) continue;
+    if (pattern.test(text)) hits.push(`${path}: ${label}`);
+  }
+  return hits;
+}
+
 describe("frontier", () => {
   test("the scan covers the package", () => {
     expect(sources.length).toBeGreaterThan(20);
@@ -46,14 +66,41 @@ describe("frontier", () => {
   });
 
   test("sources and docs do not mention managed-only products", () => {
-    const hits: string[] = [];
-    for (const path of [...sources, ...docs]) {
-      const text = readFileSync(path, "utf8");
-      for (const [label, pattern] of FORBIDDEN) {
-        if (pattern.test(text)) hits.push(`${relative(root, path)}: ${label}`);
-      }
-    }
+    const hits = [...sources, ...docs].flatMap((path) => frontierHits(relative(root, path), readFileSync(path, "utf8")));
     expect(hits).toEqual([]);
+  });
+
+  test("the hosted-only names are allowed in the upsell catalog only", () => {
+    // The exemption is in use: the catalog is scanned and names the products.
+    expect(sources.some((path) => relative(root, path) === UPSELL_CATALOG)).toBe(true);
+    const catalog = readFileSync(join(root, UPSELL_CATALOG), "utf8");
+    for (const [label, pattern] of FORBIDDEN) if (UPSELL_NAMES.has(label)) expect(pattern.test(catalog)).toBe(true);
+    expect(frontierHits(UPSELL_CATALOG, catalog)).toEqual([]);
+    // Each name anywhere else still fails, including next to the catalog and in the English messages.
+    const elsewhere = ["src/upsell/cloud-url.ts", "src/i18n/en.ts", "src/ui/upsell/LockedFeatureCard.tsx", "src/ui/shell/Shell.tsx", "README.md"];
+    for (const path of elsewhere) {
+      expect(frontierHits(path, "WhatsApp API")).toEqual([`${path}: WhatsApp`]);
+      expect(frontierHits(path, "whatsapp-api")).toEqual([`${path}: WhatsApp`]);
+      expect(frontierHits(path, "Knowledge")).toEqual([`${path}: Knowledge`]);
+      expect(frontierHits(path, "si-gateway")).toEqual([`${path}: SI Gateway`]);
+    }
+    // A look-alike path does not get the exemption.
+    expect(frontierHits("src/upsell/catalog.tsx", "SI Gateway")).toEqual(["src/upsell/catalog.tsx: SI Gateway"]);
+    expect(frontierHits(`./${UPSELL_CATALOG}`, "Knowledge")).toEqual([`./${UPSELL_CATALOG}: Knowledge`]);
+    // Every other forbidden term stays forbidden in the catalog.
+    for (const [label] of FORBIDDEN.filter(([label]) => !UPSELL_NAMES.has(label))) {
+      const sample = { AppearKit: "AppearKit", Stripe: "stripe", AppSumo: "AppSumo", billing: "billing", Prisma: "prisma", Prism: "prism", "Better Auth": "better-auth", "Next.js": "next/router" }[label];
+      expect(sample).toBeDefined();
+      expect(frontierHits(UPSELL_CATALOG, sample ?? "")).toEqual([`${UPSELL_CATALOG}: ${label}`]);
+    }
+  });
+
+  test("the upsell catalog imports nothing", () => {
+    const catalog = readFileSync(join(root, UPSELL_CATALOG), "utf8");
+    expect(catalog).not.toMatch(/^\s*import\b/m);
+    expect(catalog).not.toMatch(/\bimport\s*\(/);
+    expect(catalog).not.toMatch(/\brequire\s*\(/);
+    expect(catalog).not.toMatch(/\bexport\s[^;]*?\bfrom\s+["']/);
   });
 
   test("the open UI packages next to this one keep out the same private name", () => {

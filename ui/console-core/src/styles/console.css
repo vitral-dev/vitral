@@ -37,7 +37,8 @@
     flex-direction: row;
   }
 
-  .vc-sidebar-foot {
+  .vc-sidebar-foot,
+  .vc-sidebar-upsell {
     display: none;
   }
 }

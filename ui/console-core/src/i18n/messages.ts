@@ -9,6 +9,7 @@
 import type { SignInError } from "../client/session";
 import type { DataBrowserKeyScope } from "../client/keys";
 import type { METRICS_HISTOGRAM_KEYS } from "../client/metrics";
+import type { CloudFeatureCopyKey } from "../upsell/catalog";
 
 type MetricsHistogramKey = (typeof METRICS_HISTOGRAM_KEYS)[number];
 
@@ -525,6 +526,37 @@ export interface MetricsMessages {
   };
 }
 
+/**
+ * The "Vitral Cloud" section and the sidebar links to it, shown only when
+ * the host turns them on. Product names come from `src/upsell/catalog.ts`
+ * and are not translated; `{name}` below is one of them.
+ */
+export interface UpsellMessages {
+  /** Navigation label and page heading. */
+  title: string;
+  intro: string;
+  /** Badge on each product card. */
+  available: string;
+  /** Primary call to action (sign-up page). */
+  tryCloud: string;
+  /** Secondary link (plans page). */
+  seePlans: string;
+  /** Card link to a product's documentation. */
+  docs: string;
+  /** Accessible name of a card's docs link. `{name}` */
+  docsLabel: string;
+  /** Accessible name of a card's sign-up link. `{name}` */
+  tryCloudLabel: string;
+  /** Appended to the accessible name of every outbound link. */
+  newTab: string;
+  /** Accessible name of the sidebar links group. */
+  sidebarLabel: string;
+  /** Accessible name of the product list. */
+  listLabel: string;
+  /** One generic line per product, by its catalog `copy` key. */
+  features: Record<CloudFeatureCopyKey, string>;
+}
+
 export interface ConsoleMessages {
   common: CommonMessages;
   shell: ShellMessages;
@@ -533,4 +565,5 @@ export interface ConsoleMessages {
   env: EnvMessages;
   sqlReaders: SqlReadersMessages;
   metrics: MetricsMessages;
+  upsell: UpsellMessages;
 }

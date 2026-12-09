@@ -2,6 +2,16 @@ export { ConsoleApp } from "./ConsoleApp";
 export type { ConsoleAppProps } from "./ConsoleApp";
 export { Shell, DEFAULT_SHELL_LABELS, moduleTitle } from "./Shell";
 export type { ShellLabels, ShellProps } from "./Shell";
+export {
+  CLOUD_UPSELL_MODULE_ID,
+  CloudSidebarCta,
+  CloudUpsellPage,
+  cloudUpsellModule,
+  LockedFeatureCard,
+  SeePlansLink,
+  UpgradeToCloudLink,
+} from "../upsell";
+export type { LockedFeatureCardProps, UpgradeToCloudLinkProps } from "../upsell";
 export { LoginPage } from "./LoginPage";
 export type { LoginPageProps } from "./LoginPage";
 export { Logo } from "./Logo";

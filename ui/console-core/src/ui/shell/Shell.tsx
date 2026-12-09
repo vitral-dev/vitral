@@ -3,6 +3,8 @@ import { en } from "../../i18n/en";
 import { useConsoleMessages } from "../../i18n/context";
 import type { ConsoleMessages } from "../../i18n/messages";
 import type { ConsoleDefinition, ConsoleModule } from "../../registry";
+import { CloudSidebarCta } from "../upsell/CloudSidebarCta";
+import { CLOUD_UPSELL_MODULE_ID } from "../upsell/CloudUpsellPage";
 import { Logo } from "./Logo";
 import { navigate } from "./router";
 import { ThemeToggle } from "./ThemeToggle";
@@ -31,6 +33,13 @@ export interface ShellProps extends ShellLabels {
   console: ConsoleDefinition;
   active: ConsoleModule | null;
   onSignOut: () => void;
+  /**
+   * Show the "Try Vitral Cloud" and "See plans" links in the sidebar footer.
+   * Default `false`: only the self-host console turns it on (see
+   * `VITRAL_CONSOLE_CLOUD_UPSELL`), so a host that embeds the shell never
+   * shows them unless it asks to.
+   */
+  upsell?: boolean;
   /** The page. It renders its own heading; the top bar does not repeat it. */
   children: ReactNode;
 }
@@ -40,6 +49,7 @@ export function Shell({
   active,
   onSignOut,
   children,
+  upsell = false,
   editionLabel,
   identityLabel,
   identityTitle,
@@ -69,6 +79,7 @@ export function Shell({
             ))}
           </ul>
         </nav>
+        {upsell && <CloudSidebarCta />}
         <div className="vc-sidebar-foot">{editionLabel === undefined ? t.editionLabel : editionLabel}</div>
       </aside>
       <div className="vc-frame">
@@ -97,6 +108,7 @@ const SECTION_BY_MODULE_ID = {
   env: "env",
   "sql-readers": "sqlReaders",
   metrics: "metrics",
+  [CLOUD_UPSELL_MODULE_ID]: "upsell",
 } as const satisfies Record<string, keyof ConsoleMessages>;
 
 /**
