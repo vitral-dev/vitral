@@ -12,6 +12,9 @@ import {
   type DataBrowserKeyScope,
   type KeysClient,
 } from "../../../client/keys";
+import { en } from "../../../i18n/en";
+import { format, rich, SectionMessages, useConsoleMessages } from "../../../i18n/context";
+import type { ConsoleMessages, DeepPartial, KeysMessages } from "../../../i18n/messages";
 import type { ConsoleModule, ModuleRenderContext } from "../../../registry";
 import { useConsoleRuntime } from "../../shell/runtime";
 
@@ -29,6 +32,8 @@ export interface KeysPageOptions {
   client?: KeysClient;
   /** Replace the clipboard (tests, or a host without `navigator.clipboard`). */
   clipboard?: KeyClipboard;
+  /** Text for this page only, over the `keys` section of `ConsoleMessagesProvider`. */
+  messages?: DeepPartial<KeysMessages>;
 }
 
 export interface KeysPageProps extends KeysPageOptions {
@@ -108,18 +113,22 @@ interface DataBrowserDraft {
 const EMPTY_API_DRAFT: ApiDraft = { name: "", tenant: "" };
 const EMPTY_DATA_BROWSER_DRAFT: DataBrowserDraft = { name: "", scope: "" };
 
-const SCOPE_HINTS: Record<DataBrowserKeyScope, string> = {
-  "data:read": "reads documents in /admin/data/*.",
-  "data:write": "reads and writes documents in /admin/data/* (writes need VITRAL_DATA_BROWSER_WRITES on the engine).",
-  "auth:admin": "calls /admin/auth/* and sees the redacted auth tables; no document tables.",
-};
-
 /**
  * API keys (`vtk_`) and data-browser keys (`vak_`): two lists, a create
  * form for each, and revoke. The lists never carry a key text; a new key's
  * plaintext is shown once, in its own panel, and dropped when that panel goes.
  */
-export function KeysPage({ engineBase, fetch: transport, client, clipboard }: KeysPageProps) {
+export function KeysPage({ messages, ...props }: KeysPageProps) {
+  return (
+    <SectionMessages section="keys" messages={messages}>
+      <KeysView {...props} />
+    </SectionMessages>
+  );
+}
+
+function KeysView({ engineBase, fetch: transport, client, clipboard }: KeysPageProps) {
+  const t = useConsoleMessages();
+  const m = t.keys;
   const runtime = useConsoleRuntime();
   const keys = useMemo(
     () => client ?? createKeysClient({ base: engineBase, fetch: transport, onUnauthorized: () => runtime.onUnauthorized() }),
@@ -153,7 +162,7 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
     const name = apiDraft.name.trim();
     const tenant = apiDraft.tenant.trim();
     if (name === "") {
-      setApiDraftError("Enter a name for the key.");
+      setApiDraftError(m.nameRequired);
       return;
     }
     setApiDraftError(null);
@@ -162,9 +171,9 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
       async () => {
         const created = await keys.createApiKey(tenant === "" ? { name } : { name, tenant });
         setIssued({ family: "api", created });
-        return `Created the API key ${created.name}.`;
+        return format(m.api.created, { name: created.name });
       },
-      `The API key ${name} was not created.`,
+      format(m.api.notCreated, { name }),
       () => setApiReload((count) => count + 1),
     );
     if (ok) setApiDraft(EMPTY_API_DRAFT);
@@ -175,11 +184,11 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
     const name = dataBrowserDraft.name.trim();
     const scope = dataBrowserDraft.scope;
     if (name === "") {
-      setDataBrowserDraftError("Enter a name for the key.");
+      setDataBrowserDraftError(m.nameRequired);
       return;
     }
     if (scope === "") {
-      setDataBrowserDraftError("Choose a scope.");
+      setDataBrowserDraftError(m.dataBrowser.scopeRequired);
       return;
     }
     setDataBrowserDraftError(null);
@@ -188,9 +197,9 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
       async () => {
         const created = await keys.createDataBrowserKey({ name, scope });
         setIssued({ family: "data-browser", created });
-        return `Created the data-browser key ${created.name}.`;
+        return format(m.dataBrowser.created, { name: created.name });
       },
-      `The data-browser key ${name} was not created.`,
+      format(m.dataBrowser.notCreated, { name }),
       () => setDataBrowserReload((count) => count + 1),
     );
     if (ok) setDataBrowserDraft(EMPTY_DATA_BROWSER_DRAFT);
@@ -205,9 +214,9 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
     await apiWrites.run(
       async () => {
         await keys.revokeApiKey(row.id);
-        return `Revoked the API key ${row.name}. Calls with it fail from now on.`;
+        return format(m.api.revoked, { name: row.name });
       },
-      `The API key ${row.name} was not revoked.`,
+      format(m.api.notRevoked, { name: row.name }),
       () => setApiReload((count) => count + 1),
     );
   }
@@ -217,9 +226,9 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
     await dataBrowserWrites.run(
       async () => {
         await keys.revokeDataBrowserKey(row.id);
-        return `Revoked the data-browser key ${row.name}. Calls with it fail from now on.`;
+        return format(m.dataBrowser.revoked, { name: row.name });
       },
-      `The data-browser key ${row.name} was not revoked.`,
+      format(m.dataBrowser.notRevoked, { name: row.name }),
       () => setDataBrowserReload((count) => count + 1),
     );
   }
@@ -229,49 +238,41 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
   return (
     <div className="vc-page vc-page-keys">
       <header className="vc-keys-head">
-        <h1>Keys</h1>
-        <p className="vc-hint">
-          Two kinds of credentials for this deployment. They are not interchangeable: an API key (<code>vtk_</code>) calls{" "}
-          <code>/api/query</code> and <code>/api/mutation</code> from your server; a data-browser key (<code>vak_</code>) calls{" "}
-          <code>/admin/data/*</code> and, with <code>auth:admin</code>, <code>/admin/auth/*</code>. Only the admin token creates, lists,
-          or revokes them.
-        </p>
+        <h1>{m.title}</h1>
+        <p className="vc-hint">{rich(m.intro)}</p>
         <div className="vc-keys-toolbar">
           <button type="button" className="vc-button" disabled={loading} onClick={refresh}>
-            Refresh
+            {t.common.refresh}
           </button>
         </div>
       </header>
 
       <section className="vc-keys-section" aria-labelledby="vc-keys-api-title">
-        <h2 id="vc-keys-api-title">API keys</h2>
-        <p className="vc-hint">
-          Server keys (<code>vtk_</code>) for <code>POST /api/query</code> and <code>POST /api/mutation</code>. Keep them on your server;
-          never send one to a browser. A key scoped to a tenant only passes <code>ctx.auth.requireMember</code> in that tenant.
-        </p>
+        <h2 id="vc-keys-api-title">{m.api.heading}</h2>
+        <p className="vc-hint">{rich(m.api.intro)}</p>
 
-        <form className="vc-keys-form" aria-label="Create an API key" onSubmit={createApiKey}>
+        <form className="vc-keys-form" aria-label={m.api.formLabel} onSubmit={createApiKey}>
           <label className="vc-keys-field">
-            <span className="vc-label">Name</span>
+            <span className="vc-label">{m.name}</span>
             <input
               className="vc-input"
               name="name"
               autoComplete="off"
               spellCheck={false}
-              placeholder="backend"
+              placeholder={m.api.namePlaceholder}
               maxLength={KEY_NAME_MAX_LENGTH}
               value={apiDraft.name}
               onChange={(event) => setApiDraft((previous) => ({ ...previous, name: event.target.value }))}
             />
           </label>
           <label className="vc-keys-field">
-            <span className="vc-label">Tenant (optional)</span>
+            <span className="vc-label">{m.api.tenant}</span>
             <input
               className="vc-input"
               name="tenant"
               autoComplete="off"
               spellCheck={false}
-              placeholder="all tenants"
+              placeholder={m.api.tenantPlaceholder}
               maxLength={KEY_NAME_MAX_LENGTH}
               value={apiDraft.tenant}
               onChange={(event) => setApiDraft((previous) => ({ ...previous, tenant: event.target.value }))}
@@ -279,7 +280,7 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
           </label>
           <div className="vc-keys-actions">
             <button type="submit" className="vc-button vc-button-primary" disabled={apiWrites.pending}>
-              Create API key
+              {m.api.create}
             </button>
           </div>
           {apiDraftError && (
@@ -287,29 +288,34 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
               {apiDraftError}
             </p>
           )}
-          <p className="vc-hint vc-keys-form-hint">
-            Name and tenant: 1 to {KEY_NAME_MAX_LENGTH} letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>. Without a
-            tenant the key is project-wide.
-          </p>
+          <p className="vc-hint vc-keys-form-hint">{rich(m.api.formHint, { max: KEY_NAME_MAX_LENGTH })}</p>
         </form>
 
         {issued?.family === "api" && (
-          <OneTimeKeyPanel label="API key" created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
+          <OneTimeKeyPanel text={m.api} created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
         )}
 
-        <WriteStatus label="API keys" pending={apiWrites.pending} notice={apiWrites.notice} />
+        <WriteStatus label={m.api.statusLabel} pending={apiWrites.pending} notice={apiWrites.notice} />
 
         <KeyTable
-          label="API keys"
+          label={m.api.tableLabel}
           list={api}
-          loadError="The API keys could not be loaded."
-          empty="No API keys yet. Create one above, or run vitral keys create NAME."
-          headers={["Name", "Prefix", "Tenant", "Created (UTC)", "Last used (UTC)", "Status", "Actions"]}
+          loadError={m.api.loadFailed}
+          empty={m.api.empty}
+          headers={[
+            m.api.columns.name,
+            m.api.columns.prefix,
+            m.api.columns.tenant,
+            m.api.columns.created,
+            m.api.columns.lastUsed,
+            m.api.columns.status,
+            m.api.columns.actions,
+          ]}
           renderRow={(row) => (
             <KeyRow
               key={row.id}
               row={row}
-              family="API key"
+              confirmRevoke={m.api.confirmRevoke}
               pending={apiWrites.pending}
               confirming={apiWrites.confirming === row.id}
               onAskRevoke={() => apiWrites.setConfirming(row.id)}
@@ -318,12 +324,12 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
               cells={
                 <>
                   <td className="vc-keys-mono">
-                    {row.tenant ?? <span className="vc-keys-none">All tenants</span>}
+                    {row.tenant ?? <span className="vc-keys-none">{m.api.allTenants}</span>}
                   </td>
                   <td className="vc-keys-time">
                     <TimeText value={row.createdAt} />
                   </td>
-                  <td className="vc-keys-time">{row.lastUsedAt ? <TimeText value={row.lastUsedAt} /> : <span className="vc-keys-none">Never</span>}</td>
+                  <td className="vc-keys-time">{row.lastUsedAt ? <TimeText value={row.lastUsedAt} /> : <span className="vc-keys-none">{m.api.never}</span>}</td>
                 </>
               }
             />
@@ -332,36 +338,32 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
       </section>
 
       <section className="vc-keys-section" aria-labelledby="vc-keys-data-browser-title">
-        <h2 id="vc-keys-data-browser-title">Data-browser keys</h2>
-        <p className="vc-hint">
-          Keys (<code>vak_</code>) for <code>/admin/data/*</code>, and with <code>auth:admin</code> for <code>/admin/auth/*</code>. They
-          never pass <code>/api/query</code> or <code>/api/mutation</code>, nor other admin routes such as env vars, logs, or keys. One
-          scope per key.
-        </p>
+        <h2 id="vc-keys-data-browser-title">{m.dataBrowser.heading}</h2>
+        <p className="vc-hint">{rich(m.dataBrowser.intro)}</p>
 
-        <form className="vc-keys-form" aria-label="Create a data-browser key" onSubmit={createDataBrowserKey}>
+        <form className="vc-keys-form" aria-label={m.dataBrowser.formLabel} onSubmit={createDataBrowserKey}>
           <label className="vc-keys-field">
-            <span className="vc-label">Name</span>
+            <span className="vc-label">{m.name}</span>
             <input
               className="vc-input"
               name="name"
               autoComplete="off"
               spellCheck={false}
-              placeholder="browser-read"
+              placeholder={m.dataBrowser.namePlaceholder}
               maxLength={KEY_NAME_MAX_LENGTH}
               value={dataBrowserDraft.name}
               onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, name: event.target.value }))}
             />
           </label>
           <label className="vc-keys-field">
-            <span className="vc-label">Scope</span>
+            <span className="vc-label">{m.dataBrowser.scope}</span>
             <select
               className="vc-input"
               name="scope"
               value={dataBrowserDraft.scope}
               onChange={(event) => setDataBrowserDraft((previous) => ({ ...previous, scope: event.target.value as DataBrowserKeyScope | "" }))}
             >
-              <option value="">Choose a scope</option>
+              <option value="">{m.dataBrowser.chooseScope}</option>
               {DATA_BROWSER_KEY_SCOPES.map((scope) => (
                 <option key={scope} value={scope}>
                   {scope}
@@ -371,7 +373,7 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
           </label>
           <div className="vc-keys-actions">
             <button type="submit" className="vc-button vc-button-primary" disabled={dataBrowserWrites.pending}>
-              Create data-browser key
+              {m.dataBrowser.create}
             </button>
           </div>
           {dataBrowserDraftError && (
@@ -379,35 +381,42 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
               {dataBrowserDraftError}
             </p>
           )}
-          <dl className="vc-keys-scopes vc-keys-form-hint" aria-label="Scopes">
+          <dl className="vc-keys-scopes vc-keys-form-hint" aria-label={m.dataBrowser.scopesLabel}>
             {DATA_BROWSER_KEY_SCOPES.map((scope) => (
               <div key={scope}>
                 <dt>
                   <code>{scope}</code>
                 </dt>
-                <dd>{SCOPE_HINTS[scope]}</dd>
+                <dd>{m.dataBrowser.scopeHints[scope]}</dd>
               </div>
             ))}
           </dl>
         </form>
 
         {issued?.family === "data-browser" && (
-          <OneTimeKeyPanel label="data-browser key" created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
+          <OneTimeKeyPanel text={m.dataBrowser} created={issued.created} clipboard={copy} onDismiss={() => setIssued(null)} />
         )}
 
-        <WriteStatus label="data-browser keys" pending={dataBrowserWrites.pending} notice={dataBrowserWrites.notice} />
+        <WriteStatus label={m.dataBrowser.statusLabel} pending={dataBrowserWrites.pending} notice={dataBrowserWrites.notice} />
 
         <KeyTable
-          label="Data-browser keys"
+          label={m.dataBrowser.tableLabel}
           list={dataBrowser}
-          loadError="The data-browser keys could not be loaded."
-          empty="No data-browser keys yet. Create one above, or run vitral admin-keys create NAME --scope SCOPE."
-          headers={["Name", "Prefix", "Scope", "Created (UTC)", "Status", "Actions"]}
+          loadError={m.dataBrowser.loadFailed}
+          empty={m.dataBrowser.empty}
+          headers={[
+            m.dataBrowser.columns.name,
+            m.dataBrowser.columns.prefix,
+            m.dataBrowser.columns.scope,
+            m.dataBrowser.columns.created,
+            m.dataBrowser.columns.status,
+            m.dataBrowser.columns.actions,
+          ]}
           renderRow={(row) => (
             <KeyRow
               key={row.id}
               row={row}
-              family="data-browser key"
+              confirmRevoke={m.dataBrowser.confirmRevoke}
               pending={dataBrowserWrites.pending}
               confirming={dataBrowserWrites.confirming === row.id}
               onAskRevoke={() => dataBrowserWrites.setConfirming(row.id)}
@@ -436,16 +445,18 @@ export function KeysPage({ engineBase, fetch: transport, client, clipboard }: Ke
 }
 
 function OneTimeKeyPanel({
-  label,
+  text,
   created,
   clipboard,
   onDismiss,
 }: {
-  label: string;
+  text: { issuedRegion: string; issuedTitle: string; secretLabel: string };
   created: CreatedApiKey | CreatedDataBrowserKey;
   clipboard: KeyClipboard | null;
   onDismiss: () => void;
 }) {
+  const t = useConsoleMessages();
+  const m = t.keys;
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
@@ -462,25 +473,23 @@ function OneTimeKeyPanel({
   }
 
   return (
-    <div className="vc-keys-issued" role="region" aria-label={`New ${label}`}>
-      <p className="vc-keys-issued-title">
-        New {label} <span className="vc-keys-mono">{created.name}</span>
-      </p>
+    <div className="vc-keys-issued" role="region" aria-label={text.issuedRegion}>
+      <p className="vc-keys-issued-title">{rich(text.issuedTitle, { name: <span className="vc-keys-mono">{created.name}</span> })}</p>
       <p className="vc-keys-issued-warning" role="note">
-        Copy this key now. It will not be shown again: the engine keeps only its hash. If you lose it, revoke it and create another.
+        {m.issuedWarning}
       </p>
-      <pre className="vc-keys-secret" aria-label={`The ${label} ${created.name}`}>
+      <pre className="vc-keys-secret" aria-label={format(text.secretLabel, { name: created.name })}>
         {created.key}
       </pre>
       <div className="vc-keys-issued-actions">
         <button type="button" className="vc-button vc-button-primary" onClick={() => void copy()}>
-          Copy key
+          {m.copyKey}
         </button>
         <button type="button" className="vc-button" onClick={onDismiss}>
-          Dismiss
+          {t.common.dismiss}
         </button>
         <span className="vc-keys-status" role="status" aria-live="polite">
-          {copied === "copied" ? "Copied to the clipboard." : copied === "failed" ? "Could not copy. Select the key and copy it by hand." : ""}
+          {copied === "copied" ? t.common.copied : copied === "failed" ? m.copyFailed : ""}
         </span>
       </div>
     </div>
@@ -488,10 +497,11 @@ function OneTimeKeyPanel({
 }
 
 function WriteStatus({ label, pending, notice }: { label: string; pending: boolean; notice: Notice | null }) {
+  const t = useConsoleMessages();
   return (
     <>
-      <p className="vc-keys-status" role="status" aria-label={`Status of ${label}`} aria-live="polite">
-        {notice?.kind === "ok" ? notice.text : pending ? "Working…" : ""}
+      <p className="vc-keys-status" role="status" aria-label={label} aria-live="polite">
+        {notice?.kind === "ok" ? notice.text : pending ? t.common.working : ""}
       </p>
       {notice?.kind === "error" && <ErrorNotice title={notice.title} error={notice.error} />}
     </>
@@ -513,8 +523,9 @@ function KeyTable<Row extends { id: string }>({
   headers: string[];
   renderRow: (row: Row) => ReactNode;
 }) {
+  const t = useConsoleMessages();
   if (list.error !== null) return <ErrorNotice title={loadError} error={list.error} />;
-  if (list.loading && list.rows.length === 0) return <p className="vc-keys-empty">Loading…</p>;
+  if (list.loading && list.rows.length === 0) return <p className="vc-keys-empty">{t.common.loading}</p>;
   if (list.rows.length === 0) return <p className="vc-keys-empty">{empty}</p>;
   return (
     <div className="vc-keys-table-wrap">
@@ -536,7 +547,8 @@ function KeyTable<Row extends { id: string }>({
 
 interface KeyRowProps {
   row: { id: string; name: string; prefix: string; revokedAt: string | null };
-  family: string;
+  /** The question shown before a revoke. */
+  confirmRevoke: string;
   /** The cells between Prefix and Status. */
   cells: ReactNode;
   pending: boolean;
@@ -546,7 +558,9 @@ interface KeyRowProps {
   onRevoke: () => void;
 }
 
-function KeyRow({ row, family, cells, pending, confirming, onAskRevoke, onCancelRevoke, onRevoke }: KeyRowProps) {
+function KeyRow({ row, confirmRevoke, cells, pending, confirming, onAskRevoke, onCancelRevoke, onRevoke }: KeyRowProps) {
+  const t = useConsoleMessages();
+  const m = t.keys;
   const revoked = row.revokedAt !== null;
   return (
     <tr className={revoked ? "vc-keys-row vc-keys-row-revoked" : "vc-keys-row"} data-key-id={row.id} data-revoked={revoked ? "true" : "false"}>
@@ -555,27 +569,25 @@ function KeyRow({ row, family, cells, pending, confirming, onAskRevoke, onCancel
       {cells}
       <td>
         {revoked && row.revokedAt ? (
-          <span className="vc-keys-badge vc-keys-badge-revoked">
-            Revoked <TimeText value={row.revokedAt} />
-          </span>
+          <span className="vc-keys-badge vc-keys-badge-revoked">{rich(m.revokedAt, { time: <TimeText value={row.revokedAt} /> })}</span>
         ) : (
-          <span className="vc-keys-badge vc-keys-badge-active">Active</span>
+          <span className="vc-keys-badge vc-keys-badge-active">{t.common.active}</span>
         )}
       </td>
       <td className="vc-keys-row-actions">
         {revoked ? null : confirming ? (
-          <div className="vc-keys-confirm" role="group" aria-label={`Confirm revoking ${row.name}`}>
-            <span>Revoke this {family}? Calls with it fail from now on. This cannot be undone.</span>
+          <div className="vc-keys-confirm" role="group" aria-label={format(m.confirmLabel, { name: row.name })}>
+            <span>{confirmRevoke}</span>
             <button type="button" className="vc-button vc-keys-danger" disabled={pending} onClick={onRevoke}>
-              Revoke
+              {t.common.revoke}
             </button>
             <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRevoke}>
-              Cancel
+              {t.common.cancel}
             </button>
           </div>
         ) : (
-          <button type="button" className="vc-button" aria-label={`Revoke ${row.name}`} disabled={pending} onClick={onAskRevoke}>
-            Revoke
+          <button type="button" className="vc-button" aria-label={format(m.revokeLabel, { name: row.name })} disabled={pending} onClick={onAskRevoke}>
+            {t.common.revoke}
           </button>
         )}
       </td>
@@ -598,7 +610,7 @@ function displayTime(ts: string): string {
 }
 
 function ErrorNotice({ title, error }: { title: string; error: unknown }) {
-  const described = describeError(error);
+  const described = describeError(useConsoleMessages(), error);
   return (
     <div className="vc-keys-error" role="alert">
       <p className="vc-keys-error-title">{title}</p>
@@ -608,30 +620,31 @@ function ErrorNotice({ title, error }: { title: string; error: unknown }) {
   );
 }
 
-/** A short English reason, plus the engine's text exactly as it returned it. */
-function describeError(error: unknown): { title: string; detail: string | null } {
-  if (!(error instanceof KeysRequestError)) return { title: "Something went wrong.", detail: null };
+/** A short reason from the catalog, plus the engine's text exactly as it returned it. */
+function describeError(t: ConsoleMessages, error: unknown): { title: string; detail: string | null } {
+  const m = t.common.errors;
+  if (!(error instanceof KeysRequestError)) return { title: m.unknown, detail: null };
   switch (error.kind) {
     case "invalid_reference":
-      return { title: "That is not a key name or id.", detail: null };
+      return { title: t.keys.invalidReference, detail: null };
     case "network":
-      return { title: "The console server did not answer. Check that it is running and try again.", detail: null };
+      return { title: m.network, detail: null };
     case "unauthorized":
-      return { title: "Your session ended. Sign in again.", detail: null };
+      return { title: m.unauthorized, detail: null };
     case "bad_request":
-      return { title: "The engine rejected the request.", detail: error.detail };
+      return { title: m.badRequest, detail: error.detail };
     case "not_found":
-      return { title: "The engine did not find it.", detail: error.detail };
+      return { title: m.notFound, detail: error.detail };
     case "conflict":
-      return { title: "The engine refused it because of a conflict.", detail: error.detail };
+      return { title: m.conflict, detail: error.detail };
     case "too_large":
-      return { title: "The request was too large.", detail: error.detail };
+      return { title: m.tooLarge, detail: error.detail };
     case "unreachable":
-      return { title: "The console cannot reach the engine.", detail: error.detail };
+      return { title: m.unreachable, detail: error.detail };
     case "malformed":
-      return { title: "The engine sent a response the console does not understand.", detail: null };
+      return { title: m.malformed, detail: null };
     case "engine":
-      return { title: `The engine answered HTTP ${error.status ?? "error"}.`, detail: error.detail };
+      return { title: format(m.engineStatus, { status: error.status ?? m.statusUnknown }), detail: error.detail };
   }
 }
 
@@ -644,7 +657,7 @@ function defaultClipboard(): KeyClipboard | null {
 export function keysModule(options: KeysPageOptions = {}): ConsoleModule {
   return {
     id: "keys",
-    title: "Keys",
+    title: options.messages?.title ?? en.keys.title,
     path: "/keys",
     render: (context) => <KeysPage context={context} {...options} />,
   };

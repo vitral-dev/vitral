@@ -17,6 +17,9 @@ import {
   type SqlReaderList,
   type SqlReadersClient,
 } from "../../../client/sql-readers";
+import { en } from "../../../i18n/en";
+import { format, rich, SectionMessages, useConsoleMessages } from "../../../i18n/context";
+import type { ConsoleMessages, DeepPartial, SqlReadersMessages } from "../../../i18n/messages";
 import type { ConsoleModule, ModuleRenderContext } from "../../../registry";
 import { useConsoleRuntime } from "../../shell/runtime";
 
@@ -34,6 +37,8 @@ export interface SqlReadersPageOptions {
   client?: SqlReadersClient;
   /** Replace the clipboard (tests, or a host without `navigator.clipboard`). */
   clipboard?: SqlReaderClipboard;
+  /** Text for this page only, over the `sqlReaders` section of `ConsoleMessagesProvider`. */
+  messages?: DeepPartial<SqlReadersMessages>;
 }
 
 export interface SqlReadersPageProps extends SqlReadersPageOptions {
@@ -92,7 +97,17 @@ function useReaderList(client: SqlReadersClient, reload: number): ListState {
  * never carries a password; a new reader's password is shown once, in its
  * own panel, and dropped when that panel goes.
  */
-export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard }: SqlReadersPageProps) {
+export function SqlReadersPage({ messages, ...props }: SqlReadersPageProps) {
+  return (
+    <SectionMessages section="sqlReaders" messages={messages}>
+      <SqlReadersView {...props} />
+    </SectionMessages>
+  );
+}
+
+function SqlReadersView({ engineBase, fetch: transport, client, clipboard }: SqlReadersPageProps) {
+  const t = useConsoleMessages();
+  const m = t.sqlReaders;
   const runtime = useConsoleRuntime();
   const readers = useMemo(
     () => client ?? createSqlReadersClient({ base: engineBase, fetch: transport, onUnauthorized: () => runtime.onUnauthorized() }),
@@ -144,7 +159,7 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
   async function create(event: FormEvent) {
     event.preventDefault();
     const name = draft.name.trim();
-    const problem = draftProblem(name, draft);
+    const problem = draftProblem(m, name, draft);
     if (problem) {
       setDraftError(problem);
       return;
@@ -157,8 +172,8 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
     const ok = await run(async () => {
       const created = await readers.create({ name, tenants, allowedIps, connections });
       setIssued(created);
-      return `Created the SQL reader ${created.role}.`;
-    }, `The SQL reader ${name} was not created.`);
+      return format(m.created, { role: created.role });
+    }, format(m.notCreated, { name }));
     if (ok) setDraft(EMPTY_DRAFT);
   }
 
@@ -167,13 +182,13 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
     if (!editor || editor.role !== row.role) return;
     const allowedIps = splitList(editor.text);
     if (allowedIps.length > SQL_READER_MAX_ALLOWED_IPS) {
-      setEditor({ ...editor, error: `At most ${SQL_READER_MAX_ALLOWED_IPS} networks per reader.` });
+      setEditor({ ...editor, error: format(m.problems.tooManyIps, { max: SQL_READER_MAX_ALLOWED_IPS }) });
       return;
     }
     const ok = await run(async () => {
       await readers.setAllowedIps(sqlReaderReference(row.role, roles), allowedIps);
-      return allowedIps.length === 0 ? `Cleared the allowed IPs of ${row.role}.` : `Saved the allowed IPs of ${row.role}.`;
-    }, `The allowed IPs of ${row.role} were not saved.`);
+      return format(allowedIps.length === 0 ? m.ipsCleared : m.ipsSaved, { role: row.role });
+    }, format(m.ipsNotSaved, { role: row.role }));
     if (ok) setEditor(null);
   }
 
@@ -182,22 +197,18 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
     if (editor?.role === row.role) setEditor(null);
     await run(async () => {
       await readers.revoke(sqlReaderReference(row.role, roles));
-      return `Revoked the SQL reader ${row.role}. Its role is dropped and its sessions are closed.`;
-    }, `The SQL reader ${row.role} was not revoked.`);
+      return format(m.revoked, { role: row.role });
+    }, format(m.notRevoked, { role: row.role }));
   }
 
   return (
     <div className="vc-page vc-page-sql-readers">
       <header className="vc-keys-head">
-        <h1>SQL readers</h1>
-        <p className="vc-hint">
-          Read-only Postgres logins for reporting tools such as Metabase or Looker. A reader sees the <code>vitral_read</code> views of
-          this deployment and cannot write: writes still go through mutations. The password is shown only once, when the reader is
-          created. Only the admin token creates, changes, or revokes readers.
-        </p>
+        <h1>{m.title}</h1>
+        <p className="vc-hint">{rich(m.intro)}</p>
         <div className="vc-keys-toolbar">
           <button type="button" className="vc-button" disabled={list.loading} onClick={refresh}>
-            Refresh
+            {t.common.refresh}
           </button>
         </div>
       </header>
@@ -205,24 +216,24 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
       {list.data?.hardening && list.data.hardening.status !== "ok" && <HardeningWarning hardening={list.data.hardening} />}
 
       <section className="vc-keys-section" aria-labelledby="vc-sql-create-title">
-        <h2 id="vc-sql-create-title">Create a reader</h2>
+        <h2 id="vc-sql-create-title">{m.create.heading}</h2>
         {/* noValidate: the page checks the fields itself and says what is wrong in its own words. */}
-        <form className="vc-keys-form" aria-label="Create a SQL reader" noValidate onSubmit={create}>
+        <form className="vc-keys-form" aria-label={m.create.formLabel} noValidate onSubmit={create}>
           <label className="vc-keys-field">
-            <span className="vc-label">Name</span>
+            <span className="vc-label">{m.create.name}</span>
             <input
               className="vc-input"
               name="name"
               autoComplete="off"
               spellCheck={false}
-              placeholder="metabase"
+              placeholder={m.create.namePlaceholder}
               maxLength={SQL_READER_NAME_MAX_LENGTH}
               value={draft.name}
               onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
             />
           </label>
           <label className="vc-keys-field vc-sql-connections">
-            <span className="vc-label">Connections</span>
+            <span className="vc-label">{m.create.connections}</span>
             <input
               className="vc-input"
               name="connections"
@@ -236,32 +247,32 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
             />
           </label>
           <label className="vc-keys-field vc-sql-list-field">
-            <span className="vc-label">Tenants (optional)</span>
+            <span className="vc-label">{m.create.tenants}</span>
             <textarea
               className="vc-input vc-sql-textarea"
               name="tenants"
               rows={2}
               spellCheck={false}
-              placeholder="All tenants. One per line."
+              placeholder={m.create.tenantsPlaceholder}
               value={draft.tenants}
               onChange={(event) => setDraft((previous) => ({ ...previous, tenants: event.target.value }))}
             />
           </label>
           <label className="vc-keys-field vc-sql-list-field">
-            <span className="vc-label">Allowed IPs (optional)</span>
+            <span className="vc-label">{m.create.allowedIps}</span>
             <textarea
               className="vc-input vc-sql-textarea"
               name="allowedIps"
               rows={2}
               spellCheck={false}
-              placeholder="203.0.113.0/24, 198.51.100.7"
+              placeholder={m.create.allowedIpsPlaceholder}
               value={draft.allowedIps}
               onChange={(event) => setDraft((previous) => ({ ...previous, allowedIps: event.target.value }))}
             />
           </label>
           <div className="vc-keys-actions">
             <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
-              Create reader
+              {m.create.submit}
             </button>
           </div>
           {draftError && (
@@ -270,11 +281,11 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
             </p>
           )}
           <p className="vc-hint vc-keys-form-hint">
-            Name: 1 to {SQL_READER_NAME_MAX_LENGTH} lowercase letters, digits, or <code>_</code>, starting with a letter; the Postgres
-            user is <code>&lt;database&gt;_&lt;name&gt;</code>. Without tenants the reader sees every tenant, including the{" "}
-            <code>members</code> table. Connections: 1 to {SQL_READER_MAX_CONNECTIONS} at once. Allowed IPs: up to{" "}
-            {SQL_READER_MAX_ALLOWED_IPS} networks (<code>1.2.3.4</code> counts as <code>/32</code>). To change the password or the tenants,
-            revoke the reader and create it again.
+            {rich(m.create.hint, {
+              maxName: SQL_READER_NAME_MAX_LENGTH,
+              maxConnections: SQL_READER_MAX_CONNECTIONS,
+              maxIps: SQL_READER_MAX_ALLOWED_IPS,
+            })}
           </p>
         </form>
 
@@ -282,15 +293,11 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
       </section>
 
       <section className="vc-keys-section" aria-labelledby="vc-sql-list-title">
-        <h2 id="vc-sql-list-title">Readers</h2>
-        <p className="vc-hint">
-          The engine stores the allowed IPs of each reader. If you use <code>vitral sql-door</code>, it only admits a reader from the
-          networks in its list, and an empty list admits none. On a self-hosted install, a direct connection to Postgres is decided by{" "}
-          <code>pg_hba.conf</code>, not by this list. Changing the list does not change the password.
-        </p>
+        <h2 id="vc-sql-list-title">{m.list.heading}</h2>
+        <p className="vc-hint">{rich(m.list.hint)}</p>
 
-        <p className="vc-keys-status" role="status" aria-label="Status of SQL readers" aria-live="polite">
-          {notice?.kind === "ok" ? notice.text : pending ? "Working…" : ""}
+        <p className="vc-keys-status" role="status" aria-label={m.list.statusLabel} aria-live="polite">
+          {notice?.kind === "ok" ? notice.text : pending ? t.common.working : ""}
         </p>
         {notice?.kind === "error" && <ErrorNotice title={notice.title} error={notice.error} />}
 
@@ -314,36 +321,33 @@ export function SqlReadersPage({ engineBase, fetch: transport, client, clipboard
 }
 
 /** A reason to refuse the create form before any request, or `null`. The engine checks everything again. */
-function draftProblem(name: string, draft: Draft): string | null {
-  if (name === "") return "Enter a name for the reader.";
-  if (name === SQL_READER_RESERVED_NAME) return `${SQL_READER_RESERVED_NAME} is reserved for the data browser. Choose another name.`;
+function draftProblem(m: SqlReadersMessages, name: string, draft: Draft): string | null {
+  const p = m.problems;
+  if (name === "") return p.nameRequired;
+  if (name === SQL_READER_RESERVED_NAME) return format(p.nameReserved, { name: SQL_READER_RESERVED_NAME });
   if (!SQL_READER_NAME_PATTERN.test(name)) {
-    return `Use 1 to ${SQL_READER_NAME_MAX_LENGTH} lowercase letters, digits, or _, starting with a letter.`;
+    return format(p.nameInvalid, { max: SQL_READER_NAME_MAX_LENGTH });
   }
   const connections = draft.connections.trim();
   if (!/^\d+$/.test(connections) || Number(connections) < 1 || Number(connections) > SQL_READER_MAX_CONNECTIONS) {
-    return `Connections must be a whole number from 1 to ${SQL_READER_MAX_CONNECTIONS}.`;
+    return format(p.connections, { max: SQL_READER_MAX_CONNECTIONS });
   }
   if (splitList(draft.allowedIps).length > SQL_READER_MAX_ALLOWED_IPS) {
-    return `At most ${SQL_READER_MAX_ALLOWED_IPS} networks per reader.`;
+    return format(p.tooManyIps, { max: SQL_READER_MAX_ALLOWED_IPS });
   }
   return null;
 }
 
 function HardeningWarning({ hardening }: { hardening: SqlHardening }) {
+  const m = useConsoleMessages().sqlReaders.hardening;
   return (
-    <div className="vc-sql-hardening" role="note" aria-label="Database hardening">
-      <p className="vc-sql-hardening-title">This database is not hardened yet (status: {hardening.status}).</p>
-      <p>
-        Creating a reader can fail with a conflict (409) until a Postgres superuser runs{" "}
-        <code>vitral sql harden --print | psql -v ON_ERROR_STOP=1 -d "$DATABASE"</code> on this database. When the engine's role is not
-        a superuser, the superuser must also run it on <code>template1</code>. <code>vitral sql harden --check</code> tells you when it
-        is done. Existing readers stay up. See <code>docs/operations/sql-read.md</code>.
-      </p>
+    <div className="vc-sql-hardening" role="note" aria-label={m.label}>
+      <p className="vc-sql-hardening-title">{rich(m.title, { status: hardening.status })}</p>
+      <p>{rich(m.body)}</p>
       {hardening.missing.length > 0 && (
         <>
-          <p>Still missing:</p>
-          <ul className="vc-sql-missing" aria-label="Missing hardening steps">
+          <p>{m.stillMissing}</p>
+          <ul className="vc-sql-missing" aria-label={m.missingLabel}>
             {hardening.missing.map((item) => (
               <li key={item}>
                 <code>{item}</code>
@@ -365,6 +369,9 @@ function IssuedPanel({
   clipboard: SqlReaderClipboard | null;
   onDismiss: () => void;
 }) {
+  const t = useConsoleMessages();
+  const m = t.sqlReaders.issued;
+  const none = t.sqlReaders.none;
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
@@ -381,56 +388,50 @@ function IssuedPanel({
   }
 
   return (
-    <div className="vc-keys-issued" role="region" aria-label="New SQL reader">
-      <p className="vc-keys-issued-title">
-        New SQL reader <span className="vc-keys-mono">{created.role}</span>
-      </p>
+    <div className="vc-keys-issued" role="region" aria-label={m.region}>
+      <p className="vc-keys-issued-title">{rich(m.title, { role: <span className="vc-keys-mono">{created.role}</span> })}</p>
       <p className="vc-keys-issued-warning" role="note">
-        Copy the password now. It will not be shown again: the engine does not store it. If you lose it, revoke the reader and create
-        another.
+        {m.warning}
       </p>
-      <dl className="vc-sql-details" aria-label="Connection details">
+      <dl className="vc-sql-details" aria-label={m.detailsLabel}>
         <div>
-          <dt>User</dt>
+          <dt>{m.user}</dt>
           <dd className="vc-keys-mono">{created.role}</dd>
         </div>
         <div>
-          <dt>Database</dt>
+          <dt>{m.database}</dt>
           <dd className="vc-keys-mono">{created.database}</dd>
         </div>
         <div>
-          <dt>Schema</dt>
+          <dt>{m.schema}</dt>
           <dd className="vc-keys-mono">{created.schema}</dd>
         </div>
         <div>
-          <dt>Password</dt>
+          <dt>{m.password}</dt>
           <dd>
-            <pre className="vc-keys-secret" aria-label={`The password of ${created.role}`}>
+            <pre className="vc-keys-secret" aria-label={format(m.passwordLabel, { role: created.role })}>
               {created.password}
             </pre>
           </dd>
         </div>
         <div>
-          <dt>Tenants</dt>
-          <dd>{created.tenants === null ? "All tenants" : created.tenants.join(", ")}</dd>
+          <dt>{m.tenants}</dt>
+          <dd>{created.tenants === null ? t.sqlReaders.allTenants : created.tenants.join(", ")}</dd>
         </div>
         <div>
-          <dt>Allowed IPs</dt>
-          <dd>{created.allowedIps.length === 0 ? "None" : created.allowedIps.join(", ")}</dd>
+          <dt>{m.allowedIps}</dt>
+          <dd>{created.allowedIps.length === 0 ? none : created.allowedIps.join(", ")}</dd>
         </div>
         <div>
-          <dt>Connections</dt>
+          <dt>{m.connections}</dt>
           <dd>{created.connections}</dd>
         </div>
       </dl>
-      <p className="vc-hint">
-        Host and port are those of your Postgres server; the engine does not return them. The user already has the schema as its{" "}
-        <code>search_path</code>.
-      </p>
+      <p className="vc-hint">{rich(m.hostHint)}</p>
       {created.skipped.length > 0 && (
         <div className="vc-sql-skipped">
-          <p className="vc-hint">Not exposed as views (as the engine reported):</p>
-          <ul aria-label="Skipped tables and fields">
+          <p className="vc-hint">{m.skipped}</p>
+          <ul aria-label={m.skippedLabel}>
             {created.skipped.map((item) => (
               <li key={item}>{item}</li>
             ))}
@@ -439,13 +440,13 @@ function IssuedPanel({
       )}
       <div className="vc-keys-issued-actions">
         <button type="button" className="vc-button vc-button-primary" onClick={() => void copy()}>
-          Copy password
+          {m.copyPassword}
         </button>
         <button type="button" className="vc-button" onClick={onDismiss}>
-          Dismiss
+          {t.common.dismiss}
         </button>
         <span className="vc-keys-status" role="status" aria-live="polite">
-          {copied === "copied" ? "Copied to the clipboard." : copied === "failed" ? "Could not copy. Select the password and copy it by hand." : ""}
+          {copied === "copied" ? t.common.copied : copied === "failed" ? m.copyFailed : ""}
         </span>
       </div>
     </div>
@@ -469,15 +470,17 @@ interface ReaderTableProps {
 
 function ReaderTable(props: ReaderTableProps) {
   const { list, rows } = props;
-  if (list.error !== null) return <ErrorNotice title="The SQL readers could not be loaded." error={list.error} />;
-  if (list.loading && list.data === null) return <p className="vc-keys-empty">Loading…</p>;
-  if (rows.length === 0) return <p className="vc-keys-empty">No SQL readers yet. Create one above, or run vitral sql readers create NAME.</p>;
+  const t = useConsoleMessages();
+  const m = t.sqlReaders.list;
+  if (list.error !== null) return <ErrorNotice title={m.loadFailed} error={list.error} />;
+  if (list.loading && list.data === null) return <p className="vc-keys-empty">{t.common.loading}</p>;
+  if (rows.length === 0) return <p className="vc-keys-empty">{m.empty}</p>;
   return (
     <div className="vc-keys-table-wrap">
-      <table className="vc-keys-table" aria-label="SQL readers">
+      <table className="vc-keys-table" aria-label={m.tableLabel}>
         <thead>
           <tr>
-            {["Role", "Tenants", "Allowed IPs", "Created (UTC)", "Status", "Actions"].map((header) => (
+            {[m.columns.role, m.columns.tenants, m.columns.allowedIps, m.columns.created, m.columns.status, m.columns.actions].map((header) => (
               <th key={header} scope="col">
                 {header}
               </th>
@@ -507,24 +510,26 @@ function ReaderRow({
   onCancelEdit,
   onSaveIps,
 }: ReaderTableProps & { row: SqlReaderEntry }) {
+  const t = useConsoleMessages();
+  const m = t.sqlReaders;
   const editing = editor?.role === row.role ? editor : null;
   return (
     <tr className="vc-keys-row" data-role={row.role}>
       <td className="vc-keys-mono vc-keys-name">{row.role}</td>
       <td>
         {row.tenants === null ? (
-          <span className="vc-keys-none">All tenants</span>
+          <span className="vc-keys-none">{m.allTenants}</span>
         ) : row.tenants.length === 0 ? (
-          <span className="vc-keys-none">None</span>
+          <span className="vc-keys-none">{m.none}</span>
         ) : (
           <Chips items={row.tenants} />
         )}
       </td>
       <td>
         {editing ? (
-          <form className="vc-sql-ip-editor" aria-label={`Allowed IPs of ${row.role}`} onSubmit={(event) => onSaveIps(event, row)}>
+          <form className="vc-sql-ip-editor" aria-label={format(m.ipEditor.label, { role: row.role })} onSubmit={(event) => onSaveIps(event, row)}>
             <label>
-              <span className="vc-label">Allowed IPs</span>
+              <span className="vc-label">{m.ipEditor.field}</span>
               <textarea
                 className="vc-input vc-sql-textarea"
                 rows={3}
@@ -533,7 +538,7 @@ function ReaderRow({
                 onChange={(event) => onEditText(event.target.value)}
               />
             </label>
-            <span className="vc-hint">One per line, or separated by commas. An empty list saves no networks, and <code>vitral sql-door</code> then admits this reader from none.</span>
+            <span className="vc-hint">{rich(m.ipEditor.hint)}</span>
             {editing.error && (
               <span className="vc-error" role="alert">
                 {editing.error}
@@ -541,15 +546,15 @@ function ReaderRow({
             )}
             <div className="vc-sql-ip-actions">
               <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
-                Save
+                {m.ipEditor.save}
               </button>
               <button type="button" className="vc-button vc-button-ghost" onClick={onCancelEdit}>
-                Cancel
+                {t.common.cancel}
               </button>
             </div>
           </form>
         ) : row.allowedIps.length === 0 ? (
-          <span className="vc-keys-none">None</span>
+          <span className="vc-keys-none">{m.none}</span>
         ) : (
           <Chips items={row.allowedIps} />
         )}
@@ -562,24 +567,24 @@ function ReaderRow({
       </td>
       <td className="vc-keys-row-actions">
         {confirming === row.role ? (
-          <div className="vc-keys-confirm" role="group" aria-label={`Confirm revoking ${row.role}`}>
-            <span>Revoke this reader? Its role is dropped and its sessions are closed. This cannot be undone.</span>
+          <div className="vc-keys-confirm" role="group" aria-label={format(m.confirmLabel, { role: row.role })}>
+            <span>{m.confirmRevoke}</span>
             <button type="button" className="vc-button vc-keys-danger" disabled={pending} onClick={() => onRevoke(row)}>
-              Revoke
+              {t.common.revoke}
             </button>
             <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRevoke}>
-              Cancel
+              {t.common.cancel}
             </button>
           </div>
         ) : (
           <div className="vc-sql-row-actions">
             {!editing && (
-              <button type="button" className="vc-button" aria-label={`Edit allowed IPs of ${row.role}`} disabled={pending} onClick={() => onEdit(row)}>
-                Edit IPs
+              <button type="button" className="vc-button" aria-label={format(m.ipEditor.editLabel, { role: row.role })} disabled={pending} onClick={() => onEdit(row)}>
+                {m.ipEditor.edit}
               </button>
             )}
-            <button type="button" className="vc-button" aria-label={`Revoke ${row.role}`} disabled={pending} onClick={() => onAskRevoke(row.role)}>
-              Revoke
+            <button type="button" className="vc-button" aria-label={format(m.revokeLabel, { role: row.role })} disabled={pending} onClick={() => onAskRevoke(row.role)}>
+              {t.common.revoke}
             </button>
           </div>
         )}
@@ -589,21 +594,23 @@ function ReaderRow({
 }
 
 function ReaderStatus({ row }: { row: SqlReaderEntry }) {
+  const t = useConsoleMessages();
+  const m = t.sqlReaders.status;
   if (!row.roleExists) {
     return (
-      <span className="vc-keys-badge vc-keys-badge-revoked" title="The role is not on this Postgres server (for example after a restore elsewhere). Revoke it and create it again.">
-        Role missing
+      <span className="vc-keys-badge vc-keys-badge-revoked" title={m.roleMissingTitle}>
+        {m.roleMissing}
       </span>
     );
   }
   if (row.login === false) {
     return (
-      <span className="vc-keys-badge vc-keys-badge-revoked" title="The role cannot log in (the engine disables a reader that took an advisory lock). Revoke it and create another.">
-        Login disabled
+      <span className="vc-keys-badge vc-keys-badge-revoked" title={m.loginDisabledTitle}>
+        {m.loginDisabled}
       </span>
     );
   }
-  return <span className="vc-keys-badge vc-keys-badge-active">Active</span>;
+  return <span className="vc-keys-badge vc-keys-badge-active">{t.common.active}</span>;
 }
 
 function Chips({ items }: { items: string[] }) {
@@ -633,7 +640,7 @@ function displayTime(ts: string): string {
 }
 
 function ErrorNotice({ title, error }: { title: string; error: unknown }) {
-  const described = describeError(error);
+  const described = describeError(useConsoleMessages(), error);
   return (
     <div className="vc-keys-error" role="alert">
       <p className="vc-keys-error-title">{title}</p>
@@ -643,30 +650,31 @@ function ErrorNotice({ title, error }: { title: string; error: unknown }) {
   );
 }
 
-/** A short English reason, plus the engine's text exactly as it returned it. */
-function describeError(error: unknown): { title: string; detail: string | null } {
-  if (!(error instanceof SqlReadersRequestError)) return { title: "Something went wrong.", detail: null };
+/** A short reason from the catalog, plus the engine's text exactly as it returned it. */
+function describeError(t: ConsoleMessages, error: unknown): { title: string; detail: string | null } {
+  const m = t.common.errors;
+  if (!(error instanceof SqlReadersRequestError)) return { title: m.unknown, detail: null };
   switch (error.kind) {
     case "invalid_reference":
-      return { title: "That is not a reader name or role.", detail: null };
+      return { title: t.sqlReaders.invalidReference, detail: null };
     case "network":
-      return { title: "The console server did not answer. Check that it is running and try again.", detail: null };
+      return { title: m.network, detail: null };
     case "unauthorized":
-      return { title: "Your session ended. Sign in again.", detail: null };
+      return { title: m.unauthorized, detail: null };
     case "bad_request":
-      return { title: "The engine rejected the request.", detail: error.detail };
+      return { title: m.badRequest, detail: error.detail };
     case "not_found":
-      return { title: "The engine did not find it.", detail: error.detail };
+      return { title: m.notFound, detail: error.detail };
     case "conflict":
-      return { title: "The engine refused it because of a conflict.", detail: error.detail };
+      return { title: m.conflict, detail: error.detail };
     case "too_large":
-      return { title: "The request was too large.", detail: error.detail };
+      return { title: m.tooLarge, detail: error.detail };
     case "unreachable":
-      return { title: "The console cannot reach the engine.", detail: error.detail };
+      return { title: m.unreachable, detail: error.detail };
     case "malformed":
-      return { title: "The engine sent a response the console does not understand.", detail: null };
+      return { title: m.malformed, detail: null };
     case "engine":
-      return { title: `The engine answered HTTP ${error.status ?? "error"}.`, detail: error.detail };
+      return { title: format(m.engineStatus, { status: error.status ?? m.statusUnknown }), detail: error.detail };
   }
 }
 
@@ -679,7 +687,7 @@ function defaultClipboard(): SqlReaderClipboard | null {
 export function sqlReadersModule(options: SqlReadersPageOptions = {}): ConsoleModule {
   return {
     id: "sql-readers",
-    title: "SQL readers",
+    title: options.messages?.title ?? en.sqlReaders.title,
     path: "/sql-readers",
     render: (context) => <SqlReadersPage context={context} {...options} />,
   };
