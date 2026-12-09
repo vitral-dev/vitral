@@ -19,6 +19,7 @@
     "./pages/keys": "./src/ui/pages/keys/index.ts",
     "./pages/sql-readers": "./src/ui/pages/sql-readers/index.ts",
     "./pages/metrics": "./src/ui/pages/metrics/index.ts",
+    "./i18n": "./src/i18n/index.ts",
     "./client": "./src/client/index.ts",
     "./server": "./src/server/index.ts",
     "./oss": "./src/oss.ts",

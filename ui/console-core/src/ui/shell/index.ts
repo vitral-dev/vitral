@@ -1,6 +1,6 @@
 export { ConsoleApp } from "./ConsoleApp";
 export type { ConsoleAppProps } from "./ConsoleApp";
-export { Shell, DEFAULT_SHELL_LABELS } from "./Shell";
+export { Shell, DEFAULT_SHELL_LABELS, moduleTitle } from "./Shell";
 export type { ShellLabels, ShellProps } from "./Shell";
 export { LoginPage } from "./LoginPage";
 export type { LoginPageProps } from "./LoginPage";

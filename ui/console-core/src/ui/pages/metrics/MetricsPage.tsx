@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { FetchLike } from "../../../client/http";
 import {
   createMetricsClient,
-  METRICS_HISTOGRAM_KEYS,
   MetricsRequestError,
   type MetricsAlerts,
   type MetricsClient,
@@ -14,6 +13,9 @@ import {
   type MetricsSnapshot,
   type MetricsTenants,
 } from "../../../client/metrics";
+import { en } from "../../../i18n/en";
+import { format, plural, rich, SectionMessages, useConsoleLocale, useConsoleMessages } from "../../../i18n/context";
+import type { ConsoleMessages, DeepPartial, MetricsMessages } from "../../../i18n/messages";
 import type { ConsoleModule, ModuleRenderContext } from "../../../registry";
 import { useConsoleRuntime } from "../../shell/runtime";
 
@@ -29,6 +31,8 @@ export interface MetricsPageOptions {
   client?: MetricsClient;
   /** Auto-refresh period in milliseconds. Default 15 s. Auto-refresh starts off. */
   refreshIntervalMs?: number;
+  /** Text for this page only, over the `metrics` section of `ConsoleMessagesProvider`. */
+  messages?: DeepPartial<MetricsMessages>;
 }
 
 export interface MetricsPageProps extends MetricsPageOptions {
@@ -38,30 +42,23 @@ export interface MetricsPageProps extends MetricsPageOptions {
 /** Histograms shown in the main latency table; the rest are under "More histograms". */
 const MAIN_HISTOGRAMS = new Set(["mutation_total", "isolate_exec", "isolate_wait", "db_acquire", "tx_hold", "commit_lock_wait", "delivery"]);
 
-const HISTOGRAM_LABELS: Record<(typeof METRICS_HISTOGRAM_KEYS)[number], string> = {
-  mutation_total: "Mutation, end to end",
-  isolate_exec: "Function execution",
-  isolate_wait: "Wait for an isolate",
-  db_acquire: "Database connection",
-  tx_hold: "Transaction held",
-  commit_lock_wait: "Commit lock wait",
-  commit_lock_hold: "Commit lock held",
-  delivery: "Commit to delivery",
-  drain: "Fan-out pass",
-  job_lane_wait: "Job lane wait",
-  settle_wait: "Settle wait",
-  seq_pass: "Sequencer pass",
-  seq: "Sequencer step",
-  isolate_reset: "Isolate cleanup",
-  isolate_new: "New isolate",
-};
-
 /**
  * A read-only dashboard of the engine's `GET /metrics` snapshot. The console
  * server adds the metrics token; this page never sees it. There is no reset
  * here: that call is not allowed through the console.
  */
-export function MetricsPage({ engineBase, fetch: transport, client, refreshIntervalMs }: MetricsPageProps) {
+export function MetricsPage({ messages, ...props }: MetricsPageProps) {
+  return (
+    <SectionMessages section="metrics" messages={messages}>
+      <MetricsView {...props} />
+    </SectionMessages>
+  );
+}
+
+function MetricsView({ engineBase, fetch: transport, client, refreshIntervalMs }: MetricsPageProps) {
+  const t = useConsoleMessages();
+  const m = t.metrics;
+  const f = useMetricsFormat();
   const runtime = useConsoleRuntime();
   const metrics = useMemo(
     () => client ?? createMetricsClient({ base: engineBase, fetch: transport, onUnauthorized: () => runtime.onUnauthorized() }),
@@ -122,21 +119,18 @@ export function MetricsPage({ engineBase, fetch: transport, client, refreshInter
   return (
     <div className="vc-page vc-page-metrics">
       <header className="vc-keys-head">
-        <h1>Metrics</h1>
-        <p className="vc-hint">
-          A read-only snapshot of the engine process: the job queue, CPU pressure, limits, alerts, the busiest tenants, counters, and
-          latency. Numbers count from the process start. With several engine processes, each one reports its own.
-        </p>
+        <h1>{m.title}</h1>
+        <p className="vc-hint">{rich(m.intro)}</p>
         <div className="vc-metrics-toolbar">
           <button type="button" className="vc-button" disabled={loading} onClick={load}>
-            Refresh
+            {t.common.refresh}
           </button>
           <label className="vc-metrics-auto">
             <input type="checkbox" checked={auto} onChange={(event) => setAuto(event.target.checked)} />
-            Auto-refresh every {seconds} s
+            {rich(m.autoRefresh, { seconds: f.integer(seconds) })}
           </label>
           <p className="vc-keys-status" role="status" aria-live="polite">
-            {loading ? "Loading…" : updatedAt ? `Updated at ${updatedAt.toLocaleTimeString("en-GB")}` : ""}
+            {loading ? t.common.loading : updatedAt ? format(m.updatedAt, { time: f.time(updatedAt) }) : ""}
           </p>
         </div>
       </header>
@@ -144,7 +138,7 @@ export function MetricsPage({ engineBase, fetch: transport, client, refreshInter
       {error !== null && <MetricsError error={error} stale={snapshot !== null} />}
 
       {snapshot === null ? (
-        loading && error === null ? <p className="vc-keys-empty">Loading…</p> : null
+        loading && error === null ? <p className="vc-keys-empty">{t.common.loading}</p> : null
       ) : (
         <>
           <div className="vc-metrics-overview">
@@ -186,27 +180,29 @@ function Stats({ label, items }: { label: string; items: [string, ReactNode][] }
 }
 
 function Missing() {
-  return <span className="vc-keys-none">not reported</span>;
+  return <span className="vc-keys-none">{useConsoleMessages().metrics.notReported}</span>;
 }
 
 function JobsSection({ jobs }: { jobs: MetricsJobs | null }) {
+  const m = useConsoleMessages().metrics.jobs;
+  const { count, age } = useMetricsFormat();
   return (
-    <Section id="vc-metrics-jobs" title="Job queue">
+    <Section id="vc-metrics-jobs" title={m.title}>
       {jobs === null ? (
-        <p className="vc-keys-empty">The engine did not report the job queue.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : jobs.error !== null ? (
         <div className="vc-keys-error" role="alert">
-          <p className="vc-keys-error-title">The engine could not read the job queue.</p>
+          <p className="vc-keys-error-title">{m.failed}</p>
           <pre className="vc-keys-error-detail">{jobs.error}</pre>
         </div>
       ) : (
         <Stats
-          label="Job queue"
+          label={m.title}
           items={[
-            ["Pending", count(jobs.pending)],
-            ["Due now", count(jobs.due)],
-            ["Running", count(jobs.running)],
-            ["Oldest due job waiting", jobs.oldestDueMs === null ? <Missing /> : age(jobs.oldestDueMs)],
+            [m.pending, count(jobs.pending)],
+            [m.due, count(jobs.due)],
+            [m.running, count(jobs.running)],
+            [m.oldestDue, jobs.oldestDueMs === null ? <Missing /> : age(jobs.oldestDueMs)],
           ]}
         />
       )}
@@ -215,31 +211,33 @@ function JobsSection({ jobs }: { jobs: MetricsJobs | null }) {
 }
 
 function PressureSection({ pressure, cpu }: { pressure: MetricsPressure | null; cpu: MetricsCpu | null }) {
+  const m = useConsoleMessages().metrics.pressure;
+  const { count, percent, duration } = useMetricsFormat();
   const areas = cpu?.areas.filter((area) => area.ns > 0) ?? [];
   return (
-    <Section id="vc-metrics-pressure" title="Pressure and CPU">
+    <Section id="vc-metrics-pressure" title={m.title}>
       {pressure === null && cpu === null ? (
-        <p className="vc-keys-empty">The engine did not report CPU or pressure.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : (
         <>
           <Stats
-            label="Pressure and CPU"
+            label={m.title}
             items={[
-              ["CPU (share of all cores)", pressure?.cpu == null ? <Missing /> : percent(pressure.cpu)],
-              ["Waiting for an isolate", count(pressure?.waiting ?? null)],
-              ["Process CPU time", cpu?.processNs == null ? <Missing /> : duration(cpu.processNs / 1e6)],
+              [m.cpu, pressure?.cpu == null ? <Missing /> : percent(pressure.cpu)],
+              [m.waiting, count(pressure?.waiting ?? null)],
+              [m.processCpu, cpu?.processNs == null ? <Missing /> : duration(cpu.processNs / 1e6)],
             ]}
           />
           {areas.length > 0 && (
             <details className="vc-metrics-more">
-              <summary>CPU by area</summary>
+              <summary>{m.byArea}</summary>
               <div className="vc-keys-table-wrap">
-                <table className="vc-keys-table vc-metrics-table" aria-label="CPU by area">
+                <table className="vc-keys-table vc-metrics-table" aria-label={m.byArea}>
                   <thead>
                     <tr>
-                      <th scope="col">Area</th>
-                      <th scope="col">CPU time</th>
-                      <th scope="col">Count</th>
+                      <th scope="col">{m.area}</th>
+                      <th scope="col">{m.cpuTime}</th>
+                      <th scope="col">{m.count}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -262,42 +260,43 @@ function PressureSection({ pressure, cpu }: { pressure: MetricsPressure | null; 
 }
 
 function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
+  const t = useConsoleMessages().metrics;
+  const m = t.alerts;
+  const { count, decimal, age } = useMetricsFormat();
   if (alerts === null) {
     return (
-      <Section id="vc-metrics-alerts" title="Alerts">
-        <p className="vc-keys-empty">The engine did not report alerts.</p>
+      <Section id="vc-metrics-alerts" title={m.title}>
+        <p className="vc-keys-empty">{m.missing}</p>
       </Section>
     );
   }
   if (!alerts.enabled) {
     return (
-      <Section id="vc-metrics-alerts" title="Alerts">
-        <p className="vc-keys-empty">
-          Alerts are off on the engine. See <code>docs/operations/alerts.md</code> to turn them on.
-        </p>
+      <Section id="vc-metrics-alerts" title={m.title}>
+        <p className="vc-keys-empty">{rich(m.off)}</p>
       </Section>
     );
   }
   return (
-    <Section id="vc-metrics-alerts" title="Alerts">
+    <Section id="vc-metrics-alerts" title={m.title}>
       {alerts.firing.length === 0 ? (
-        <p className="vc-keys-empty">No alerts firing.</p>
+        <p className="vc-keys-empty">{m.noneFiring}</p>
       ) : (
         <div className="vc-keys-table-wrap">
-          <table className="vc-keys-table vc-metrics-table" aria-label="Firing alerts">
+          <table className="vc-keys-table vc-metrics-table" aria-label={m.firingLabel}>
             <thead>
               <tr>
-                <th scope="col">Rule</th>
-                <th scope="col">Tenant</th>
-                <th scope="col">Value</th>
-                <th scope="col">Firing for</th>
+                <th scope="col">{m.rule}</th>
+                <th scope="col">{m.tenant}</th>
+                <th scope="col">{m.value}</th>
+                <th scope="col">{m.firingFor}</th>
               </tr>
             </thead>
             <tbody>
               {alerts.firing.map((alert, index) => (
                 <tr key={`${alert.rule}:${alert.tenant ?? ""}:${index}`} className="vc-metrics-firing">
                   <td className="vc-keys-mono">{alert.rule}</td>
-                  <td className="vc-keys-mono">{alert.tenant ?? <span className="vc-keys-none">deployment</span>}</td>
+                  <td className="vc-keys-mono">{alert.tenant ?? <span className="vc-keys-none">{m.deployment}</span>}</td>
                   <td className="vc-metrics-num">{alert.value === null ? "—" : typeof alert.value === "number" ? decimal(alert.value) : alert.value}</td>
                   <td className="vc-metrics-num">{alert.firingSecs === null ? "—" : age(alert.firingSecs * 1000)}</td>
                 </tr>
@@ -307,18 +306,18 @@ function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
         </div>
       )}
       <Stats
-        label="Alert delivery"
+        label={m.deliveryLabel}
         items={[
-          ["Notifiers", alerts.notifiers.length > 0 ? alerts.notifiers.join(", ") : <span className="vc-keys-none">none</span>],
-          ["Evaluated every", alerts.intervalSecs === null ? <Missing /> : `${count(alerts.intervalSecs)} s`],
-          ["Last evaluation", alerts.lastEval ?? <span className="vc-keys-none">not yet</span>],
-          ["Sent", count(alerts.sent)],
-          ["Send errors", count(alerts.sendErrors)],
+          [m.notifiers, alerts.notifiers.length > 0 ? alerts.notifiers.join(", ") : <span className="vc-keys-none">{t.none}</span>],
+          [m.interval, alerts.intervalSecs === null ? <Missing /> : format(t.units.seconds, { value: count(alerts.intervalSecs) })],
+          [m.lastEval, alerts.lastEval ?? <span className="vc-keys-none">{m.notYet}</span>],
+          [m.sent, count(alerts.sent)],
+          [m.sendErrors, count(alerts.sendErrors)],
         ]}
       />
       {alerts.lastError !== null && (
-        <div className="vc-keys-error" role="note" aria-label="Last alert delivery error">
-          <p className="vc-keys-error-title">Last delivery error</p>
+        <div className="vc-keys-error" role="note" aria-label={m.lastErrorLabel}>
+          <p className="vc-keys-error-title">{m.lastError}</p>
           <pre className="vc-keys-error-detail">{alerts.lastError}</pre>
         </div>
       )}
@@ -327,6 +326,7 @@ function AlertsSection({ alerts }: { alerts: MetricsAlerts | null }) {
 }
 
 function LatencySection({ rows }: { rows: MetricsHistogramRow[] }) {
+  const m = useConsoleMessages().metrics.latency;
   const [showEmpty, setShowEmpty] = useState(false);
   const visible = showEmpty ? rows : rows.filter((row) => row.histogram.count > 0);
   const main = visible.filter((row) => MAIN_HISTOGRAMS.has(row.key));
@@ -335,24 +335,25 @@ function LatencySection({ rows }: { rows: MetricsHistogramRow[] }) {
   return (
     <Section
       id="vc-metrics-latency"
-      title="Latency"
-      hint="Quantiles are the upper bound of a histogram bucket, so p99 can be above the maximum. Path is who did the work: client calls, the subscription fan-out, or jobs."
+      title={m.title}
+      hint={rich(m.hint)}
     >
       <label className="vc-metrics-auto">
         <input type="checkbox" checked={showEmpty} onChange={(event) => setShowEmpty(event.target.checked)} />
-        Show histograms with no samples{hidden > 0 && !showEmpty ? ` (${hidden} hidden)` : ""}
+        {m.showEmpty}
+        {hidden > 0 && !showEmpty ? ` ${plural(hidden, m.hidden)}` : ""}
       </label>
       {rows.length === 0 ? (
-        <p className="vc-keys-empty">The engine did not report any histogram.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : visible.length === 0 ? (
-        <p className="vc-keys-empty">No samples yet. Latency shows up after the engine serves calls.</p>
+        <p className="vc-keys-empty">{m.noSamples}</p>
       ) : (
         <>
-          {main.length > 0 && <HistogramTable label="Latency" rows={main} />}
+          {main.length > 0 && <HistogramTable label={m.title} rows={main} />}
           {more.length > 0 && (
             <details className="vc-metrics-more">
-              <summary>More histograms ({more.length})</summary>
-              <HistogramTable label="More histograms" rows={more} />
+              <summary>{format(m.more, { count: more.length })}</summary>
+              <HistogramTable label={m.moreLabel} rows={more} />
             </details>
           )}
         </>
@@ -362,18 +363,20 @@ function LatencySection({ rows }: { rows: MetricsHistogramRow[] }) {
 }
 
 function HistogramTable({ label, rows }: { label: string; rows: MetricsHistogramRow[] }) {
+  const m = useConsoleMessages().metrics.latency;
+  const { count, millis } = useMetricsFormat();
   return (
     <div className="vc-keys-table-wrap">
       <table className="vc-keys-table vc-metrics-table" aria-label={label}>
         <thead>
           <tr>
-            <th scope="col">Measure</th>
-            <th scope="col">Path</th>
-            <th scope="col">Count</th>
+            <th scope="col">{m.measure}</th>
+            <th scope="col">{m.path}</th>
+            <th scope="col">{m.count}</th>
             <th scope="col">p50</th>
             <th scope="col">p90</th>
             <th scope="col">p99</th>
-            <th scope="col">Max</th>
+            <th scope="col">{m.max}</th>
           </tr>
         </thead>
         <tbody>
@@ -382,9 +385,9 @@ function HistogramTable({ label, rows }: { label: string; rows: MetricsHistogram
             return (
               <tr key={`${row.key}/${row.part ?? ""}`} data-histogram={row.part ? `${row.key}.${row.part}` : row.key}>
                 <td>
-                  {histogramLabel(row.key)} <span className="vc-metrics-key">{row.key}</span>
+                  {histogramLabel(m.histograms, row.key)} <span className="vc-metrics-key">{row.key}</span>
                 </td>
-                <td className="vc-keys-mono">{row.part ?? <span className="vc-keys-none">all</span>}</td>
+                <td className="vc-keys-mono">{row.part ?? <span className="vc-keys-none">{m.allPaths}</span>}</td>
                 <td className="vc-metrics-num">{count(row.histogram.count)}</td>
                 <td className="vc-metrics-num">{empty ? "—" : millis(row.histogram.p50Ms)}</td>
                 <td className="vc-metrics-num">{empty ? "—" : millis(row.histogram.p90Ms)}</td>
@@ -400,40 +403,34 @@ function HistogramTable({ label, rows }: { label: string; rows: MetricsHistogram
 }
 
 function TenantsSection({ tenants }: { tenants: MetricsTenants | null }) {
+  const t = useConsoleMessages().metrics;
+  const m = t.tenants;
+  const { count, duration } = useMetricsFormat();
   return (
-    <Section
-      id="vc-metrics-tenants"
-      title="Busiest tenants"
-      hint={
-        <>
-          The tenants with the most call time. <code>(otros)</code> groups tenants past the tracking cap or with ids longer than 64
-          bytes; <code>(no tenant)</code> counts calls without a tenant.
-        </>
-      }
-    >
+    <Section id="vc-metrics-tenants" title={m.title} hint={rich(m.hint)}>
       {tenants === null ? (
-        <p className="vc-keys-empty">The engine did not report tenants.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : (
         <>
-          <p className="vc-keys-status">Tenants tracked: {count(tenants.tracked)}</p>
+          <p className="vc-keys-status">{rich(m.tracked, { count: count(tenants.tracked) })}</p>
           {tenants.top.length === 0 ? (
-            <p className="vc-keys-empty">No tenant calls yet.</p>
+            <p className="vc-keys-empty">{m.noCalls}</p>
           ) : (
             <div className="vc-keys-table-wrap">
-              <table className="vc-keys-table vc-metrics-table" aria-label="Busiest tenants">
+              <table className="vc-keys-table vc-metrics-table" aria-label={m.tableLabel}>
                 <thead>
                   <tr>
-                    <th scope="col">Tenant</th>
-                    <th scope="col">Calls</th>
-                    <th scope="col">Errors</th>
-                    <th scope="col">Busy time</th>
-                    <th scope="col">Queries</th>
-                    <th scope="col">Mutations</th>
-                    <th scope="col">Subscribes</th>
-                    <th scope="col">HTTP</th>
-                    <th scope="col">Subscriptions</th>
-                    <th scope="col">Connections</th>
-                    <th scope="col">Limited</th>
+                    <th scope="col">{m.tenant}</th>
+                    <th scope="col">{m.calls}</th>
+                    <th scope="col">{m.errors}</th>
+                    <th scope="col">{m.busyTime}</th>
+                    <th scope="col">{m.queries}</th>
+                    <th scope="col">{m.mutations}</th>
+                    <th scope="col">{m.subscribes}</th>
+                    <th scope="col">{m.http}</th>
+                    <th scope="col">{m.subscriptions}</th>
+                    <th scope="col">{m.connections}</th>
+                    <th scope="col">{m.limited}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -453,7 +450,7 @@ function TenantsSection({ tenants }: { tenants: MetricsTenants | null }) {
                         <td className="vc-metrics-num">{count(tenant.connections)}</td>
                         <td className="vc-keys-mono">
                           {limited.length === 0 ? (
-                            <span className="vc-keys-none">none</span>
+                            <span className="vc-keys-none">{t.none}</span>
                           ) : (
                             limited.map(([kind, times]) => `${kind}: ${count(times)}`).join(", ")
                           )}
@@ -472,23 +469,25 @@ function TenantsSection({ tenants }: { tenants: MetricsTenants | null }) {
 }
 
 function LimitsSection({ limits }: { limits: MetricsLimits | null }) {
+  const m = useConsoleMessages().metrics.limits;
+  const { count, decimal } = useMetricsFormat();
   return (
-    <Section id="vc-metrics-limits" title="Limits" hint={<>Per-tenant limits from <code>limits.json</code>.</>}>
+    <Section id="vc-metrics-limits" title={m.title} hint={rich(m.hint)}>
       {limits === null ? (
-        <p className="vc-keys-empty">The engine did not report limits.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : (
         <>
           <Stats
-            label="Limits"
+            label={m.title}
             items={[
-              ["Enforced", limits.enabled === null ? <Missing /> : limits.enabled ? "yes" : "no"],
-              ["Tenants with their own limits", count(limits.overrides)],
+              [m.enforced, limits.enabled === null ? <Missing /> : limits.enabled ? m.yes : m.no],
+              [m.overrides, count(limits.overrides)],
             ]}
           />
           {limits.defaults.length > 0 && (
             <details className="vc-metrics-more">
-              <summary>Default limits per tenant</summary>
-              <dl className="vc-metrics-stats" aria-label="Default limits per tenant">
+              <summary>{m.defaults}</summary>
+              <dl className="vc-metrics-stats" aria-label={m.defaults}>
                 {limits.defaults.map(([name, value]) => (
                   <div key={name} className="vc-metrics-stat">
                     <dt className="vc-keys-mono">{name}</dt>
@@ -505,28 +504,31 @@ function LimitsSection({ limits }: { limits: MetricsLimits | null }) {
 }
 
 function CountersSection({ counters }: { counters: [string, number][] }) {
+  const m = useConsoleMessages().metrics.counters;
+  const { count } = useMetricsFormat();
   const [showZero, setShowZero] = useState(false);
   const visible = showZero ? counters : counters.filter(([, value]) => value !== 0);
   const hidden = counters.length - visible.length;
   return (
-    <Section id="vc-metrics-counters" title="Counters">
+    <Section id="vc-metrics-counters" title={m.title}>
       {counters.length === 0 ? (
-        <p className="vc-keys-empty">The engine did not report counters.</p>
+        <p className="vc-keys-empty">{m.missing}</p>
       ) : (
         <>
           <label className="vc-metrics-auto">
             <input type="checkbox" checked={showZero} onChange={(event) => setShowZero(event.target.checked)} />
-            Show counters at zero{hidden > 0 && !showZero ? ` (${hidden} hidden)` : ""}
+            {m.showZero}
+            {hidden > 0 && !showZero ? ` ${plural(hidden, m.hidden)}` : ""}
           </label>
           {visible.length === 0 ? (
-            <p className="vc-keys-empty">Every counter is at zero.</p>
+            <p className="vc-keys-empty">{m.allZero}</p>
           ) : (
             <div className="vc-keys-table-wrap">
-              <table className="vc-keys-table vc-metrics-table vc-metrics-counters" aria-label="Counters">
+              <table className="vc-keys-table vc-metrics-table vc-metrics-counters" aria-label={m.title}>
                 <thead>
                   <tr>
-                    <th scope="col">Counter</th>
-                    <th scope="col">Value</th>
+                    <th scope="col">{m.counter}</th>
+                    <th scope="col">{m.value}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -547,95 +549,124 @@ function CountersSection({ counters }: { counters: [string, number][] }) {
 }
 
 function MetricsError({ error, stale }: { error: unknown; stale: boolean }) {
-  const { title, detail, setup } = describeError(error);
+  const t = useConsoleMessages();
+  const { title, detail, setup } = describeError(t, error);
   return (
     <div className="vc-keys-error" role="alert">
       <p className="vc-keys-error-title">{title}</p>
       {setup && <p className="vc-keys-error-reason">{setup}</p>}
-      {stale && <p className="vc-keys-error-reason">The numbers below are from the last successful refresh.</p>}
+      {stale && <p className="vc-keys-error-reason">{t.metrics.staleData}</p>}
       {detail && <pre className="vc-keys-error-detail">{detail}</pre>}
     </div>
   );
 }
 
-const SETUP =
-  "The console reads the engine's metrics with its own copy of VITRAL_METRICS_TOKEN (16 or more characters). Set the same value on the engine and on the console, then restart both. The browser never receives this token.";
-
-/** A short English reason, plus the console's or engine's text exactly as it returned it. */
-function describeError(error: unknown): { title: string; detail: string | null; setup: string | null } {
-  if (!(error instanceof MetricsRequestError)) return { title: "Something went wrong.", detail: null, setup: null };
+/** A short reason from the catalog, plus the console's or engine's text exactly as it returned it. */
+function describeError(t: ConsoleMessages, error: unknown): { title: string; detail: string | null; setup: string | null } {
+  const common = t.common.errors;
+  const m = t.metrics;
+  if (!(error instanceof MetricsRequestError)) return { title: common.unknown, detail: null, setup: null };
   switch (error.kind) {
     case "not_configured":
-      return { title: "Metrics are not configured on this console.", detail: error.detail, setup: SETUP };
+      return { title: m.errors.notConfigured, detail: error.detail, setup: m.setup };
     case "disabled":
-      return { title: "The engine does not serve metrics.", detail: error.detail, setup: SETUP };
+      return { title: m.errors.disabled, detail: error.detail, setup: m.setup };
     case "token_rejected":
-      return { title: "The engine rejected the console's metrics token.", detail: error.detail, setup: SETUP };
+      return { title: m.errors.tokenRejected, detail: error.detail, setup: m.setup };
     case "network":
-      return { title: "The console server did not answer. Check that it is running and try again.", detail: null, setup: null };
+      return { title: common.network, detail: null, setup: null };
     case "unauthorized":
-      return { title: "Your session ended. Sign in again.", detail: null, setup: null };
+      return { title: common.unauthorized, detail: null, setup: null };
     case "unreachable":
-      return { title: "The console cannot reach the engine.", detail: error.detail, setup: null };
+      return { title: common.unreachable, detail: error.detail, setup: null };
     case "malformed":
-      return { title: "The engine sent a response the console does not understand.", detail: null, setup: null };
+      return { title: common.malformed, detail: null, setup: null };
     case "engine":
-      return { title: `The engine answered HTTP ${error.status ?? "error"}.`, detail: error.detail, setup: null };
+      return { title: format(common.engineStatus, { status: error.status ?? common.statusUnknown }), detail: error.detail, setup: null };
   }
 }
 
-function histogramLabel(key: string): string {
-  return (HISTOGRAM_LABELS as Record<string, string>)[key] ?? key;
+function histogramLabel(labels: Record<string, string>, key: string): string {
+  return Object.prototype.hasOwnProperty.call(labels, key) ? (labels[key] ?? key) : key;
 }
 
-const INTEGER = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-const DECIMAL = new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 });
-
-function count(value: number | null): string {
-  return value === null ? "—" : INTEGER.format(value);
+interface MetricsFormat {
+  integer(value: number): string;
+  count(value: number | null): string;
+  decimal(value: number): string;
+  percent(share: number): string;
+  millis(ms: number | null): string;
+  duration(ms: number): string;
+  age(ms: number, fractional?: boolean): string;
+  time(date: Date): string;
 }
 
-function decimal(value: number): string {
-  return DECIMAL.format(value);
+/**
+ * Number and time formats of this page. Without a locale from
+ * `ConsoleMessagesProvider` they are the built-in ones (`en-US` numbers,
+ * `en-GB` times, `toFixed` decimals).
+ */
+function useMetricsFormat(): MetricsFormat {
+  const units = useConsoleMessages().metrics.units;
+  const locale = useConsoleLocale();
+  return useMemo(() => metricsFormat(units, locale), [units, locale]);
 }
 
-function percent(share: number): string {
-  const value = share * 100;
-  return `${value < 10 ? value.toFixed(1) : value.toFixed(0)} %`;
-}
+function metricsFormat(units: MetricsMessages["units"], locale: string | undefined): MetricsFormat {
+  const INTEGER = new Intl.NumberFormat(locale ?? "en-US", { maximumFractionDigits: 0 });
+  const DECIMAL = new Intl.NumberFormat(locale ?? "en-US", { maximumFractionDigits: 3 });
+  const fixedFormats = new Map<number, Intl.NumberFormat>();
+  const fixed = (value: number, digits: number): string => {
+    if (locale === undefined) return value.toFixed(digits);
+    let formatter = fixedFormats.get(digits);
+    if (!formatter) {
+      formatter = new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+      fixedFormats.set(digits, formatter);
+    }
+    return formatter.format(value);
+  };
+  const whole = (value: number): string => (locale === undefined ? String(value) : INTEGER.format(value));
 
-/** A latency in milliseconds: `0.42 ms`, `12.5 ms`, `1.25 s`. */
-function millis(ms: number | null): string {
-  if (ms === null) return "—";
-  if (ms < 1) return `${ms.toFixed(2)} ms`;
-  if (ms < 100) return `${ms.toFixed(1)} ms`;
-  if (ms < 1000) return `${ms.toFixed(0)} ms`;
-  return `${(ms / 1000).toFixed(2)} s`;
-}
+  /** An age in milliseconds: `0 s`, `42 s`, `3 min 5 s`, `2 h 10 min`, `3 d 4 h`. */
+  const age = (ms: number, fractional = false): string => {
+    const seconds = ms / 1000;
+    if (seconds < 60) return format(units.seconds, { value: fractional ? fixed(seconds, 1) : whole(Math.floor(seconds)) });
+    const total = Math.floor(seconds);
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return format(units.minutesSeconds, { minutes: whole(minutes), seconds: whole(total % 60) });
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return format(units.hoursMinutes, { hours: whole(hours), minutes: whole(minutes % 60) });
+    return format(units.daysHours, { days: whole(Math.floor(hours / 24)), hours: whole(hours % 24) });
+  };
 
-/** A total time in milliseconds: `850 ms`, `12.3 s`, `4 min 5 s`, `2 h 10 min`. */
-function duration(ms: number): string {
-  if (ms < 1000) return `${ms.toFixed(0)} ms`;
-  return age(ms, true);
-}
-
-/** An age in milliseconds: `0 s`, `42 s`, `3 min 5 s`, `2 h 10 min`, `3 d 4 h`. */
-function age(ms: number, fractional = false): string {
-  const seconds = ms / 1000;
-  if (seconds < 60) return fractional ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds)} s`;
-  const whole = Math.floor(seconds);
-  const minutes = Math.floor(whole / 60);
-  if (minutes < 60) return `${minutes} min ${whole % 60} s`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} h ${minutes % 60} min`;
-  return `${Math.floor(hours / 24)} d ${hours % 24} h`;
+  return {
+    integer: whole,
+    count: (value) => (value === null ? "—" : INTEGER.format(value)),
+    decimal: (value) => DECIMAL.format(value),
+    percent: (share) => {
+      const value = share * 100;
+      return format(units.percent, { value: fixed(value, value < 10 ? 1 : 0) });
+    },
+    /** A latency in milliseconds: `0.42 ms`, `12.5 ms`, `1.25 s`. */
+    millis: (ms) => {
+      if (ms === null) return "—";
+      if (ms < 1) return format(units.milliseconds, { value: fixed(ms, 2) });
+      if (ms < 100) return format(units.milliseconds, { value: fixed(ms, 1) });
+      if (ms < 1000) return format(units.milliseconds, { value: fixed(ms, 0) });
+      return format(units.seconds, { value: fixed(ms / 1000, 2) });
+    },
+    /** A total time in milliseconds: `850 ms`, `12.3 s`, `4 min 5 s`, `2 h 10 min`. */
+    duration: (ms) => (ms < 1000 ? format(units.milliseconds, { value: fixed(ms, 0) }) : age(ms, true)),
+    age,
+    time: (date) => date.toLocaleTimeString(locale ?? "en-GB"),
+  };
 }
 
 /** The `metrics` capability, mounted at `/metrics`. */
 export function metricsModule(options: MetricsPageOptions = {}): ConsoleModule {
   return {
     id: "metrics",
-    title: "Metrics",
+    title: options.messages?.title ?? en.metrics.title,
     path: "/metrics",
     render: (context) => <MetricsPage context={context} {...options} />,
   };

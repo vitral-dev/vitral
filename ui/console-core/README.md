@@ -167,6 +167,7 @@ The theme (dark by default, or light) is stored in a plain `vitral_console_theme
 | `./pages/keys` | `KeysPage`, `keysModule`, and the keys client (`createKeysClient`). |
 | `./pages/sql-readers` | `SqlReadersPage`, `sqlReadersModule`, and the SQL readers client (`createSqlReadersClient`). |
 | `./pages/metrics` | `MetricsPage`, `metricsModule`, and the metrics client (`createMetricsClient`). |
+| `./i18n` | `ConsoleMessagesProvider`, `useConsoleMessages`, the English catalog (`en`), the `ConsoleMessages` and `DeepPartial` types, and the `format`/`rich`/`plural` helpers. See "Translating the console". |
 | `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, the env client, the keys client, the SQL readers client, and the metrics client. |
 | `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto; `metricsToken` for the metrics route), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
 | `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
@@ -190,6 +191,34 @@ The shell's self-host labels are props with defaults: `editionLabel` (sidebar fo
 ```tsx
 <ConsoleApp console={console} editionLabel="Acme edition" identityLabel={user.email} identityTitle={`Signed in as ${user.email}`} />
 ```
+
+## Translating the console
+
+The shell and the logs, env vars, keys, SQL readers, and metrics pages read their text from a message catalog. English is the default and is what the self-host console shows. A host translates the console by wrapping it in `ConsoleMessagesProvider` with any part of the catalog; whatever it leaves out stays English.
+
+```tsx
+import { ConsoleMessagesProvider, type ConsoleMessages, type DeepPartial } from "@vitral-dev/console/i18n";
+
+const es: DeepPartial<ConsoleMessages> = {
+  common: { refresh: "Actualizar", loading: "Cargando…" },
+  shell: { signOut: "Cerrar sesión", moduleTitles: { logs: "Registros" } },
+  logs: { title: "Registros", filters: { levelAndAbove: "{level} o más grave" } },
+};
+
+<ConsoleMessagesProvider messages={es} locale="es">
+  <ConsoleApp console={console} />
+</ConsoleMessagesProvider>;
+```
+
+- **Catalog**: `src/i18n/en.ts` holds every English string, in sections: `common` (shared buttons and engine error reasons), `shell` (navigation, sign-in, theme toggle, document title), `logs`, `keys`, `env`, `sqlReaders`, and `metrics`. `ConsoleMessages` in `src/i18n/messages.ts` is its type.
+- **Placeholders**: `{name}` is filled in by the console; keep it in the translation. Text between backticks is shown as code (a command, a path, an environment variable): keep those tokens as they are.
+- **Counts**: messages that depend on a count have `one` and `other` forms.
+- **Locale**: `locale` sets how the metrics page formats numbers and the time of the last refresh. Without it, the formats are the ones shown today.
+- **Navigation**: a module's navigation label and document title are its `title`. `shell.moduleTitles` renames a module by id (`{ logs: "Registros" }`) without touching the module.
+- **One page**: each page's options take `messages` for that page's section only (`logsModule({ messages: { title: "Registros" } })`, or `ossModules({ logs: { messages } })`). They win over the provider for that page and also set the module's title.
+- **Shell props**: `editionLabel`, `identityLabel`, and `identityTitle` on `ConsoleApp` or `Shell` still win over the catalog.
+
+The data browser page has its own catalog: pass `messages` and `locale` in its options. A test (`test/i18n-literals.test.ts`) fails when the shell or one of these pages gains a hard-coded string in JSX; add the text to the catalog instead.
 
 `src/host/main.ts` is the self-host entry (`Bun.serve`). It is not exported; another host mounts `createConsoleServer(...).fetch` or provides its own server. A host with an idle timeout passes `onStream` in the second argument of `fetch` and lifts the timeout there, as `main.ts` does for the log follow.
 

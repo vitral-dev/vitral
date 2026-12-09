@@ -1,12 +1,17 @@
 import { useEffect, useMemo } from "react";
 import { createSessionClient, type SessionClient } from "../../client/session";
+import { format, useConsoleMessages } from "../../i18n/context";
 import type { ConsoleDefinition, ModuleRenderContext } from "../../registry";
 import { LoginPage } from "./LoginPage";
 import { navigate, safeNext, useConsoleLocation } from "./router";
 import { ConsoleRuntimeContext, type ConsoleRuntime } from "./runtime";
-import { Shell, type ShellLabels } from "./Shell";
+import { moduleTitle, Shell, type ShellLabels } from "./Shell";
 
-/** `editionLabel`, `identityLabel`, and `identityTitle` go to the shell; omitted, they are the self-host labels. */
+/**
+ * `editionLabel`, `identityLabel`, and `identityTitle` go to the shell;
+ * omitted, they come from the message catalog. To translate the console,
+ * wrap it in `ConsoleMessagesProvider` (`@vitral-dev/console/i18n`).
+ */
 export interface ConsoleAppProps extends ShellLabels {
   console: ConsoleDefinition;
   /** Operator session calls. Default: the console server's `/api/session`. */
@@ -20,6 +25,7 @@ export interface ConsoleAppProps extends ShellLabels {
 export function ConsoleApp({ console: definition, session, editionLabel, identityLabel, identityTitle }: ConsoleAppProps) {
   const client = useMemo(() => session ?? createSessionClient(), [session]);
   const location = useConsoleLocation();
+  const t = useConsoleMessages().shell;
 
   const runtime = useMemo<ConsoleRuntime>(
     () => ({
@@ -39,15 +45,22 @@ export function ConsoleApp({ console: definition, session, editionLabel, identit
   const isLogin = location.pathname === "/login";
   const atRoot = location.pathname === "/";
   const active = isLogin ? null : definition.resolve(location.pathname);
-  const title = isLogin ? "Sign in" : (active?.title ?? (atRoot ? "Console" : "Not found"));
+  const title = isLogin
+    ? t.login.documentTitle
+    : active
+      ? moduleTitle(active, t.moduleTitles)
+      : atRoot
+        ? t.homeTitle
+        : t.notFoundTitle;
+  const documentTitle = format(t.documentTitle, { title });
 
   useEffect(() => {
     if (atRoot && definition.home) navigate(definition.home, { replace: true });
   }, [atRoot, definition.home]);
 
   useEffect(() => {
-    document.title = `${title} · Vitral console`;
-  }, [title]);
+    document.title = documentTitle;
+  }, [documentTitle]);
 
   if (isLogin) {
     return (
@@ -72,9 +85,9 @@ export function ConsoleApp({ console: definition, session, editionLabel, identit
         {active ? (
           active.render(context)
         ) : atRoot ? (
-          definition.home === null && <EmptyState title="Console" text="No console modules are registered." />
+          definition.home === null && <EmptyState title={t.homeTitle} text={t.noModules} />
         ) : (
-          <EmptyState title="Not found" text="This page does not exist." />
+          <EmptyState title={t.notFoundTitle} text={t.notFoundText} />
         )}
       </Shell>
     </ConsoleRuntimeContext.Provider>

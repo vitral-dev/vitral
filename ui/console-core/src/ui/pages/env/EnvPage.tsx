@@ -10,6 +10,9 @@ import {
   type EnvClient,
   type EnvVarEntry,
 } from "../../../client/env";
+import { en } from "../../../i18n/en";
+import { format, rich, SectionMessages, useConsoleMessages } from "../../../i18n/context";
+import type { ConsoleMessages, DeepPartial, EnvMessages } from "../../../i18n/messages";
 import type { ConsoleModule, ModuleRenderContext } from "../../../registry";
 import { useConsoleRuntime } from "../../shell/runtime";
 
@@ -20,6 +23,8 @@ export interface EnvPageOptions {
   fetch?: FetchLike;
   /** Replace the env client (tests, or a host with its own transport). */
   client?: EnvClient;
+  /** Text for this page only, over the `env` section of `ConsoleMessagesProvider`. */
+  messages?: DeepPartial<EnvMessages>;
 }
 
 export interface EnvPageProps extends EnvPageOptions {
@@ -44,7 +49,17 @@ const EMPTY_DRAFT: Draft = { name: "", value: "" };
  * reveals that one variable, and dropped when it is hidden, changed, or
  * removed. Writes go to the engine's encrypted table.
  */
-export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) {
+export function EnvPage({ messages, ...props }: EnvPageProps) {
+  return (
+    <SectionMessages section="env" messages={messages}>
+      <EnvView {...props} />
+    </SectionMessages>
+  );
+}
+
+function EnvView({ engineBase, fetch: transport, client }: EnvPageProps) {
+  const t = useConsoleMessages();
+  const m = t.env;
   const runtime = useConsoleRuntime();
   const env = useMemo(
     () => client ?? createEnvClient({ base: engineBase, fetch: transport, onUnauthorized: () => runtime.onUnauthorized() }),
@@ -171,7 +186,7 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
     event.preventDefault();
     const name = draft.name.trim();
     if (!isValidEnvName(name)) {
-      setDraftError(`A name starts with a letter and has only letters, digits, and _ (up to ${ENV_NAME_MAX_LENGTH} characters).`);
+      setDraftError(format(m.invalidName, { max: ENV_NAME_MAX_LENGTH }));
       return;
     }
     setDraftError(null);
@@ -179,8 +194,8 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
     const ok = await write(
       name,
       () => env.set(name, draft.value),
-      overrides ? `Saved ${name} to the table. It now overrides the container value.` : `Saved ${name} to the table.`,
-      `${name} was not saved.`,
+      format(overrides ? m.savedOverride : m.saved, { name }),
+      format(m.notSaved, { name }),
     );
     if (ok) setDraft(EMPTY_DRAFT);
   }
@@ -190,10 +205,8 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
     await write(
       row.name,
       () => env.remove(row.name),
-      row.source === "table (overrides container)"
-        ? `Removed ${row.name} from the table. Scenes see the container value again.`
-        : `Removed ${row.name} from the table. Scenes now see it as unset.`,
-      `${row.name} was not removed.`,
+      format(row.source === "table (overrides container)" ? m.removedOverride : m.removed, { name: row.name }),
+      format(m.notRemoved, { name: row.name }),
     );
   }
 
@@ -208,29 +221,26 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
   return (
     <div className="vc-page vc-page-env">
       <header className="vc-env-head">
-        <h1>Env vars</h1>
-        <p className="vc-hint">
-          The environment variables your scene functions read. The list shows names only; reveal one value when you need it. A change
-          applies without restarting the engine, and every live subscription runs again.
-        </p>
+        <h1>{m.title}</h1>
+        <p className="vc-hint">{rich(m.intro)}</p>
       </header>
 
-      <form className="vc-env-form" aria-label="Set a variable" onSubmit={save}>
+      <form className="vc-env-form" aria-label={m.formLabel} onSubmit={save}>
         <label className="vc-env-field vc-env-field-name">
-          <span className="vc-label">Name</span>
+          <span className="vc-label">{m.name}</span>
           <input
             className="vc-input"
             name="name"
             autoComplete="off"
             spellCheck={false}
-            placeholder="API_URL"
+            placeholder={m.namePlaceholder}
             maxLength={ENV_NAME_MAX_LENGTH}
             value={draft.name}
             onChange={(event) => setDraft((previous) => ({ ...previous, name: event.target.value }))}
           />
         </label>
         <label className="vc-env-field vc-env-field-value">
-          <span className="vc-label">Value</span>
+          <span className="vc-label">{m.value}</span>
           <textarea
             ref={valueField}
             className="vc-input vc-env-value-input"
@@ -246,7 +256,7 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
         </label>
         <div className="vc-env-actions">
           <button type="submit" className="vc-button vc-button-primary" disabled={pending}>
-            Save to table
+            {m.save}
           </button>
           {(draft.name !== "" || draft.value !== "") && (
             <button
@@ -258,7 +268,7 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
                 setDraftError(null);
               }}
             >
-              Clear
+              {m.clear}
             </button>
           )}
         </div>
@@ -267,40 +277,35 @@ export function EnvPage({ engineBase, fetch: transport, client }: EnvPageProps) 
             {draftError}
           </p>
         )}
-        <p className="vc-hint vc-env-hint">
-          Saving creates the variable, replaces its table value, or overrides a container variable with the same name. The value is saved
-          exactly as typed, spaces and line breaks included ({valueBytes} of {ENV_VALUE_MAX_BYTES} bytes).
-        </p>
+        <p className="vc-hint vc-env-hint">{rich(m.formHint, { bytes: valueBytes, max: ENV_VALUE_MAX_BYTES })}</p>
       </form>
 
       <div className="vc-env-toolbar">
         <button type="button" className="vc-button" disabled={loading} onClick={refresh}>
-          Refresh
+          {t.common.refresh}
         </button>
         <p className="vc-env-status" role="status" aria-live="polite">
-          {notice?.kind === "ok" ? notice.text : pending ? "Saving…" : ""}
+          {notice?.kind === "ok" ? notice.text : pending ? m.saving : ""}
         </p>
       </div>
 
       {notice?.kind === "error" && <ErrorNotice title={notice.title} error={notice.error} />}
-      {listError !== null && <ErrorNotice title="The variables could not be loaded." error={listError} />}
+      {listError !== null && <ErrorNotice title={m.loadFailed} error={listError} />}
 
       {loading && rows.length === 0 ? (
-        <p className="vc-env-empty">Loading…</p>
+        <p className="vc-env-empty">{t.common.loading}</p>
       ) : rows.length === 0 && listError === null ? (
-        <p className="vc-env-empty">
-          No variables yet. Save one above, or set <code>{"VITRAL_ENV_<NAME>"}</code> in the container.
-        </p>
+        <p className="vc-env-empty">{rich(m.empty)}</p>
       ) : rows.length > 0 ? (
         <div className="vc-env-table-wrap">
           <table className="vc-env-table">
             <thead>
               <tr>
-                <th scope="col">Name</th>
-                <th scope="col">Source</th>
-                <th scope="col">Updated (UTC)</th>
-                <th scope="col">Value</th>
-                <th scope="col">Actions</th>
+                <th scope="col">{m.columns.name}</th>
+                <th scope="col">{m.columns.source}</th>
+                <th scope="col">{m.columns.updated}</th>
+                <th scope="col">{m.columns.value}</th>
+                <th scope="col">{m.columns.actions}</th>
               </tr>
             </thead>
             <tbody>
@@ -343,6 +348,8 @@ interface EnvRowProps {
 }
 
 function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, onAskRemove, onCancelRemove, onRemove }: EnvRowProps) {
+  const t = useConsoleMessages();
+  const m = t.env;
   const inTable = isTableSource(row.source);
   return (
     <tr className="vc-env-row" data-env-name={row.name}>
@@ -356,7 +363,7 @@ function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, on
             {displayTime(row.updatedAt)}
           </time>
         ) : (
-          <span className="vc-env-none">from the container</span>
+          <span className="vc-env-none">{m.fromContainer}</span>
         )}
       </td>
       <td className="vc-env-value">
@@ -364,28 +371,26 @@ function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, on
       </td>
       <td className="vc-env-row-actions">
         {confirming ? (
-          <div className="vc-env-confirm" role="group" aria-label={`Confirm removing ${row.name}`}>
-            <span>
-              {row.source === "table (overrides container)" ? "Remove it from the table? The container value applies again." : "Remove it from the table? Scenes then see it as unset."}
-            </span>
+          <div className="vc-env-confirm" role="group" aria-label={format(m.confirmLabel, { name: row.name })}>
+            <span>{row.source === "table (overrides container)" ? m.confirmRemoveOverride : m.confirmRemove}</span>
             <button type="button" className="vc-button vc-env-danger" disabled={pending} onClick={onRemove}>
-              Remove
+              {m.remove}
             </button>
             <button type="button" className="vc-button vc-button-ghost" onClick={onCancelRemove}>
-              Cancel
+              {t.common.cancel}
             </button>
           </div>
         ) : (
           <div className="vc-env-buttons">
-            <button type="button" className="vc-button" aria-label={`${inTable ? "Edit" : "Override"} ${row.name}`} disabled={pending} onClick={onEdit}>
-              {inTable ? "Edit" : "Override"}
+            <button type="button" className="vc-button" aria-label={format(inTable ? m.editLabel : m.overrideLabel, { name: row.name })} disabled={pending} onClick={onEdit}>
+              {inTable ? m.edit : m.override}
             </button>
             {inTable ? (
-              <button type="button" className="vc-button" aria-label={`Remove ${row.name} from table`} disabled={pending} onClick={onAskRemove}>
-                Remove from table
+              <button type="button" className="vc-button" aria-label={format(m.removeFromTableLabel, { name: row.name })} disabled={pending} onClick={onAskRemove}>
+                {m.removeFromTable}
               </button>
             ) : (
-              <span className="vc-env-none">Set in the container. Change or remove it in your deployment settings.</span>
+              <span className="vc-env-none">{m.containerOnly}</span>
             )}
           </div>
         )}
@@ -395,28 +400,30 @@ function EnvRow({ row, reveal, pending, confirming, onReveal, onHide, onEdit, on
 }
 
 function ValueCell({ name, reveal, onReveal, onHide }: { name: string; reveal: Reveal | undefined; onReveal: () => void; onHide: () => void }) {
+  const t = useConsoleMessages();
+  const m = t.env;
   if (reveal === undefined) {
     return (
-      <button type="button" className="vc-button vc-button-ghost" aria-label={`Reveal ${name}`} onClick={onReveal}>
-        Reveal
+      <button type="button" className="vc-button vc-button-ghost" aria-label={format(m.revealLabel, { name })} onClick={onReveal}>
+        {m.reveal}
       </button>
     );
   }
   const hideButton = (
-    <button type="button" className="vc-button vc-button-ghost" aria-label={`Hide ${name}`} onClick={onHide}>
-      Hide
+    <button type="button" className="vc-button vc-button-ghost" aria-label={format(m.hideLabel, { name })} onClick={onHide}>
+      {m.hide}
     </button>
   );
   if (reveal.status === "loading") {
     return (
       <div className="vc-env-revealed">
-        <span className="vc-env-none">Loading…</span>
+        <span className="vc-env-none">{t.common.loading}</span>
         {hideButton}
       </div>
     );
   }
   if (reveal.status === "error") {
-    const { title, detail } = describeError(reveal.error);
+    const { title, detail } = describeError(t, reveal.error);
     return (
       <div className="vc-env-revealed">
         <div className="vc-env-reveal-error" role="alert">
@@ -430,29 +437,28 @@ function ValueCell({ name, reveal, onReveal, onHide }: { name: string; reveal: R
   return (
     <div className="vc-env-revealed">
       <pre className="vc-env-secret">{reveal.value}</pre>
-      {reveal.value === "" && <span className="vc-env-none">(empty string)</span>}
+      {reveal.value === "" && <span className="vc-env-none">{m.emptyString}</span>}
       {hideButton}
     </div>
   );
 }
 
 function SourceLegend() {
+  const m = useConsoleMessages().env.legend;
   return (
-    <dl className="vc-env-legend" aria-label="Sources">
+    <dl className="vc-env-legend" aria-label={m.label}>
       <dt>
         <span className="vc-env-source vc-env-source-container">container</span>
       </dt>
-      <dd>
-        Set as <code>{"VITRAL_ENV_<NAME>"}</code> in the container. Change or remove it in your deployment settings; that restarts the container.
-      </dd>
+      <dd>{rich(m.container)}</dd>
       <dt>
         <span className="vc-env-source vc-env-source-table">table</span>
       </dt>
-      <dd>Saved here (or with <code>vitral env set</code>) in the engine's encrypted table.</dd>
+      <dd>{rich(m.table)}</dd>
       <dt>
         <span className="vc-env-source vc-env-source-override">table (overrides container)</span>
       </dt>
-      <dd>The table value wins over a container variable with the same name. Removing it from the table brings the container value back.</dd>
+      <dd>{rich(m.override)}</dd>
     </dl>
   );
 }
@@ -471,7 +477,7 @@ function displayTime(ts: string): string {
 }
 
 function ErrorNotice({ title, error }: { title: string; error: unknown }) {
-  const described = describeError(error);
+  const described = describeError(useConsoleMessages(), error);
   return (
     <div className="vc-env-error" role="alert">
       <p className="vc-env-error-title">{title}</p>
@@ -481,24 +487,25 @@ function ErrorNotice({ title, error }: { title: string; error: unknown }) {
   );
 }
 
-/** A short English reason, plus the engine's text exactly as it returned it. */
-function describeError(error: unknown): { title: string; detail: string | null } {
-  if (!(error instanceof EnvRequestError)) return { title: "Something went wrong.", detail: null };
+/** A short reason from the catalog, plus the engine's text exactly as it returned it. */
+function describeError(t: ConsoleMessages, error: unknown): { title: string; detail: string | null } {
+  const m = t.common.errors;
+  if (!(error instanceof EnvRequestError)) return { title: m.unknown, detail: null };
   switch (error.kind) {
     case "network":
-      return { title: "The console server did not answer. Check that it is running and try again.", detail: null };
+      return { title: m.network, detail: null };
     case "unauthorized":
-      return { title: "Your session ended. Sign in again.", detail: null };
+      return { title: m.unauthorized, detail: null };
     case "bad_request":
-      return { title: "The engine rejected the request.", detail: error.detail };
+      return { title: m.badRequest, detail: error.detail };
     case "not_found":
-      return { title: "The engine did not find it.", detail: error.detail };
+      return { title: m.notFound, detail: error.detail };
     case "unreachable":
-      return { title: "The console cannot reach the engine.", detail: error.detail };
+      return { title: m.unreachable, detail: error.detail };
     case "malformed":
-      return { title: "The engine sent a response the console does not understand.", detail: null };
+      return { title: m.malformed, detail: null };
     case "engine":
-      return { title: `The engine answered HTTP ${error.status ?? "error"}.`, detail: error.detail };
+      return { title: format(m.engineStatus, { status: error.status ?? m.statusUnknown }), detail: error.detail };
   }
 }
 
@@ -506,7 +513,7 @@ function describeError(error: unknown): { title: string; detail: string | null }
 export function envModule(options: EnvPageOptions = {}): ConsoleModule {
   return {
     id: "env",
-    title: "Env vars",
+    title: options.messages?.title ?? en.env.title,
     path: "/env",
     render: (context) => <EnvPage context={context} {...options} />,
   };

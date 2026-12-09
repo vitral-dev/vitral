@@ -10,6 +10,9 @@ import {
   type LogsClient,
   type LogsQuery,
 } from "../../../client/logs";
+import { en } from "../../../i18n/en";
+import { format, rich, SectionMessages, useConsoleMessages } from "../../../i18n/context";
+import type { ConsoleMessages, DeepPartial, LogsMessages } from "../../../i18n/messages";
 import type { ConsoleModule, ModuleRenderContext } from "../../../registry";
 import { useConsoleRuntime } from "../../shell/runtime";
 
@@ -25,6 +28,8 @@ export interface LogsPageOptions {
   client?: LogsClient;
   /** Rows kept while following. Default 5000. */
   maxLiveRows?: number;
+  /** Text for this page only, over the `logs` section of `ConsoleMessagesProvider`. */
+  messages?: DeepPartial<LogsMessages>;
 }
 
 export interface LogsPageProps extends LogsPageOptions {
@@ -38,7 +43,17 @@ type LiveState = "off" | "connecting" | "following" | "stopped" | "ended" | "fai
  * failures). Filters live in the URL; `after` pages forward with the
  * engine's own `id` cursor; Live follows new lines over NDJSON.
  */
-export function LogsPage({ context, engineBase, fetch: transport, client, maxLiveRows = DEFAULT_MAX_LIVE_ROWS }: LogsPageProps) {
+export function LogsPage({ messages, ...props }: LogsPageProps) {
+  return (
+    <SectionMessages section="logs" messages={messages}>
+      <LogsView {...props} />
+    </SectionMessages>
+  );
+}
+
+function LogsView({ context, engineBase, fetch: transport, client, maxLiveRows = DEFAULT_MAX_LIVE_ROWS }: LogsPageProps) {
+  const t = useConsoleMessages();
+  const m = t.logs;
   const runtime = useConsoleRuntime();
   const logs = useMemo(
     () => client ?? createLogsClient({ base: engineBase, fetch: transport, onUnauthorized: () => runtime.onUnauthorized() }),
@@ -124,8 +139,8 @@ export function LogsPage({ context, engineBase, fetch: transport, client, maxLiv
   return (
     <div className="vc-page vc-page-logs">
       <header className="vc-logs-head">
-        <h1>Logs</h1>
-        <p className="vc-hint">Function output from <code>console.*</code> and call failures, as the engine stored it. Read-only.</p>
+        <h1>{m.title}</h1>
+        <p className="vc-hint">{rich(m.intro)}</p>
       </header>
 
       <FilterForm key={queryKey} query={query} onApply={(next) => go({ ...next, after: undefined })} onReset={() => go({})} />
@@ -138,34 +153,34 @@ export function LogsPage({ context, engineBase, fetch: transport, client, maxLiv
           onClick={() => setLive(following ? "stopped" : "connecting")}
         >
           <span className="vc-logs-live-dot" aria-hidden="true" />
-          Live
+          {m.live}
         </button>
         <button type="button" className="vc-button" disabled={busy} onClick={() => setReload((count) => count + 1)}>
-          Refresh
+          {t.common.refresh}
         </button>
         <button
           type="button"
           className="vc-button"
           disabled={busy || lastId === undefined}
-          title="Show the lines after the last one on this page"
+          title={m.newerLinesTitle}
           onClick={() => lastId !== undefined && go({ ...query, after: String(lastId) })}
         >
-          Newer lines
+          {m.newerLines}
         </button>
         {paged && (
           <button type="button" className="vc-button vc-button-ghost" disabled={following} onClick={() => go({ ...query, after: undefined })}>
-            Latest
+            {m.latest}
           </button>
         )}
         <p className="vc-logs-status" role="status" aria-live="polite">
-          {statusText(live, rows.length, maxLiveRows, query)}
+          {statusText(m, live, rows.length, maxLiveRows, query)}
         </p>
       </div>
 
       {error !== null && <ErrorNotice error={error} />}
 
       {loading && rows.length === 0 ? (
-        <p className="vc-logs-empty">Loading…</p>
+        <p className="vc-logs-empty">{t.common.loading}</p>
       ) : rows.length === 0 && error === null ? (
         <EmptyNotice query={query} following={following} />
       ) : rows.length > 0 ? (
@@ -179,26 +194,25 @@ function keepLast(rows: LogEntry[], max: number): LogEntry[] {
   return rows.length > max ? rows.slice(rows.length - max) : rows;
 }
 
-function statusText(live: LiveState, count: number, max: number, query: LogsQuery): string {
+function statusText(m: LogsMessages, live: LiveState, count: number, max: number, query: LogsQuery): string {
   switch (live) {
     case "connecting":
-      return "Live: connecting…";
+      return m.status.connecting;
     case "following":
-      return count >= max
-        ? `Live: following new lines (showing the latest ${max}).`
-        : "Live: following new lines. A line shows up about 2 seconds after it is written.";
+      return count >= max ? format(m.status.followingCapped, { max }) : m.status.following;
     case "stopped":
-      return "Live stopped.";
+      return m.status.stopped;
     case "ended":
-      return "The live stream ended. Turn Live on again to resume.";
+      return m.status.ended;
     case "failed":
-      return "Live stopped after an error.";
+      return m.status.failed;
     case "off":
-      return query.after !== undefined ? `Lines after #${query.after}.` : "";
+      return query.after !== undefined ? format(m.status.after, { after: query.after }) : "";
   }
 }
 
 function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (next: LogsQuery) => void; onReset: () => void }) {
+  const m = useConsoleMessages().logs.filters;
   const [draft, setDraft] = useState<LogsQuery>(query);
   const [invalid, setInvalid] = useState<string | null>(null);
   const field = (name: keyof LogsQuery) => ({
@@ -210,7 +224,7 @@ function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (n
     event.preventDefault();
     const limit = draft.limit?.trim();
     if (limit && !/^\d+$/.test(limit)) {
-      setInvalid("Limit is a whole number. The engine keeps it between 1 and 5000.");
+      setInvalid(m.invalidLimit);
       return;
     }
     setInvalid(null);
@@ -218,40 +232,40 @@ function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (n
   }
 
   return (
-    <form className="vc-logs-filters" role="search" aria-label="Log filters" onSubmit={submit}>
+    <form className="vc-logs-filters" role="search" aria-label={m.label} onSubmit={submit}>
       <label className="vc-logs-field">
-        <span className="vc-label">Function</span>
-        <input className="vc-input" name="function" autoComplete="off" spellCheck={false} placeholder="any" {...field("function")} />
+        <span className="vc-label">{m.function}</span>
+        <input className="vc-input" name="function" autoComplete="off" spellCheck={false} placeholder={m.anyPlaceholder} {...field("function")} />
       </label>
       <label className="vc-logs-field">
-        <span className="vc-label">Tenant</span>
-        <input className="vc-input" name="tenant" autoComplete="off" spellCheck={false} placeholder="any" {...field("tenant")} />
+        <span className="vc-label">{m.tenant}</span>
+        <input className="vc-input" name="tenant" autoComplete="off" spellCheck={false} placeholder={m.anyPlaceholder} {...field("tenant")} />
       </label>
       <label className="vc-logs-field vc-logs-field-narrow">
-        <span className="vc-label">Level</span>
+        <span className="vc-label">{m.level}</span>
         <select className="vc-input" name="level" {...field("level")}>
-          <option value="">Any level</option>
+          <option value="">{m.anyLevel}</option>
           {LOG_LEVELS.map((level) => (
             <option key={level} value={level}>
-              {level === "error" ? "error" : `${level} and above`}
+              {level === "error" ? level : format(m.levelAndAbove, { level })}
             </option>
           ))}
         </select>
       </label>
       <label className="vc-logs-field vc-logs-field-narrow">
-        <span className="vc-label">Since</span>
-        <input className="vc-input" name="since" autoComplete="off" spellCheck={false} placeholder="30m, 2h, 7d" {...field("since")} />
+        <span className="vc-label">{m.since}</span>
+        <input className="vc-input" name="since" autoComplete="off" spellCheck={false} placeholder={m.sincePlaceholder} {...field("since")} />
       </label>
       <label className="vc-logs-field vc-logs-field-narrow">
-        <span className="vc-label">Limit</span>
-        <input className="vc-input" name="limit" inputMode="numeric" autoComplete="off" placeholder="100" {...field("limit")} />
+        <span className="vc-label">{m.limit}</span>
+        <input className="vc-input" name="limit" inputMode="numeric" autoComplete="off" placeholder={m.limitPlaceholder} {...field("limit")} />
       </label>
       <div className="vc-logs-actions">
         <button type="submit" className="vc-button vc-button-primary">
-          Apply
+          {m.apply}
         </button>
         <button type="button" className="vc-button vc-button-ghost" onClick={onReset}>
-          Reset
+          {m.reset}
         </button>
       </div>
       {invalid && (
@@ -259,28 +273,27 @@ function FilterForm({ query, onApply, onReset }: { query: LogsQuery; onApply: (n
           {invalid}
         </p>
       )}
-      <p className="vc-hint vc-logs-hint">
-        A level includes the more severe ones. Since takes <code>30s</code>, <code>30m</code>, <code>2h</code>, <code>7d</code>, or an
-        RFC 3339 time.
-      </p>
+      <p className="vc-hint vc-logs-hint">{rich(m.hint)}</p>
     </form>
   );
 }
 
 function LogTable({ rows }: { rows: LogEntry[] }) {
+  const m = useConsoleMessages().logs;
+  const c = m.columns;
   return (
     <div className="vc-logs-table-wrap">
       <table className="vc-logs-table">
         <thead>
           <tr>
-            <th scope="col">Time (UTC)</th>
-            <th scope="col">Level</th>
-            <th scope="col">Function</th>
-            <th scope="col">Kind</th>
-            <th scope="col">Tenant</th>
-            <th scope="col">Call</th>
-            <th scope="col">Result</th>
-            <th scope="col">Message</th>
+            <th scope="col">{c.time}</th>
+            <th scope="col">{c.level}</th>
+            <th scope="col">{c.function}</th>
+            <th scope="col">{c.kind}</th>
+            <th scope="col">{c.tenant}</th>
+            <th scope="col">{c.call}</th>
+            <th scope="col">{c.result}</th>
+            <th scope="col">{c.message}</th>
           </tr>
         </thead>
         <tbody>
@@ -294,11 +307,11 @@ function LogTable({ rows }: { rows: LogEntry[] }) {
               </td>
               <td className="vc-log-function">{row.function}</td>
               <td className="vc-log-kind">{row.kind}</td>
-              <td className="vc-log-tenant">{row.tenant ?? <span className="vc-log-none">none</span>}</td>
-              <td className="vc-log-exec" title={`Call ${row.execId}: lines of one call share it`}>
+              <td className="vc-log-tenant">{row.tenant ?? <span className="vc-log-none">{m.noTenant}</span>}</td>
+              <td className="vc-log-exec" title={format(m.callTitle, { id: row.execId })}>
                 {row.execId}
               </td>
-              <td>{row.ok ? <span className="vc-log-ok">ok</span> : <span className="vc-log-failed">failed</span>}</td>
+              <td>{row.ok ? <span className="vc-log-ok">{m.ok}</span> : <span className="vc-log-failed">{m.failed}</span>}</td>
               <td className="vc-log-message">
                 <pre>{row.message}</pre>
               </td>
@@ -321,17 +334,19 @@ function displayTime(ts: string): string {
 }
 
 function EmptyNotice({ query, following }: { query: LogsQuery; following: boolean }) {
+  const m = useConsoleMessages().logs.empty;
   const filtered = Boolean(query.function || query.tenant || query.level || query.since);
   let text: string;
-  if (following) text = "No lines yet. New lines appear here while Live is on.";
-  else if (query.after !== undefined) text = `No lines after #${query.after} yet. Refresh to check again, or go back to the latest lines.`;
-  else if (filtered) text = "No log lines match these filters.";
-  else text = "No log lines yet. A line is stored when a function calls console.log (or another console method) or fails.";
+  if (following) text = m.following;
+  else if (query.after !== undefined) text = format(m.after, { after: query.after });
+  else if (filtered) text = m.filtered;
+  else text = m.none;
   return <p className="vc-logs-empty">{text}</p>;
 }
 
 function ErrorNotice({ error }: { error: unknown }) {
-  const { title, detail } = describeError(error);
+  const t = useConsoleMessages();
+  const { title, detail } = describeError(t, error);
   return (
     <div className="vc-logs-error" role="alert">
       <p className="vc-logs-error-title">{title}</p>
@@ -340,23 +355,25 @@ function ErrorNotice({ error }: { error: unknown }) {
   );
 }
 
-function describeError(error: unknown): { title: string; detail: string | null } {
-  if (!(error instanceof LogsRequestError)) return { title: "The logs could not be loaded.", detail: null };
+function describeError(t: ConsoleMessages, error: unknown): { title: string; detail: string | null } {
+  const common = t.common.errors;
+  const m = t.logs.errors;
+  if (!(error instanceof LogsRequestError)) return { title: m.unknown, detail: null };
   switch (error.kind) {
     case "network":
-      return { title: "The console server did not answer. Check that it is running and try again.", detail: null };
+      return { title: common.network, detail: null };
     case "unauthorized":
-      return { title: "Your session ended. Sign in again.", detail: null };
+      return { title: common.unauthorized, detail: null };
     case "bad_request":
-      return { title: "The engine rejected these filters.", detail: error.detail };
+      return { title: m.badRequest, detail: error.detail };
     case "unreachable":
-      return { title: "The console cannot reach the engine.", detail: error.detail };
+      return { title: common.unreachable, detail: error.detail };
     case "stream":
-      return { title: "The engine stopped the live stream after an error.", detail: error.detail };
+      return { title: m.stream, detail: error.detail };
     case "malformed":
-      return { title: "The engine sent a response the console does not understand.", detail: null };
+      return { title: common.malformed, detail: null };
     case "engine":
-      return { title: `The engine could not read the logs (HTTP ${error.status ?? "error"}).`, detail: error.detail };
+      return { title: format(m.engine, { status: error.status ?? common.statusUnknown }), detail: error.detail };
   }
 }
 
@@ -364,7 +381,7 @@ function describeError(error: unknown): { title: string; detail: string | null }
 export function logsModule(options: LogsPageOptions = {}): ConsoleModule {
   return {
     id: "logs",
-    title: "Logs",
+    title: options.messages?.title ?? en.logs.title,
     path: "/logs",
     render: (context) => <LogsPage context={context} {...options} />,
   };
