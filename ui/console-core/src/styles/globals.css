@@ -1,0 +1,80 @@
+/*
+ * Self-host globals: the data browser's semantic variables (the shadcn names
+ * in @vitral-dev/data-browser/styles.css) mapped onto the theme tokens on
+ * :root, and the document base. Only console.css imports this file; an
+ * embedding host provides these variables and its own base.
+ */
+
+/* --- Semantic variables for the data browser, from the theme tokens ------- */
+
+:root {
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--surface-1);
+  --card-foreground: var(--text);
+  --popover: var(--surface-2);
+  --popover-foreground: var(--text);
+  --muted: var(--surface-2);
+  --muted-foreground: var(--text-2);
+  --accent: var(--cobalt-wash);
+  --accent-foreground: var(--text);
+  --primary: var(--cobalt);
+  --primary-foreground: #ffffff;
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--text);
+  --border: var(--lead);
+  --input: var(--lead-strong);
+  --ring: var(--cobalt-text);
+  --radius: var(--r-sm);
+
+  /* The theme tokens have no error color; this one is console-local, used only for errors and destructive actions. */
+  --danger: #f0616d;
+  --destructive: var(--danger);
+  --destructive-foreground: var(--plomo);
+}
+
+[data-theme="light"] {
+  --ring: var(--cobalt);
+  --danger: #c4323f;
+  --destructive-foreground: #ffffff;
+}
+
+/* --- Base ------------------------------------------------------------------ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+a {
+  color: var(--cobalt-text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

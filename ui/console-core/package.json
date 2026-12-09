@@ -22,12 +22,14 @@
     "./client": "./src/client/index.ts",
     "./server": "./src/server/index.ts",
     "./oss": "./src/oss.ts",
-    "./styles.css": "./src/styles/console.css"
+    "./styles.css": "./src/styles/console.css",
+    "./embed.css": "./src/styles/embed.css"
   },
   "scripts": {
     "test": "bun test",
     "typecheck": "bun scripts/typecheck.ts",
     "build": "bun scripts/typecheck.ts && bun scripts/build.ts",
+    "embed-css": "bun scripts/embed-css.ts",
     "start": "bun src/host/main.ts",
     "dev": "bun scripts/build.ts && CONSOLE_DEV=1 bun src/host/main.ts"
   },

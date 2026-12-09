@@ -42,7 +42,11 @@ describe("brand", () => {
   });
 
   test("the console maps the data browser's semantic variables onto the theme tokens", () => {
-    const css = readFileSync(join(styles, "console.css"), "utf8");
+    // console.css and the local files it imports (the mapping lives in globals.css).
+    const entry = readFileSync(join(styles, "console.css"), "utf8");
+    expect(entry).toContain('@import "./globals.css";');
+    const local = [...entry.matchAll(/@import "\.\/([^"]+)";/g)].map((match) => readFileSync(join(styles, match[1] ?? ""), "utf8"));
+    const css = [entry, ...local].join("\n");
     for (const name of ["background", "foreground", "muted", "border", "ring", "card", "accent", "destructive", "input"]) {
       expect(css).toMatch(new RegExp(`--${name}: `));
     }
