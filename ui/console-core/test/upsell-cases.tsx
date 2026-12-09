@@ -123,7 +123,7 @@ describe("Vitral Cloud section", () => {
     for (const [index, card] of cards.entries()) {
       const feature = CLOUD_FEATURES[index]!;
       expect(within(card).getByRole("heading", { level: 2 }).textContent).toBe(feature.name);
-      expect(within(card).getByText("Available on Vitral Cloud")).toBeTruthy();
+      expect(within(card).getByText("Vitral Cloud product")).toBeTruthy();
       const text = card.querySelector(".vc-cloud-card-text")?.textContent ?? "";
       expect(text.length).toBeGreaterThan(10);
       const link = within(card).getByRole("link");
@@ -158,7 +158,7 @@ describe("Vitral Cloud section", () => {
     render(<CloudUpsellPage />);
     const text = document.body.textContent ?? "";
     expect(text).toContain("Durable integrations and workflows on Vitral Cloud.");
-    for (const pattern of [/[$€£]\s*\d/, /\d+\s*(%|\/\s*mo|per month)/i, /\b(free|pro|team|enterprise|starter|business plan)\b/i, /\b(20\d\d|coming soon|beta|generally available|GA\b|launch)/i, /\b(limit|quota|unlimited)\b/i]) {
+    for (const pattern of [/[$€£]\s*\d/, /\d+\s*(%|\/\s*mo|per month)/i, /\b(free|pro|team|enterprise|starter|business plan)\b/i, /\b(20\d\d|coming soon|beta|generally available|GA\b|launch)/i, /\b(limit|quota|unlimited)\b/i, /\b(available on|runs? on vitral cloud)\b/i]) {
       expect(text).not.toMatch(pattern);
     }
   });

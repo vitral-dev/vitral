@@ -510,8 +510,8 @@ export const en: ConsoleMessages = {
   upsell: {
     title: "Vitral Cloud",
     intro:
-      "These products run on Vitral Cloud, the hosted Vitral service. They are not part of the self-hosted engine, and this console works the same without them.",
-    available: "Available on Vitral Cloud",
+      "Vitral Cloud is the hosted Vitral service. The products below are part of Vitral Cloud, not of the self-hosted engine, and some are still being rolled out. This console works the same without them.",
+    available: "Vitral Cloud product",
     tryCloud: "Try Vitral Cloud",
     seePlans: "See plans",
     docs: "Read the docs",
