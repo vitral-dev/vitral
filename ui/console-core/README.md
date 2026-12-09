@@ -167,7 +167,7 @@ The theme (dark by default, or light) is stored in a plain `vitral_console_theme
 | `./pages/keys` | `KeysPage`, `keysModule`, and the keys client (`createKeysClient`). |
 | `./pages/sql-readers` | `SqlReadersPage`, `sqlReadersModule`, and the SQL readers client (`createSqlReadersClient`). |
 | `./pages/metrics` | `MetricsPage`, `metricsModule`, and the metrics client (`createMetricsClient`). |
-| `./i18n` | `ConsoleMessagesProvider`, `useConsoleMessages`, the English catalog (`en`), the `ConsoleMessages` and `DeepPartial` types, and the `format`/`rich`/`plural` helpers. See "Translating the console". |
+| `./i18n` | `ConsoleMessagesProvider`, `SectionMessages`, `useConsoleMessages`, `useConsoleLocale`, the English catalog (`en`), `mergeMessages`, the `format`/`rich`/`plural` helpers, and the types `ConsoleMessages`, `DeepPartial`, `ConsoleMessagesProviderProps`, `PluralMessage`, and one per section (`CommonMessages`, `CommonErrorMessages`, `ShellMessages`, `LoginMessages`, `LogsMessages`, `KeysMessages`, `EnvMessages`, `SqlReadersMessages`, `MetricsMessages`). See "Translating the console". |
 | `./client` | Same-origin fetch helpers, the session client, the data browser adapters, the logs client, the env client, the keys client, the SQL readers client, and the metrics client. |
 | `./server` | `createConsoleServer` (standard `Request`/`Response`, Web Crypto; `metricsToken` for the metrics route), session sealing, the engine route allowlist (`OSS_ENGINE_ROUTES`), and config parsing. |
 | `./styles.css` | Console theme tokens, Geist fonts, the data browser styles, and the shell. |
@@ -213,12 +213,13 @@ const es: DeepPartial<ConsoleMessages> = {
 - **Catalog**: `src/i18n/en.ts` holds every English string, in sections: `common` (shared buttons and engine error reasons), `shell` (navigation, sign-in, theme toggle, document title), `logs`, `keys`, `env`, `sqlReaders`, and `metrics`. `ConsoleMessages` in `src/i18n/messages.ts` is its type.
 - **Placeholders**: `{name}` is filled in by the console; keep it in the translation. Text between backticks is shown as code (a command, a path, an environment variable): keep those tokens as they are.
 - **Counts**: messages that depend on a count have `one` and `other` forms.
-- **Locale**: `locale` sets how the metrics page formats numbers and the time of the last refresh. Without it, the formats are the ones shown today.
-- **Navigation**: a module's navigation label and document title are its `title`. `shell.moduleTitles` renames a module by id (`{ logs: "Registros" }`) without touching the module.
+- **Stable objects**: the provider merges its `messages` whenever the object changes. Define the catalog at module level or memoize it (`useMemo`) so it is not rebuilt on every render.
+- **Locale**: `locale` sets how the metrics page formats numbers and the time of the last refresh. Without it, or with a tag `Intl` rejects, the formats are the ones shown today.
+- **Navigation**: a module's navigation label and document title follow one rule, first match wins: `shell.moduleTitles[id]` (`{ logs: "Registros" }`); then the module's own `title` when it is not the built-in English one (a page's `messages.title`, or a host's module); then, for the logs, keys, env vars, SQL readers, and metrics pages, their section's `title` (`logs.title`); then the module's `title`.
 - **One page**: each page's options take `messages` for that page's section only (`logsModule({ messages: { title: "Registros" } })`, or `ossModules({ logs: { messages } })`). They win over the provider for that page and also set the module's title.
 - **Shell props**: `editionLabel`, `identityLabel`, and `identityTitle` on `ConsoleApp` or `Shell` still win over the catalog.
 
-The data browser page has its own catalog: pass `messages` and `locale` in its options. A test (`test/i18n-literals.test.ts`) fails when the shell or one of these pages gains a hard-coded string in JSX; add the text to the catalog instead.
+The data browser page has its own catalog: pass `messages` and `locale` in its options. A test (`test/i18n-literals.test.ts`) fails when the shell or one of these pages gains a hard-coded string in JSX: text children, string expressions rendered as children, and string literals in any attribute or component prop (`title`, `placeholder`, `text`, `empty`, `headers={[…]}`, …) except non-visible ones such as `className`, `key`, `href`, and `data-*`. Add the text to the catalog instead. It does not check text built in plain TypeScript outside JSX (error and notice functions, status and validation messages); review those by hand.
 
 `src/host/main.ts` is the self-host entry (`Bun.serve`). It is not exported; another host mounts `createConsoleServer(...).fetch` or provides its own server. A host with an idle timeout passes `onStream` in the second argument of `fetch` and lifts the timeout there, as `main.ts` does for the log follow.
 

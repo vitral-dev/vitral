@@ -24,7 +24,7 @@ import { keysModule } from "../src/ui/pages/keys";
 import { logsModule } from "../src/ui/pages/logs";
 import { metricsModule } from "../src/ui/pages/metrics";
 import { sqlReadersModule } from "../src/ui/pages/sql-readers";
-import { ConsoleApp } from "../src/ui/shell";
+import { ConsoleApp, moduleTitle } from "../src/ui/shell";
 import { engineJson } from "./helpers";
 import { metricsSnapshot } from "./metrics-engine";
 
@@ -180,8 +180,8 @@ describe("console text from a provider", () => {
     ));
     expect(await screen.findByRole("heading", { level: 1, name: "Registros" })).toBeTruthy();
     const nav = screen.getByRole("navigation", { name: "Consola" });
-    // `moduleTitles` renames Logs; Keys has no entry and keeps its module title.
-    expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual(["Registros", "Keys"]);
+    // `moduleTitles` renames Logs; Keys has no entry there and takes the catalog's `keys.title`.
+    expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual(["Registros", "Claves"]);
     expect(screen.getByRole("button", { name: "Cerrar sesión" })).toBeTruthy();
     expect(screen.getByText("Autoalojado")).toBeTruthy();
     expect(screen.getByTitle("Signed in with the admin token").textContent).toBe("Operator");
@@ -218,6 +218,24 @@ describe("console text from a provider", () => {
     );
     expect(screen.getByText("Acme edition")).toBeTruthy();
     expect(screen.queryByText("Autoalojado")).toBeNull();
+  });
+
+  test("module titles: moduleTitles, then a non-default module title, then the catalog section, then the module title", () => {
+    const messages = mergeMessages(en, {
+      shell: { moduleTitles: { env: "Entorno" } },
+      logs: { title: "Registros" },
+      env: { title: "Variables" },
+    } satisfies DeepPartial<ConsoleMessages>);
+    // 1. `shell.moduleTitles` wins over everything.
+    expect(moduleTitle(envModule({ client: envClient, messages: { title: "Vars" } }), messages)).toBe("Entorno");
+    // 2. A title the page options set wins over the catalog section.
+    expect(moduleTitle(logsModule({ client: logsClient, messages: { title: "Bitácora" } }), messages)).toBe("Bitácora");
+    // 3. A built-in page with its default title takes the catalog section's title.
+    expect(moduleTitle(logsModule({ client: logsClient }), messages)).toBe("Registros");
+    // 4. Nothing translated, or a module the catalog has no section for: its own title.
+    expect(moduleTitle(keysModule({ client: keysClient }), messages)).toBe("Keys");
+    const reports: ConsoleModule = { id: "acme:reports", title: "Reports", path: "/reports", render: () => null };
+    expect(moduleTitle(reports, messages)).toBe("Reports");
   });
 
   test("a page's own messages win over the provider for that page", async () => {
@@ -271,5 +289,12 @@ describe("console text from a provider", () => {
     expect(cpu?.nextElementSibling?.textContent).toBe("42 %");
     const process = within(pressure).getAllByText("Process CPU time").find((item) => item.tagName === "DT");
     expect(process?.nextElementSibling?.textContent).toBe("12,5 seg");
+  });
+
+  test("an invalid locale falls back to the built-in metrics formats", async () => {
+    go("/metrics");
+    app([metricsModule({ client: metricsClient })], (node) => <ConsoleMessagesProvider locale="not a locale!">{node}</ConsoleMessagesProvider>);
+    const counters = await screen.findByRole("table", { name: "Counters" });
+    expect(counters.querySelector('tr[data-counter="client_calls"] td:last-child')?.textContent).toBe("1,234");
   });
 });

@@ -25,7 +25,8 @@ export interface ConsoleAppProps extends ShellLabels {
 export function ConsoleApp({ console: definition, session, editionLabel, identityLabel, identityTitle }: ConsoleAppProps) {
   const client = useMemo(() => session ?? createSessionClient(), [session]);
   const location = useConsoleLocation();
-  const t = useConsoleMessages().shell;
+  const messages = useConsoleMessages();
+  const t = messages.shell;
 
   const runtime = useMemo<ConsoleRuntime>(
     () => ({
@@ -48,7 +49,7 @@ export function ConsoleApp({ console: definition, session, editionLabel, identit
   const title = isLogin
     ? t.login.documentTitle
     : active
-      ? moduleTitle(active, t.moduleTitles)
+      ? moduleTitle(active, messages)
       : atRoot
         ? t.homeTitle
         : t.notFoundTitle;
