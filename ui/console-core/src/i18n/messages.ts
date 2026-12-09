@@ -149,7 +149,11 @@ export interface LogsMessages {
     after: string;
     filtered: string;
     none: string;
+    /** `{tenant}`. With the `fixedTenant` page option and no other filter. */
+    noneTenant: string;
   };
+  /** `{tenant}`. Shown above the filters with the `fixedTenant` page option. */
+  fixedTenant: string;
   errors: {
     unknown: string;
     badRequest: string;
@@ -197,11 +201,19 @@ export interface KeysMessages {
   /** `{name}` */
   confirmLabel: string;
   invalidReference: string;
+  /** The page intro when the data-browser key section is hidden (`dataBrowserKeys: false`). */
+  introApiOnly: string;
+  /** `{reason}`. Accessible name of the note on a key row a host made read-only (`reservedNames`). */
+  readOnlyLabel: string;
   api: KeyFamilyMessages & {
     tenant: string;
     tenantPlaceholder: string;
     /** `{max}` */
     formHint: string;
+    /** `{max}`, `{tenant}`. The form hint with the `fixedTenant` page option. */
+    formHintTenant: string;
+    /** `{tenant}`. The empty list with the `fixedTenant` page option. */
+    emptyTenant: string;
     columns: {
       name: string;
       prefix: string;
@@ -234,6 +246,8 @@ export interface KeysMessages {
 export interface EnvMessages {
   title: string;
   intro: string;
+  /** Shown under the intro with the `readOnly` page option. */
+  readOnly: string;
   formLabel: string;
   name: string;
   value: string;
@@ -254,6 +268,8 @@ export interface EnvMessages {
   notRemoved: string;
   loadFailed: string;
   empty: string;
+  /** The empty list with the `readOnly` page option (no form to point to). */
+  emptyReadOnly: string;
   columns: {
     name: string;
     source: string;
@@ -284,6 +300,10 @@ export interface EnvMessages {
   /** `{name}` */
   hideLabel: string;
   emptyString: string;
+  /** `{name}`, `{reason}`. Accessible name of the note on a row a host locked (`lockedNames`). */
+  lockedLabel: string;
+  /** Accessible name of the host's `notice` banner. */
+  noticeLabel: string;
   legend: {
     label: string;
     container: string;
@@ -295,6 +315,8 @@ export interface EnvMessages {
 export interface SqlReadersMessages {
   title: string;
   intro: string;
+  /** Shown under the intro with the `readOnly` page option. */
+  readOnly: string;
   create: {
     heading: string;
     formLabel: string;
@@ -308,6 +330,8 @@ export interface SqlReadersMessages {
     submit: string;
     /** `{maxName}`, `{maxConnections}`, `{maxIps}` */
     hint: string;
+    /** `{maxName}`, `{maxConnections}`, `{maxIps}`, `{tenants}`. The hint with the `fixedTenants` page option. */
+    hintFixedTenants: string;
   };
   problems: {
     nameRequired: string;
@@ -327,6 +351,8 @@ export interface SqlReadersMessages {
     tableLabel: string;
     loadFailed: string;
     empty: string;
+    /** The empty list with the `readOnly` page option (no create form to point to). */
+    emptyReadOnly: string;
     columns: {
       role: string;
       tenants: string;
@@ -408,6 +434,10 @@ export interface MetricsMessages {
   updatedAt: string;
   notReported: string;
   none: string;
+  /** `{tenant}`. Shown under the intro with the `tenant` page option. */
+  tenantScope: string;
+  /** Label of a section whose figures cover every tenant, with the `tenant` page option. */
+  engineWide: string;
   jobs: {
     title: string;
     missing: string;
@@ -433,6 +463,8 @@ export interface MetricsMessages {
     missing: string;
     off: string;
     noneFiring: string;
+    /** `{tenant}` */
+    noneFiringTenant: string;
     firingLabel: string;
     rule: string;
     tenant: string;
@@ -474,6 +506,10 @@ export interface MetricsMessages {
     /** `{count}` */
     tracked: string;
     noCalls: string;
+    /** `{tenant}`. The hint with the `tenant` page option. */
+    hintTenant: string;
+    /** `{tenant}`. The tenant is not among the tenants the engine reports. */
+    tenantNotReported: string;
     tableLabel: string;
     tenant: string;
     calls: string;

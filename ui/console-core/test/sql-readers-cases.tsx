@@ -594,3 +594,97 @@ describe("SQL readers page through the console server", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });
+
+describe("SQL readers page with fixed tenants", () => {
+  test("default: the tenants field is shown and what is typed there is sent", async () => {
+    const { client, calls } = fakeClient();
+    renderReaders(client);
+    await loaded();
+    expect(within(screen.getByRole("form", { name: "Create a SQL reader" })).getByLabelText("Tenants (optional)")).toBeTruthy();
+    fillCreate({ name: "typed", tenants: "acme\nbeta" });
+    await waitFor(() => expect(calls.create).toEqual([{ name: "typed", tenants: ["acme", "beta"], allowedIps: [], connections: 5 }]));
+  });
+
+  test("fixedTenants hides the tenants field and always sends those tenants", async () => {
+    const { client, calls } = fakeClient();
+    go("/sql-readers");
+    render(
+      <ConsoleApp
+        console={createConsole({ modules: [sqlReadersModule({ client, clipboard: fakeClipboard().clipboard, fixedTenants: ["acme", "acme-eu"] })] })}
+        session={session}
+      />,
+    );
+    await loaded();
+    const form = screen.getByRole("form", { name: "Create a SQL reader" });
+    expect(within(form).queryByLabelText("Tenants (optional)")).toBeNull();
+    expect(form.querySelector("textarea[name=tenants]")).toBeNull();
+    expect(form.textContent).toContain("Readers created here see only these tenants: acme, acme-eu.");
+
+    fillCreate({ name: "reports", allowedIps: "203.0.113.0/24" });
+    await waitFor(() => expect(calls.create).toEqual([{ name: "reports", tenants: ["acme", "acme-eu"], allowedIps: ["203.0.113.0/24"], connections: 5 }]));
+    expect(await screen.findByRole("region", { name: "New SQL reader" })).toBeTruthy();
+  });
+});
+
+describe("SQL readers page, read-only", () => {
+  const NOTE = "SQL readers are managed elsewhere. This page lists them but cannot create, change, or revoke them.";
+
+  function renderReadOnly(client: SqlReadersClient) {
+    go("/sql-readers");
+    return render(<ConsoleApp console={createConsole({ modules: [sqlReadersModule({ client, clipboard: fakeClipboard().clipboard, readOnly: true })] })} session={session} />);
+  }
+
+  test("default: the create form, the actions column, and no read-only note", async () => {
+    const { client } = fakeClient();
+    renderReaders(client);
+    await loaded();
+    expect(screen.getByRole("form", { name: "Create a SQL reader" })).toBeTruthy();
+    expect(within(table()).getByRole("columnheader", { name: "Actions" })).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(document.querySelector(".vc-page-read-only")).toBeNull();
+  });
+
+  test("lists readers with a note, and no create, allowed-IPs, or revoke controls", async () => {
+    const { client, calls } = fakeClient();
+    renderReadOnly(client);
+    await loaded();
+    expect(screen.getByRole("note").textContent).toBe(NOTE);
+    expect(screen.queryByRole("form", { name: "Create a SQL reader" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Create a reader" })).toBeNull();
+    expect(within(table()).getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Role", "Tenants", "Allowed IPs", "Created (UTC)", "Status"]);
+    for (const role of [METABASE, AGENCY]) {
+      expect(row(role).querySelectorAll("td")).toHaveLength(5);
+      expect(within(row(role)).queryByRole("button")).toBeNull();
+    }
+    // The only button left on the page is Refresh.
+    const main = document.querySelector<HTMLElement>(".vc-page-sql-readers");
+    expect(within(main!).getAllByRole("button").map((button) => button.textContent)).toEqual(["Refresh"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(calls.list).toBe(2));
+    await loaded();
+    expect(calls.create).toEqual([]);
+    expect(calls.setAllowedIps).toEqual([]);
+    expect(calls.revoke).toEqual([]);
+  });
+
+  test("an empty list does not point to a create form", async () => {
+    const { client } = fakeClient({}, { readers: [] });
+    renderReadOnly(client);
+    expect((await screen.findByText("No SQL readers yet.")).textContent).toBe("No SQL readers yet.");
+    expect(screen.queryByText(/Create one above/)).toBeNull();
+  });
+
+  test("the note comes from the catalog", async () => {
+    const { client } = fakeClient();
+    go("/sql-readers");
+    render(
+      <ConsoleApp
+        console={createConsole({ modules: [sqlReadersModule({ client, readOnly: true, messages: { readOnly: "Readers are managed by the host." } })] })}
+        session={session}
+      />,
+    );
+    await loaded();
+    expect(screen.getByRole("note").textContent).toBe("Readers are managed by the host.");
+  });
+});

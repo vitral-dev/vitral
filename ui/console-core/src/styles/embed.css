@@ -1180,3 +1180,24 @@
   font-size: 0.8125rem;
   margin-bottom: 0.5rem;
 }
+
+/* Host page options (only rendered when a host sets them). */
+.vc-embed .vc-page-notice {
+  padding: 0.875rem;
+  border: 1px solid var(--amber-text);
+  border-radius: var(--r);
+  background: var(--amber-wash);
+}
+
+.vc-embed .vc-page-notice > :first-child {
+  margin-top: 0;
+}
+
+.vc-embed .vc-page-notice > :last-child {
+  margin-bottom: 0;
+}
+
+.vc-embed .vc-metrics-engine-wide {
+  align-self: flex-start;
+  margin: 0;
+}

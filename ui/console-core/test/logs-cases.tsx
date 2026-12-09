@@ -289,3 +289,72 @@ describe("logs page through the console server", () => {
     expect(document.body.innerHTML).not.toContain(ADMIN_TOKEN);
   });
 });
+
+describe("logs page with a fixed tenant", () => {
+  const ACME_ROWS = ROWS.filter((row) => row.tenant === "acme");
+
+  function renderFixed(client: LogsClient, path = "/logs") {
+    go(path);
+    return render(<ConsoleApp console={createConsole({ modules: [logsModule({ client, fixedTenant: "acme" })] })} session={session} />);
+  }
+
+  test("default: the tenant filter, the tenant column, and no tenant note", async () => {
+    const { client } = fakeClient();
+    renderLogs(client);
+    await waitFor(() => expect(bodyRows()).toHaveLength(5));
+    expect(within(screen.getByRole("search", { name: "Log filters" })).getByLabelText("Tenant")).toBeTruthy();
+    expect([...document.querySelectorAll("thead th")].map((cell) => cell.textContent)).toContain("Tenant");
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
+  test("every request carries the tenant; the filter and column are hidden; a note says what is shown", async () => {
+    const { client, lists } = fakeClient(async () => ACME_ROWS);
+    renderFixed(client);
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    expect(lists).toEqual([{ tenant: "acme" }]);
+    const form = screen.getByRole("search", { name: "Log filters" });
+    expect(within(form).queryByLabelText("Tenant")).toBeNull();
+    expect([...document.querySelectorAll("thead th")].map((cell) => cell.textContent)).toEqual(["Time (UTC)", "Level", "Function", "Kind", "Call", "Result", "Message"]);
+    expect(document.querySelector(".vc-log-tenant")).toBeNull();
+    const note = screen.getByRole("note");
+    expect(note.textContent).toBe("Lines are limited to tenant acme. Lines without a tenant are not shown.");
+    expect(note.querySelector("code")?.textContent).toBe("acme");
+  });
+
+  test("filters and paging never write `tenant` to the URL, and a tenant in the URL is ignored", async () => {
+    const { client, lists, follows } = fakeClient(async (query) => (query.after ? [] : ACME_ROWS));
+    renderFixed(client, "/logs?tenant=beta&level=info");
+    await waitFor(() => expect(lists).toEqual([{ level: "info", tenant: "acme" }]));
+
+    const form = screen.getByRole("search", { name: "Log filters" });
+    fireEvent.change(within(form).getByLabelText("Function"), { target: { value: "charge" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(window.location.search).toBe("?function=charge&level=info"));
+    await waitFor(() => expect(lists.at(-1)).toEqual({ function: "charge", level: "info", tenant: "acme" }));
+
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: "Newer lines" }));
+    await waitFor(() => expect(window.location.search).toBe("?function=charge&level=info&after=3"));
+    await waitFor(() => expect(lists.at(-1)).toEqual({ function: "charge", level: "info", after: "3", tenant: "acme" }));
+    fireEvent.click(screen.getByRole("button", { name: "Latest" }));
+    await waitFor(() => expect(window.location.search).toBe("?function=charge&level=info"));
+
+    fireEvent.click(within(screen.getByRole("search", { name: "Log filters" })).getByRole("button", { name: "Reset" }));
+    await waitFor(() => expect(window.location.search).toBe(""));
+    await waitFor(() => expect(lists.at(-1)).toEqual({ tenant: "acme" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Live" }));
+    await waitFor(() => expect(follows).toHaveLength(1));
+    expect(follows[0]?.query).toEqual({ tenant: "acme" });
+    expect(window.location.search).not.toContain("tenant");
+  });
+
+  test("the empty text names the tenant and says lines without one are not shown", async () => {
+    renderFixed(fakeClient(async () => []).client);
+    expect(await screen.findByText("No log lines for tenant acme yet. Lines without a tenant are not shown here.")).toBeTruthy();
+    cleanup();
+    // Another filter on top still reads as a filter.
+    renderFixed(fakeClient(async () => []).client, "/logs?function=nothing");
+    expect(await screen.findByText("No log lines match these filters.")).toBeTruthy();
+  });
+});
