@@ -15,7 +15,8 @@
 
 ## About
 
-Vitral is a Rust layer on Postgres. You write queries and mutations in TypeScript.
+Vitral is the reactive backend on Postgres. Write TypeScript functions, get live queries.
+The engine is a single Rust binary.
 When the data changes, Vitral updates the screens of connected users in real time over WebSocket, without
 Redis, queues or a hand-rolled pub/sub.
 
@@ -24,7 +25,7 @@ infrastructure.
 
 ## Why Vitral
 
-- Reactive queries that update live on Postgres
+- Live queries on Postgres: screens update when the data they read changes
 - Queries and mutations written in TypeScript
 - No Redis or pub/sub to operate
 - Your jobs and scripts can write straight to Postgres and connected apps update live (beta,
