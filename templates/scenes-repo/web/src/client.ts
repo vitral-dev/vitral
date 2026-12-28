@@ -15,6 +15,8 @@ export const client = new VitralClient(url);
 //
 // For real users, replace the token with your provider's JWT:
 //   client.setAuth(async ({ forceRefresh } = { forceRefresh: false }) => getJwtFromYourProvider(forceRefresh));
+// With Vitral's native auth, prefer a front end with a server and its HttpOnly cookie proxy: this app is a
+// static SPA, so its refresh token would be in localStorage (see "Sign real users in" in web/README.md).
 // A server key (`vtk_...`) or the admin token never goes into code the browser runs.
 if (import.meta.env.MODE === "development") {
   const token = import.meta.env.VITE_VITRAL_DEV_TOKEN;

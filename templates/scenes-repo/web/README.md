@@ -98,6 +98,17 @@ provider's JWT instead of the development token:
 client.setAuth(async ({ forceRefresh } = { forceRefresh: false }) => getJwtFromYourProvider(forceRefresh));
 ```
 
+**With native auth, prefer a front end that has a server.** This app is a static SPA: nothing of it runs on
+a server, so it cannot keep a session in an HttpOnly cookie. If your front end has a server (Next.js, SvelteKit,
+Remix, Hono, Express, Bun, …), use Vitral's
+[HttpOnly cookie proxy](https://github.com/vitral-dev/vitral/blob/main/client/auth/README.md#apps-with-a-server-httponly-cookie-proxy):
+a route on your server keeps the refresh token in a cookie that JavaScript cannot read. If you stay with a
+static SPA, use
+[direct mode](https://github.com/vitral-dev/vitral/blob/main/client/auth/README.md#static-spas-without-a-server-direct-mode):
+the refresh token is then in `localStorage`, where an XSS or a compromised dependency can read it, so set a
+strict CSP and keep third-party scripts off the page. Both are in `@vitral-dev/auth`, which is not on npm
+either: [build its tarball](https://github.com/vitral-dev/vitral/blob/main/scripts/sdk/README.md) from the Vitral repository.
+
 Add your production origin to `allowedOrigins`. A user also needs a row in `members` for the tenant (a
 project key calls `memberAdd` for them, as above, or an admin of the tenant does).
 

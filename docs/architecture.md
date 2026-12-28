@@ -38,7 +38,9 @@ Nothing runs without a credential. There are two kinds:
   user auth, only server keys. They come from an OIDC provider (`providers`, below), or from the
   engine's built-in auth (`native`): email and password, Google and GitHub, magic link and email
   OTP, TOTP with backup codes, and passkeys, with sessions and refresh tokens. The built-in auth
-  is described in [operations/auth-area.md](operations/auth-area.md).
+  is described in [operations/auth-area.md](operations/auth-area.md). Its client is `@vitral-dev/auth`:
+  an app with a server should use its HttpOnly cookie proxy, so the refresh token never reaches
+  JavaScript ([client/auth/README.md](../client/auth/README.md)).
 
 ```json
 { "providers": [ { "issuer": "https://clerk.example.com", "applicationID": "vitral",
@@ -161,6 +163,8 @@ function Tasks({ tenantId }: { tenantId: string }) {
   (`useQuery(api.listTasks, { tenantId: 1 })` is a type error); a name whose type is not a
   `FunctionRef` (for example `unknown`) takes any arguments and returns `any`. The type-level test
   is `client/api-types.check.ts`: `cd client && npx -p typescript tsc -p tsconfig.types.json`.
+- With the built-in auth, `auth.attach(client)` from `@vitral-dev/auth` calls `setAuth` for you: see its
+  [setup](../client/auth/README.md#setup), which starts with the HttpOnly cookie proxy for apps with a server.
 - `client.setAuth(fetchToken)` re-authenticates on every reconnect and before the JWT expires
   (`forceRefresh: true`); `client.clearAuth()` signs out. Changing the identity re-subscribes
   everything. If the token expires anyway (a `token expired` frame: a throttled background tab,

@@ -23,6 +23,9 @@ a Vitral engine runs them against Postgres and pushes live query results to your
    adopt the engine's `scenes/orgs/orgs.ts` (invitations) or install the members component, delete it.
 4. For real users to sign in, configure the engine's auth (`auth.config.json` for an external
    provider, or native auth). See the [auth doc](https://github.com/vitral-dev/vitral/blob/main/docs/operations/auth-area.md).
+   With native auth, a front end that has a server should use the
+   [HttpOnly cookie proxy](https://github.com/vitral-dev/vitral/blob/main/client/auth/README.md#apps-with-a-server-httponly-cookie-proxy);
+   `web/` is a static SPA (`web/README.md`, "Sign real users in").
 
 ## Front end
 

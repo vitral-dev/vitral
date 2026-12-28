@@ -268,8 +268,9 @@ token. A provider JWT is 401 `invalid token`, including when its `sub` equals a 
 State-changing auth routes are POST. `GET /auth/.well-known/jwks.json` is unchanged and does
 not grow an origin check. On the session routes and the password routes, a request that carries `Origin` must have
 that origin in `allowedOrigins` or the response is 403 `origin not allowed`. An allowed
-origin gets `Access-Control-Allow-Origin`. There is no cookie and no proxy: the refresh is
-the JSON field above.
+origin gets `Access-Control-Allow-Origin`. The engine sets no cookie: the refresh is the JSON field
+above. A web app with a server should keep it out of the browser with the HttpOnly cookie proxy
+(`@vitral-dev/auth/server`); see [auth-client.md](auth-client.md#proxy-mode).
 
 ## Session liveness
 
