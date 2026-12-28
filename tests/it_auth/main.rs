@@ -21,6 +21,7 @@ mod auth_incident;
 mod auth_native;
 mod auth_notice;
 mod auth_oauth;
+mod auth_oauth_claude;
 mod auth_passkey;
 mod auth_password;
 mod auth_sessions;

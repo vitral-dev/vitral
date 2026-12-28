@@ -156,6 +156,9 @@ pub struct Factors {
     pub verified_email: u64,
     pub google: u64,
     pub github: u64,
+    /// Omitted when 0: a report without Claude accounts reads the same as before the field existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claude: u64,
     pub totp: u64,
     pub disabled: u64,
 }
@@ -189,6 +192,10 @@ pub struct Report {
     /// The records were already committed. With `true` the field is omitted: the usual report.
     #[serde(default = "audit_default", skip_serializing_if = "audit_ok")]
     pub audit_written: bool,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 fn audit_default() -> bool {
@@ -386,7 +393,7 @@ fn parse_record(line_no: u64, text: &str, has_master: bool) -> Result<Record, Re
                     return Err(reject(uid, "bad_provider"));
                 };
                 let provider = match map.get("provider").and_then(Value::as_str) {
-                    Some(name @ ("google" | "github")) => name.to_string(),
+                    Some(name @ ("google" | "github" | "claude")) => name.to_string(),
                     _ => return Err(reject(uid, "bad_provider")),
                 };
                 let Some(id) = map.get("providerAccountId").and_then(Value::as_str) else {
@@ -604,6 +611,9 @@ fn count_factors(factors: &mut Factors, record: &Record) {
     }
     if record.accounts.iter().any(|(provider, _)| provider == "github") {
         factors.github += 1;
+    }
+    if record.accounts.iter().any(|(provider, _)| provider == "claude") {
+        factors.claude += 1;
     }
     if record.totp_secret.is_some() {
         factors.totp += 1;
@@ -884,6 +894,7 @@ mod tests {
             (r#"{"userId":"u1","accounts":[{"provider":"apple","providerAccountId":"1"}]}"#, "bad_provider"),
             (r#"{"userId":"u1","accounts":[{"provider":"github","providerAccountId":"abc"}]}"#, "bad_account_id"),
             (r#"{"userId":"u1","accounts":[{"provider":"google","providerAccountId":""}]}"#, "bad_account_id"),
+            (r#"{"userId":"u1","accounts":[{"provider":"claude","providerAccountId":"with space"}]}"#, "bad_account_id"),
             (r#"{"userId":"u1","verifiedEmails":["a@x.com"],"totp":{"secretBase32":"JBSWY3DPEHPK3PXP","digits":8}}"#, "totp_params"),
             (r#"{"userId":"u1","verifiedEmails":["a@x.com"],"totp":{"secretBase32":"JBSWY3DPEHPK3PXP","algorithm":"SHA256"}}"#, "totp_params"),
             (r#"{"userId":"u1","verifiedEmails":["a@x.com"],"totp":{"secretBase32":"JBSWY3DP"}}"#, "bad_totp_secret"),
@@ -909,14 +920,15 @@ mod tests {
     #[test]
     fn full_record_passes() {
         let text = format!(
-            r#"{{"userId":"usr_1","verifiedEmails":["Ana@Example.com"],"password":{{"format":"better-auth-scrypt","hash":"{}"}},"accounts":[{{"provider":"google","providerAccountId":"108"}},{{"provider":"github","providerAccountId":"583231"}}],"totp":{{"secretBase32":"jbswy3dpehpk3pxp====","digits":6,"period":30,"algorithm":"SHA1"}},"disabled":true}}"#,
+            r#"{{"userId":"usr_1","verifiedEmails":["Ana@Example.com"],"password":{{"format":"better-auth-scrypt","hash":"{}"}},"accounts":[{{"provider":"google","providerAccountId":"108"}},{{"provider":"github","providerAccountId":"583231"}},{{"provider":"claude","providerAccountId":"Sub-aB_9"}}],"totp":{{"secretBase32":"jbswy3dpehpk3pxp====","digits":6,"period":30,"algorithm":"SHA1"}},"disabled":true}}"#,
             ba_hash()
         );
         let record = parse(&text).unwrap();
         assert_eq!(record.user_id, "usr_1");
         assert_eq!(record.emails, vec!["ana@example.com".to_string()]);
         assert!(record.phc.as_deref().unwrap().starts_with("$scrypt$ln=14,r=16,p=1$"));
-        assert_eq!(record.accounts.len(), 2);
+        assert_eq!(record.accounts.len(), 3);
+        assert_eq!(record.accounts[2], ("claude".to_string(), "Sub-aB_9".to_string()));
         assert_eq!(record.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
         assert!(record.disabled);
         let debug = format!("{record:?}");
@@ -949,6 +961,8 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert!(json.get("lastLine").is_none());
         assert_eq!(json["format"], 1);
+        assert!(json["factors"].get("claude").is_none(), "without Claude accounts the report keeps its old shape");
+        assert_eq!(serde_json::from_value::<Report>(json.clone()).unwrap().factors.claude, 0);
         assert!(json.get("auditWritten").is_none(), "with the audit written the field is omitted");
         report.audit_written = false;
         assert_eq!(report.exit_code(), 3, "conflicts are not hidden behind 4");

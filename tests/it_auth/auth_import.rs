@@ -116,7 +116,8 @@ async fn main_records() -> Vec<Value> {
         json!({"userId": "usr_totp", "verifiedEmails": ["totp@x.test"], "password": {"format": "phc", "hash": phc},
                "totp": {"secretBase32": TOTP_SECRET, "digits": 6, "period": 30, "algorithm": "SHA1"}}),
         json!({"userId": "usr_dis", "verifiedEmails": ["dis@x.test"], "password": {"format": "phc", "hash": phc}, "disabled": true}),
-        json!({"userId": "usr_go", "accounts": [{"provider": "google", "providerAccountId": "1083"}]}),
+        json!({"userId": "usr_go", "accounts": [{"provider": "google", "providerAccountId": "1083"},
+                                                {"provider": "claude", "providerAccountId": "Pairwise-Sub_1"}]}),
         json!({"userId": "usr_c1", "verifiedEmails": ["taken@x.test"]}),
         json!({"userId": "usr_c2", "accounts": [{"provider": "github", "providerAccountId": "999"}]}),
         json!({"userId": "usr_exists", "verifiedEmails": ["ex@x.test", "new@x.test"]}),
@@ -155,6 +156,7 @@ async fn import_creates_and_is_idempotent() {
     assert_eq!(live.factors.verified_email, 4);
     assert_eq!(live.factors.github, 1);
     assert_eq!(live.factors.google, 1);
+    assert_eq!(live.factors.claude, 1);
     assert_eq!(live.factors.totp, 1);
     assert_eq!(live.factors.disabled, 1);
     let conflicts: Vec<(u64, Option<&str>, &str)> = live

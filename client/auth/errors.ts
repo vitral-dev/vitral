@@ -76,6 +76,7 @@ export const ENGINE_ERRORS: Readonly<Record<string, VitralAuthErrorCode>> = Obje
   "invalid state": "oauth_invalid",
   "invalid pkce": "oauth_invalid",
   "invalid nonce": "oauth_invalid",
+  "invalid issuer": "oauth_invalid",
   "provider unavailable": "provider_unavailable",
   "request expired": "expired",
   // TOTP and passkeys (`src/auth_totp.rs`, `src/auth_passkey.rs`).

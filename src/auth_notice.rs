@@ -28,6 +28,7 @@ pub(crate) enum Notice {
     PasskeyRemoved,
     GoogleLinked,
     GithubLinked,
+    ClaudeLinked,
     NewDevice(Device),
 }
 
@@ -42,6 +43,7 @@ impl Notice {
             Self::PasskeyRemoved => "passkey_removed",
             Self::GoogleLinked => "google_linked",
             Self::GithubLinked => "github_linked",
+            Self::ClaudeLinked => "claude_linked",
             Self::NewDevice(_) => "new_device",
         }
     }

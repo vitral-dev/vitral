@@ -1,4 +1,4 @@
-//! Google and GitHub OAuth. The routes are POST. If `Origin` is present, it must
+//! Google, GitHub and Claude OAuth. The routes are POST. If `Origin` is present, it must
 //! be in `allowedOrigins`. `state`, the PKCE verifier, and the nonce are stored only
 //! as SHA-256. The provider access token is not stored and is not written to the log.
 //!
@@ -12,6 +12,11 @@
 //! Signing up a new email runs `createUser` in the same transaction as the account,
 //! the verified email, and the session. An email the provider does not mark verified does not
 //! link or create a user.
+//!
+//! Google and Claude are OpenID Connect: the profile comes from the `id_token`, checked here
+//! ([`OidcRules`]). Claude differs in two ways. The callback must carry the `iss` of the redirect
+//! (RFC 9207), and a Claude account that is already linked signs in by its `sub` alone when the
+//! email is not verified, because that claim depends on how the person signed in to Claude.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -61,6 +66,8 @@ const MAX_PROVIDER_BODY: usize = 64 * 1024;
 const MAX_JWKS_BODY: usize = 512 * 1024;
 const MAX_ID_TOKEN: usize = 16 * 1024;
 const GOOGLE_ISS: &str = "https://accounts.google.com";
+/// The `iss` of the `id_token` and of the redirect. It is not the host of the endpoints.
+const CLAUDE_ISS: &str = "https://identity.anthropic.com/users";
 const USER_AGENT: &str = "vitral";
 const TEST_KID: &str = "oauth-test";
 
@@ -71,6 +78,7 @@ const MSG_UNVERIFIED: &str = "email not verified";
 const MSG_STATE: &str = "invalid state";
 const MSG_PKCE: &str = "invalid pkce";
 const MSG_NONCE: &str = "invalid nonce";
+const MSG_ISSUER: &str = "invalid issuer";
 const MSG_EXPIRED: &str = "request expired";
 const MSG_PROVIDER: &str = "provider unavailable";
 const MSG_DUP_STATE: &str = "duplicate state (23505)";
@@ -98,24 +106,41 @@ const GITHUB_AUTHORIZE: &str = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN: &str = "https://github.com/login/oauth/access_token";
 const GITHUB_USER: &str = "https://api.github.com/user";
 const GITHUB_EMAILS: &str = "https://api.github.com/user/emails";
+const CLAUDE_AUTHORIZE: &str = "https://auth.claude.com/oauth/authorize";
+const CLAUDE_TOKEN: &str = "https://auth.claude.com/v1/oauth/token";
+const CLAUDE_JWKS: &str = "https://identity.anthropic.com/users/jwks.json";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Provider {
     Google,
     Github,
+    Claude,
 }
+
+/// What an `id_token` must satisfy besides the signature, the audience, the times and the nonce.
+struct OidcRules {
+    issuer: &'static str,
+    /// `None`: any algorithm the key allows ([`crate::auth::algorithm_for`]).
+    algs: Option<&'static [Algorithm]>,
+}
+
+const GOOGLE_RULES: OidcRules = OidcRules { issuer: GOOGLE_ISS, algs: None };
+/// ES256, or RS256 for an app switched to it in the Claude Console. During the switch either arrives.
+const CLAUDE_RULES: OidcRules =
+    OidcRules { issuer: CLAUDE_ISS, algs: Some(&[Algorithm::ES256, Algorithm::RS256]) };
 
 impl Provider {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Google => "google",
             Self::Github => "github",
+            Self::Claude => "claude",
         }
     }
 
     const fn scope(self) -> &'static str {
         match self {
-            Self::Google => "openid email profile",
+            Self::Google | Self::Claude => "openid email profile",
             Self::Github => "read:user user:email",
         }
     }
@@ -143,6 +168,7 @@ enum Slot {
 pub struct Settings {
     google: Slot,
     github: Slot,
+    claude: Slot,
 }
 
 impl std::fmt::Debug for Settings {
@@ -150,6 +176,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("google", &self.google.ready())
             .field("github", &self.github.ready())
+            .field("claude", &self.claude.ready())
             .finish()
     }
 }
@@ -176,19 +203,21 @@ impl Settings {
     /// Reads the environment once. A partial or malformed provider stays closed and the
     /// process continues. It does not log the values.
     pub fn from_env() -> Self {
-        Self { google: google_slot(), github: github_slot() }
+        Self { google: google_slot(), github: github_slot(), claude: claude_slot() }
     }
 
     /// Startup notice. `Off` only if the method is requested. `Closed` always.
-    pub fn note_closed(&self, google: bool, github: bool) {
+    pub fn note_closed(&self, google: bool, github: bool, claude: bool) {
         self.google.note("google", google);
         self.github.note("github", github);
+        self.claude.note("claude", claude);
     }
 
     fn ready(&self, provider: Provider) -> Option<&ProviderCfg> {
         let slot = match provider {
             Provider::Google => &self.google,
             Provider::Github => &self.github,
+            Provider::Claude => &self.claude,
         };
         match slot {
             Slot::Ready(cfg) => Some(cfg),
@@ -223,6 +252,20 @@ fn github_slot() -> Slot {
             (env_string("VITRAL_OAUTH_GITHUB_EMAILS_URL"), GITHUB_EMAILS),
         ],
         Provider::Github,
+    )
+}
+
+fn claude_slot() -> Slot {
+    slot_from(
+        env_string("VITRAL_OAUTH_CLAUDE_CLIENT_ID"),
+        env_string("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET"),
+        env_string("VITRAL_OAUTH_CLAUDE_REDIRECT_URI"),
+        &[
+            (env_string("VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL"), CLAUDE_AUTHORIZE),
+            (env_string("VITRAL_OAUTH_CLAUDE_TOKEN_URL"), CLAUDE_TOKEN),
+            (env_string("VITRAL_OAUTH_CLAUDE_JWKS_URL"), CLAUDE_JWKS),
+        ],
+        Provider::Claude,
     )
 }
 
@@ -264,7 +307,7 @@ fn slot_from(
         }
     }
     let cfg = match provider {
-        Provider::Google => ProviderCfg {
+        Provider::Google | Provider::Claude => ProviderCfg {
             client_id,
             client_secret,
             redirect_uri,
@@ -316,6 +359,8 @@ struct CallbackIn {
     state: String,
     verifier: String,
     nonce: String,
+    /// `iss` of the provider's redirect. Only Claude reads it: for the others any value is ignored.
+    iss: Option<String>,
 }
 
 struct Profile {
@@ -393,6 +438,22 @@ pub async fn github_callback(
     request: Request,
 ) -> Response {
     callback(Provider::Github, engine, peer, request).await
+}
+
+pub async fn claude_start(
+    State(engine): State<Arc<Engine>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    start(Provider::Claude, engine, peer, request).await
+}
+
+pub async fn claude_callback(
+    State(engine): State<Arc<Engine>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    callback(Provider::Claude, engine, peer, request).await
 }
 
 /// Deletes requests whose `expires_at` has passed. Repeats while a batch deletes
@@ -500,6 +561,11 @@ async fn callback(provider: Provider, engine: Arc<Engine>, peer: SocketAddr, req
     if !matches!(fate, RequestFate::Ready) {
         return finish(origin.as_deref(), fate_error(fate));
     }
+    // After `state` and before the exchange: a code from another issuer never reaches the token
+    // endpoint. A missing `iss` is a mismatch.
+    if provider == Provider::Claude && fields.iss.as_deref() != Some(CLAUDE_ISS) {
+        return finish(origin.as_deref(), error(StatusCode::BAD_REQUEST, MSG_ISSUER));
+    }
     let profile = match exchange(&cfg, provider, &fields).await {
         Ok(profile) => profile,
         Err(ExchangeFail::Nonce) => {
@@ -525,20 +591,31 @@ fn fate_error(fate: RequestFate) -> Response {
 
 async fn complete(engine: Arc<Engine>, provider: Provider, profile: Profile, ip: &str, device: Device) -> Response {
     let raw = profile.email.clone();
-    if !profile.email_verified {
-        return reject_unverified(&engine, raw.as_deref()).await;
-    }
-    let Some(email) = raw.as_deref().and_then(|value| normalize_email(value).ok()) else {
-        return reject_unverified(&engine, raw.as_deref()).await;
-    };
+    let email = raw.as_deref().filter(|_| profile.email_verified).and_then(|value| verified_email(provider, value));
     let name = profile_name(profile.name);
-    match sign_in_verified(&engine, provider, &profile.account_id, &email, name, device).await {
-        Ok(body) => {
+    let signed = match email {
+        Some(email) => sign_in_verified(&engine, provider, &profile.account_id, &email, name, device).await.map(Some),
+        None if provider == Provider::Claude => sign_in_linked(&engine, provider, &profile.account_id, name, device).await,
+        None => Ok(None),
+    };
+    match signed {
+        Ok(Some(body)) => {
             refund_ip(&engine, ip).await;
             json_ok(body)
         }
+        Ok(None) => reject_unverified(&engine, raw.as_deref()).await,
         Err(response) => *response,
     }
+}
+
+/// The address to look up, or `None` when it is not usable. Claude asks to compare addresses folding
+/// only A-Z: one that Unicode lowercasing changes further (the Kelvin sign U+212A becomes `k`) could
+/// match the account of someone else, so it counts as unverified.
+fn verified_email(provider: Provider, raw: &str) -> Option<String> {
+    if provider == Provider::Claude && raw.to_lowercase() != raw.to_ascii_lowercase() {
+        return None;
+    }
+    normalize_email(raw).ok()
 }
 
 async fn reject_unverified(engine: &Engine, raw_email: Option<&str>) -> Response {
@@ -574,10 +651,30 @@ async fn sign_in_verified(
         let callback = require_create_user(engine)?;
         create_user(engine, provider, account_id, email, name, device, &callback).await?
     } else {
-        existing_user(engine, provider, account_id, email, name, device).await?
+        existing_user(engine, provider, account_id, Some(email), name, device).await?
     };
     refund_account(engine, &subject).await;
     Ok(body)
+}
+
+/// Sign-in by the provider account alone, when it is already linked: the email is not looked up,
+/// linked, stored or put in the access token. `None` if the account is not linked to anyone.
+async fn sign_in_linked(
+    engine: &Engine,
+    provider: Provider,
+    account_id: &str,
+    name: Option<String>,
+    device: Device,
+) -> Result<Option<Value>, Box<Response>> {
+    let user = find_account(engine.pool(), provider, account_id).await.map_err(|_| internal_response())?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    let subject = account_subject(Some(&user), None, &account_lock_key(provider.as_str(), account_id));
+    take_account(engine, &subject).await?;
+    let body = existing_user(engine, provider, account_id, None, name, device).await?;
+    refund_account(engine, &subject).await;
+    Ok(Some(body))
 }
 
 async fn create_user(
@@ -613,18 +710,22 @@ async fn create_user(
     }
 }
 
+/// `email` is the verified address, or `None` to sign in by the linked account alone.
 async fn existing_user(
     engine: &Engine,
     provider: Provider,
     account_id: &str,
-    email: &str,
+    email: Option<&str>,
     name: Option<String>,
     device: Device,
 ) -> Result<Value, Box<Response>> {
     let mut tx = engine.pool().begin().await.map_err(|_| internal_response())?;
     lock_pair(&mut tx, provider, account_id, email).await.map_err(|_| internal_response())?;
     let account_user = find_account(&mut *tx, provider, account_id).await.map_err(|_| internal_response())?;
-    let email_user = find_email(&mut *tx, email).await.map_err(|_| internal_response())?;
+    let email_user = match email {
+        Some(email) => find_email(&mut *tx, email).await.map_err(|_| internal_response())?,
+        None => None,
+    };
     let (user_id, link, include_email) = match (account_user, email_user) {
         (Some(account_user), Some(email_user)) if account_user != email_user => {
             let _ = tx.rollback().await;
@@ -634,7 +735,11 @@ async fn existing_user(
         (None, None) => {
             let _ = tx.rollback().await;
             let _ = audit(engine.pool(), Event::SignInFailure, None, None).await;
-            return Err(Box::new(error(StatusCode::CONFLICT, MSG_BIND)));
+            return Err(Box::new(match email {
+                Some(_) => error(StatusCode::CONFLICT, MSG_BIND),
+                // Unlinked since the first lookup: what is left is an unverified email.
+                None => error(StatusCode::BAD_REQUEST, MSG_UNVERIFIED),
+            }));
         }
         // The account already exists: sign in; do not link it again or create the email.
         (Some(user_id), email_user) => (user_id, false, email_user.is_some()),
@@ -655,10 +760,11 @@ async fn existing_user(
         let linked = match provider {
             Provider::Google => Notice::GoogleLinked,
             Provider::Github => Notice::GithubLinked,
+            Provider::Claude => Notice::ClaudeLinked,
         };
         notice = Some(auth_notice::queue(engine, &mut tx, &user_id, linked).await);
     }
-    let profile = access_profile(email, include_email, &name);
+    let profile = access_profile(email.filter(|_| include_email), &name);
     let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, provider.as_str(), &profile, device)
         .await
         .map_err(|err| hook_response(gate_hook(err)))?;
@@ -676,7 +782,7 @@ impl AttemptHook for CreateHook {
         _session: &'a mut crate::db::Session,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), HookErr>> + Send + 'a>> {
         Box::pin(async move {
-            lock_pair(tx, self.provider, &self.account_id, &self.email).await.map_err(|_| db_internal())?;
+            lock_pair(tx, self.provider, &self.account_id, Some(&self.email)).await.map_err(|_| db_internal())?;
             let account_user = find_account(&mut **tx, self.provider, &self.account_id).await.map_err(db_hook)?;
             let email_user = find_email(&mut **tx, &self.email).await.map_err(db_hook)?;
             match (account_user, email_user) {
@@ -704,7 +810,7 @@ impl AttemptHook for CreateHook {
             auth_audit::append(&mut **tx, Event::FactorAdd, Some(user_id), None, &factor)
                 .await
                 .map_err(|_| db_internal())?;
-            let profile = access_profile(&self.email, true, &self.name);
+            let profile = access_profile(Some(&self.email), &self.name);
             let ready = crate::auth_totp::finish_sign_in(
                 &self.engine,
                 tx,
@@ -729,7 +835,8 @@ async fn exchange(cfg: &ProviderCfg, provider: Provider, fields: &CallbackIn) ->
         .map_err(|_| ExchangeFail::Provider)?;
     let token = post_token(&client, cfg, &fields.code, &fields.verifier).await?;
     match provider {
-        Provider::Google => google_profile(&client, cfg, token, &fields.nonce).await,
+        Provider::Google => oidc_profile(&client, cfg, token, &fields.nonce, &GOOGLE_RULES).await,
+        Provider::Claude => oidc_profile(&client, cfg, token, &fields.nonce, &CLAUDE_RULES).await,
         Provider::Github => github_profile(&client, cfg, token).await,
     }
 }
@@ -761,11 +868,12 @@ async fn post_token(client: &reqwest::Client, cfg: &ProviderCfg, code: &str, ver
     Ok(value)
 }
 
-async fn google_profile(
+async fn oidc_profile(
     client: &reqwest::Client,
     cfg: &ProviderCfg,
     token: Value,
     nonce: &str,
+    rules: &OidcRules,
 ) -> Result<Profile, ExchangeFail> {
     let id_token = token
         .get("id_token")
@@ -775,7 +883,7 @@ async fn google_profile(
         .to_string();
     drop(token);
     let jwks = fetch_jwks(client, &cfg.jwks_url).await?;
-    verify_id_token(&id_token, &jwks, &cfg.client_id, nonce)
+    verify_id_token(&id_token, &jwks, &cfg.client_id, nonce, rules)
 }
 
 async fn github_profile(client: &reqwest::Client, cfg: &ProviderCfg, token: Value) -> Result<Profile, ExchangeFail> {
@@ -851,7 +959,13 @@ async fn read_capped(response: reqwest::Response, cap: usize) -> Result<Vec<u8>,
     Ok(bytes.to_vec())
 }
 
-fn verify_id_token(token: &str, jwks_body: &[u8], client_id: &str, nonce: &str) -> Result<Profile, ExchangeFail> {
+fn verify_id_token(
+    token: &str,
+    jwks_body: &[u8],
+    client_id: &str,
+    nonce: &str,
+    rules: &OidcRules,
+) -> Result<Profile, ExchangeFail> {
     if token.len() > MAX_ID_TOKEN || crate::auth::has_crit(token) {
         return Err(ExchangeFail::Provider);
     }
@@ -859,22 +973,25 @@ fn verify_id_token(token: &str, jwks_body: &[u8], client_id: &str, nonce: &str) 
     let set: JwkSet = serde_json::from_slice(jwks_body).map_err(|_| ExchangeFail::Provider)?;
     let jwk = signing_jwk(&set, header.kid.as_deref()).ok_or(ExchangeFail::Provider)?;
     let alg = crate::auth::algorithm_for(&jwk, header.alg).ok_or(ExchangeFail::Provider)?;
+    if rules.algs.is_some_and(|algs| !algs.contains(&alg)) {
+        return Err(ExchangeFail::Provider);
+    }
     let key = DecodingKey::from_jwk(&jwk).map_err(|_| ExchangeFail::Provider)?;
     let mut validation = Validation::new(alg);
     validation.leeway = LEEWAY_SECS;
     validation.validate_nbf = true;
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    validation.set_issuer(&[GOOGLE_ISS]);
+    validation.set_issuer(&[rules.issuer]);
     validation.set_audience(&[client_id]);
     let data = decode::<Map<String, Value>>(token, &key, &validation).map_err(|_| ExchangeFail::Provider)?;
     let token_nonce = data.claims.get("nonce").and_then(Value::as_str).unwrap_or("");
     if !ct_str(token_nonce, nonce) {
         return Err(ExchangeFail::Nonce);
     }
-    profile_from_google(&data.claims)
+    profile_from_claims(&data.claims)
 }
 
-fn profile_from_google(claims: &Map<String, Value>) -> Result<Profile, ExchangeFail> {
+fn profile_from_claims(claims: &Map<String, Value>) -> Result<Profile, ExchangeFail> {
     let Some(account_id) = claims.get("sub").and_then(Value::as_str).filter(|id| account_id_ok(id)) else {
         return Err(ExchangeFail::Provider);
     };
@@ -1067,9 +1184,10 @@ async fn lock_pair(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     provider: Provider,
     account_id: &str,
-    email: &str,
+    email: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let mut keys = [account_lock_key(provider.as_str(), account_id), email_lock_key(email)];
+    let mut keys = vec![account_lock_key(provider.as_str(), account_id)];
+    keys.extend(email.map(email_lock_key));
     keys.sort();
     lock_keys(tx, &keys).await
 }
@@ -1139,6 +1257,7 @@ fn callback_fields(value: &Value) -> Option<CallbackIn> {
         state: state.to_string(),
         verifier: verifier.to_string(),
         nonce: nonce.to_string(),
+        iss: value.get("iss").and_then(Value::as_str).map(str::to_string),
     })
 }
 
@@ -1155,9 +1274,9 @@ fn profile_name(raw: Option<String>) -> Option<String> {
     }
 }
 
-fn access_profile(email: &str, include_email: bool, name: &Option<String>) -> Map<String, Value> {
+fn access_profile(email: Option<&str>, name: &Option<String>) -> Map<String, Value> {
     let mut profile = Map::new();
-    if include_email {
+    if let Some(email) = email {
         profile.insert("email".into(), Value::String(email.to_string()));
     }
     if let Some(name) = name {
@@ -1166,14 +1285,15 @@ fn access_profile(email: &str, include_email: bool, name: &Option<String>) -> Ma
     profile
 }
 
-fn account_subject(account_user: Option<&str>, email_user: Option<&str>, email: &str) -> String {
+/// Subject of the account limit: the user, or the hash of `fallback` when there is none.
+fn account_subject(account_user: Option<&str>, email_user: Option<&str>, fallback: &str) -> String {
     if let Some(id) = account_user.filter(|id| subject_ok(id)) {
         return id.to_string();
     }
     if let Some(id) = email_user.filter(|id| subject_ok(id)) {
         return id.to_string();
     }
-    auth_session::token_hash(email)
+    auth_session::token_hash(fallback)
 }
 
 fn subject_ok(id: &str) -> bool {
@@ -1564,7 +1684,7 @@ mod tests {
             }
             Slot::Off | Slot::Closed => panic!("should have been ready"),
         }
-        let settings = Settings { google: Slot::Ready(sample_cfg("SECRET")), github: Slot::Off };
+        let settings = Settings { google: Slot::Ready(sample_cfg("SECRET")), github: Slot::Off, claude: Slot::Ready(sample_cfg("SECRET")) };
         let text = format!("{settings:?}");
         assert!(!text.contains("SECRET"));
         assert!(text.contains("true"));
@@ -1586,7 +1706,7 @@ mod tests {
             "name": "Ana",
         });
         let token = signer.sign(&claims).unwrap();
-        let profile = verify_id_token(&token, signer.jwks_json().as_bytes(), "client-test", "nonce-1").unwrap();
+        let profile = verify_id_token(&token, signer.jwks_json().as_bytes(), "client-test", "nonce-1", &GOOGLE_RULES).unwrap();
         assert_eq!(profile.account_id, "sub-1");
         assert_eq!(profile.email.as_deref(), Some("ana@x.test"));
         assert!(profile.email_verified);
@@ -1594,20 +1714,84 @@ mod tests {
         other["nonce"] = json!("other");
         let mismatched = signer.sign(&other).unwrap();
         assert!(matches!(
-            verify_id_token(&mismatched, signer.jwks_json().as_bytes(), "client-test", "nonce-1"),
+            verify_id_token(&mismatched, signer.jwks_json().as_bytes(), "client-test", "nonce-1", &GOOGLE_RULES),
             Err(ExchangeFail::Nonce)
         ));
         let mut textual = claims.clone();
         textual["email_verified"] = json!("true");
         let as_text = signer.sign(&textual).unwrap();
-        let unverified = verify_id_token(&as_text, signer.jwks_json().as_bytes(), "client-test", "nonce-1").unwrap();
+        let unverified = verify_id_token(&as_text, signer.jwks_json().as_bytes(), "client-test", "nonce-1", &GOOGLE_RULES).unwrap();
         assert!(!unverified.email_verified);
         let mut wrong_iss = claims.clone();
         wrong_iss["iss"] = json!("https://other.example");
         let bad = signer.sign(&wrong_iss).unwrap();
         assert!(matches!(
-            verify_id_token(&bad, signer.jwks_json().as_bytes(), "client-test", "nonce-1"),
+            verify_id_token(&bad, signer.jwks_json().as_bytes(), "client-test", "nonce-1", &GOOGLE_RULES),
             Err(ExchangeFail::Provider)
         ));
+    }
+
+    #[test]
+    fn the_id_token_of_one_provider_is_not_good_for_another() {
+        let signer = TestSigner::generate();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let token = |iss: &str| {
+            let claims = json!({
+                "iss": iss, "aud": "client-test", "sub": "Sub-1", "exp": now + 600, "nonce": "nonce-1", "email": "ana@x.test",
+            });
+            signer.sign(&claims).unwrap()
+        };
+        let verify = |token: &str, rules: &OidcRules| {
+            verify_id_token(token, signer.jwks_json().as_bytes(), "client-test", "nonce-1", rules)
+        };
+        let profile = verify(&token(CLAUDE_ISS), &CLAUDE_RULES).unwrap();
+        assert_eq!(profile.account_id, "Sub-1");
+        assert!(!profile.email_verified, "an absent claim is unverified");
+        assert!(verify(&token(GOOGLE_ISS), &GOOGLE_RULES).is_ok());
+        assert!(matches!(verify(&token(GOOGLE_ISS), &CLAUDE_RULES), Err(ExchangeFail::Provider)));
+        assert!(matches!(verify(&token(CLAUDE_ISS), &GOOGLE_RULES), Err(ExchangeFail::Provider)));
+        // The same signed token, with rules that do not list its algorithm.
+        let only_rsa = OidcRules { issuer: CLAUDE_ISS, algs: Some(&[Algorithm::RS256]) };
+        assert!(matches!(verify(&token(CLAUDE_ISS), &only_rsa), Err(ExchangeFail::Provider)));
+    }
+
+    #[test]
+    fn claude_defaults_to_the_documented_endpoints() {
+        let slot = slot_from(
+            Some("id".into()),
+            Some("secret".into()),
+            Some("https://app.test/cb".into()),
+            &[(None, CLAUDE_AUTHORIZE), (None, CLAUDE_TOKEN), (Some("http://127.0.0.1:9/jwks".into()), CLAUDE_JWKS)],
+            Provider::Claude,
+        );
+        let Slot::Ready(cfg) = slot else { panic!("should have been ready") };
+        assert_eq!(cfg.authorize_url, "https://auth.claude.com/oauth/authorize");
+        assert_eq!(cfg.token_url, "https://auth.claude.com/v1/oauth/token");
+        assert_eq!(cfg.jwks_url, "http://127.0.0.1:9/jwks");
+        assert_eq!(CLAUDE_JWKS, "https://identity.anthropic.com/users/jwks.json");
+        let url = authorization_url(&cfg, Provider::Claude, "state-1", "nonce-1", "verifier-1");
+        assert!(url.starts_with("https://auth.claude.com/oauth/authorize?response_type=code&client_id=id&"));
+        assert!(url.contains("&scope=openid+email+profile&"));
+    }
+
+    #[test]
+    fn callback_iss_is_optional_and_only_text() {
+        let body = json!({"code": "c", "state": "s", "codeVerifier": "v", "nonce": "n"});
+        assert_eq!(callback_fields(&body).unwrap().iss, None);
+        for (value, expected) in [(json!(CLAUDE_ISS), Some(CLAUDE_ISS)), (json!(7), None), (json!(null), None)] {
+            let mut body = body.clone();
+            body["iss"] = value;
+            assert_eq!(callback_fields(&body).unwrap().iss.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn claude_emails_fold_only_ascii() {
+        let kelvin = "\u{212A}im@x.test";
+        assert_eq!(verified_email(Provider::Claude, " Ana@X.test ").as_deref(), Some("ana@x.test"));
+        assert_eq!(verified_email(Provider::Claude, kelvin), None);
+        assert_eq!(verified_email(Provider::Claude, "not-an-email"), None);
+        // The rule of the other providers does not change.
+        assert_eq!(verified_email(Provider::Google, kelvin).as_deref(), Some("kim@x.test"));
     }
 }

@@ -83,7 +83,7 @@ export type MfaVerifyInput = { id: string; mfaToken: string } & ({ code: string 
 /** `magic`: link by email. `otp`: code by email. Both routes return the same thing. */
 export type EmailSignInKind = "magic" | "otp";
 
-export type OAuthProvider = "google" | "github";
+export type OAuthProvider = "google" | "github" | "claude";
 
 /**
  * What `/auth/oauth/{p}/start` returns. `state`, `nonce`, and `codeVerifier` are kept in the
@@ -91,7 +91,15 @@ export type OAuthProvider = "google" | "github";
  */
 export type OAuthStart = { authorizationUrl: string; state: string; nonce: string; codeVerifier: string };
 
-export type OAuthCallbackInput = { provider: OAuthProvider; code: string; state: string; codeVerifier: string; nonce: string };
+export type OAuthCallbackInput = {
+  provider: OAuthProvider;
+  code: string;
+  state: string;
+  codeVerifier: string;
+  nonce: string;
+  /** The `iss` parameter of the redirect. Required for `claude` (`invalid issuer` without it), ignored for the others. */
+  iss?: string;
+};
 
 /** What an adapter consumes (C3). */
 export interface AuthClient {
@@ -116,7 +124,7 @@ export interface AuthClient {
     start(i: { email: string; kind: EmailSignInKind }): Promise<EmailChallenge>;
     complete(i: EmailChallenge & { kind: EmailSignInKind; code: string }): Promise<SignInResult>;
   };
-  /** Google and GitHub (`google` / `github` in `native.methods`). */
+  /** Google, GitHub and Claude (`google` / `github` / `claude` in `native.methods`). */
   oauth: {
     start(i: { provider: OAuthProvider }): Promise<OAuthStart>;
     callback(i: OAuthCallbackInput): Promise<SignInResult>;
@@ -206,7 +214,7 @@ const SECRET_FIELDS = [
 ];
 
 const EMAIL_KINDS: readonly EmailSignInKind[] = ["magic", "otp"];
-const OAUTH_PROVIDERS: readonly OAuthProvider[] = ["google", "github"];
+const OAUTH_PROVIDERS: readonly OAuthProvider[] = ["google", "github", "claude"];
 
 /** The kind and the provider go into the path: a value outside the list never builds a URL. */
 function checkKind(kind: unknown): EmailSignInKind {
@@ -399,6 +407,7 @@ export class VitralAuthClient implements AuthClient {
             state: i.state,
             codeVerifier: i.codeVerifier,
             nonce: i.nonce,
+            ...(i.iss === undefined ? {} : { iss: i.iss }),
           }),
         );
       },

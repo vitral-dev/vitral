@@ -96,6 +96,14 @@ pub async fn serve(engine: Arc<Engine>, addr: &str) -> Result<Listener, String> 
             post(crate::auth_oauth::github_callback).options(crate::auth_http::preflight),
         )
         .route(
+            "/auth/oauth/claude/start",
+            post(crate::auth_oauth::claude_start).options(crate::auth_http::preflight),
+        )
+        .route(
+            "/auth/oauth/claude/callback",
+            post(crate::auth_oauth::claude_callback).options(crate::auth_http::preflight),
+        )
+        .route(
             "/auth/email/magic",
             post(crate::auth_email::magic_start)
                 .get(crate::auth_email::ignore_get)

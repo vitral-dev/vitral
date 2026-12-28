@@ -1025,7 +1025,7 @@ async fn mfa_account(pool: &sqlx::PgPool, id: &str) -> Result<String, Box<Respon
 }
 
 fn first_factor_ok(factor: &str) -> bool {
-    matches!(factor, "password" | "google" | "github" | "magic" | "otp" | "passkey")
+    matches!(factor, "password" | "google" | "github" | "claude" | "magic" | "otp" | "passkey")
 }
 
 fn store_profile(profile: &Map<String, Value>) -> Value {

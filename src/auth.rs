@@ -260,7 +260,7 @@ impl AuthConfig {
         self.has_method("password")
     }
 
-    /// `method` is in `native.methods`. `google`, `github`, `magic`, `otp`, `totp` and
+    /// `method` is in `native.methods`. `google`, `github`, `claude`, `magic`, `otp`, `totp` and
     /// `passkey` are accepted just like `password`: the name is stored and each route requires its own.
     pub fn has_method(&self, method: &str) -> bool {
         self.native_methods.iter().any(|item| item == method)
@@ -649,7 +649,7 @@ fn identity_from(issuer: &str, claims: Map<String, Value>) -> Option<Identity> {
 }
 
 fn amr_name_ok(text: &str) -> bool {
-    matches!(text, "password" | "google" | "github" | "magic" | "otp" | "totp" | "passkey")
+    matches!(text, "password" | "google" | "github" | "claude" | "magic" | "otp" | "totp" | "passkey")
 }
 
 /// At most four known methods. An unexpected value does not go into `identity.value`.
@@ -727,12 +727,13 @@ mod tests {
         assert_eq!(cfg.send_email_callback(), Some("email:sendAuthEmail"));
         assert!(!cfg.native_active());
         let both = AuthConfig::parse(
-            r#"{"native":{"applicationID":"app","methods":["password","google","github","magic","otp"]},"providers":[]}"#,
+            r#"{"native":{"applicationID":"app","methods":["password","google","github","claude","magic","otp"]},"providers":[]}"#,
         )
         .unwrap();
         assert!(both.password_method());
         assert!(both.has_method("google"));
         assert!(both.has_method("github"));
+        assert!(both.has_method("claude"));
         assert!(both.has_method("magic"));
         assert!(both.has_method("otp"));
         assert!(!both.has_method("totp"));
