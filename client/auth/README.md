@@ -234,6 +234,14 @@ const body = await auth.request("POST", "/auth/totp/enroll", {}, { bearer: true 
 await auth.acceptSignInResponse(body); // for a route that signs in: tokens → signed in; { mfaRequired } → the challenge
 ```
 
+If the engine has [bot protection](../../docs/operations/auth-area.md#bot-protection) on, sign-up and
+recovery start need the challenge's token. It works once, so reset the widget after each call:
+
+```ts
+await auth.signUp.password({ email, password, botToken });
+await auth.recovery.start({ email, botToken });
+```
+
 Sign-up, recovery and email sign-in return `{ id, browserSecret }`; OAuth start returns `{ state,
 nonce, codeVerifier }` with the URL. The package does not persist them: keep them in the app (never
 in a URL). `@vitral-dev/auth-ui` (`ui/auth-ui/`) does that for its forms.
@@ -316,6 +324,7 @@ Failures are `VitralAuthError` with `code`, `status`, `retryAfterSeconds` (429) 
 | `origin_not_allowed` | `origin not allowed` |
 | `native_off` / `method_unavailable` | `native auth is off` / `method unavailable` |
 | `misconfigured` | `createUser is required`, `sendEmail is required`, `… must be an internal…`, `sendEmail does not accept the arguments` |
+| `bot_check_required` / `bot_check_failed` / `bot_check_unavailable` | `bot check required` / `bot check failed` / `bot check unavailable` |
 | `bad_request` | `invalid json`, `the body exceeds the limit` |
 | `internal` | `internal error`, any 5xx, an unreadable success body |
 | `network` / `timeout` | no response / 6 s timeout (3 s for `/auth/token/refresh`) |
@@ -339,6 +348,6 @@ Failures are `VitralAuthError` with `code`, `status`, `retryAfterSeconds` (429) 
 ## Tests
 
 `cd client && bun test` runs them (`client/auth/**/*.test.ts`, including `server/`).
-`integration.test.ts` and `proxy.integration.test.ts` start the real server the way
+`integration.test.ts`, `proxy.integration.test.ts` and `bot.integration.test.ts` start the real server the way
 `client/vitral.test.ts` does (Postgres from `VITRAL_TEST_PG`, `psql`, and `cargo run --bin vitral`,
 in `test/server.ts`) with the scenes in `test/scenes/`.

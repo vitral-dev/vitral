@@ -60,6 +60,19 @@ not "resolve" a full disk.
 | `ext_capture_broken` | critical | the [watchdog](external-writes.md#the-watchdog) found the capture of writes made directly in Postgres broken and reinstalled it, a repair or the announcement after it failed, or its checks failed three rounds in a row, in the window | `0` (events in the window) | 0 / 900 s | `counters.ext_watchdog_repairs + counters.ext_watchdog_failures` |
 | `ext_schema_exposed` | critical | some role other than the engine's can `CREATE` in the engine's schema (the capture functions run as the engine role) | `0` (roles) | 0 / 60 s | `counters.ext_schema_create_exposed` |
 | `ext_owner_problems` | critical | a capture object (function, staging table, `documents`, `commits`, `schema_state`) is owned by another role, can be called or written by one, runs a trigger function of another role, or a function lost its `SECURITY DEFINER` settings ([ownership check](external-writes.md#turn-it-on)). A role that reaches every table through `pg_write_all_data` or `pg_maintain` is a warning at start-up, never a refusal, and is counted apart in `ext_owner_warnings`, which no alert reads | `0` (problems) | 0 / 60 s | `counters.ext_owner_problems` |
+| `auth_sign_in_failures` | warning | more than 50 failed native sign-ins in the last 5 min ([audit](auth-area.md#audit)) | `50` (failures) | 0 / 300 s | `counters.auth_sign_in_failures` |
+
+`auth_sign_in_failures` counts every method (password, email code and link, TOTP and backup code,
+passkey): one per `sign_in_failure` row of the auth audit. It fires on the total and says nothing
+else: no user, email, address, or tenant is in the counter or in the notification. To see who, read
+`GET /admin/auth/audit?event=sign_in_failure` ([auth-admin.md](auth-admin.md#routes)). An attempt
+that a [rate limit](auth-area.md#rate-limits) cut off (429) is not counted: one address guessing
+passwords stops at 30 an hour, so 50 usually means several addresses. If the engine sees every user
+behind one proxy address ([client IP](auth-area.md#client-ip) not set up), they share those 30 and
+password failures alone never reach 50: set that up, or lower `threshold`.
+The window is of this process, always 5 minutes, and starts empty at start-up. While it keeps
+firing there is one reminder per `VITRAL_ALERT_REPEAT_SECS`. It resolves after 5 minutes back under
+the threshold.
 
 Tenant rules carry the `tenantId` in the notification. For `tenant_hot_spot`, the "other tenant"
 must be a real tenant (`(no tenant)` and `(otros)` do not count), while the denominator is the
@@ -120,7 +133,7 @@ application/json`) with this body:
 are in English, as the engine emits them. The summary format is
 `"<SEVERITY> <rule>[ [tenant X]]: <title> = <value> (threshold <threshold>)"` when firing (`WARNING` or
 `CRITICAL`) and `"RESOLVED <rule>…"` when resolved. Units are `ratio`, `ms`, `jobs/min`, `jobs`,
-`turns`, `s`, `bytes` and `rejections`.
+`turns`, `s`, `bytes`, `rejections`, `changes/min`, `events`, `roles`, `problems` and `failures`.
 
 With `VITRAL_ALERT_WEBHOOK_SECRET`, the `x-vitral-signature: sha256=<hex>` header is the
 HMAC-SHA256 of the body with that secret. The webhook works with Slack
@@ -166,7 +179,7 @@ is 401) includes:
   `(no tenant)`. Time spent re-running subscriptions (the fan-out) is charged to the
   subscription's tenant.
 - `counters`: among others `client_calls`, `client_errors`, `job_attempts_failed`, `jobs_failed`,
-  `crons_failed` and `cron_tick_errors`.
+  `crons_failed`, `cron_tick_errors` and `auth_sign_in_failures`.
 
 `POST /metrics` (same token) resets the metrics and answers 204. It does not reset tenant quota
 state.
@@ -176,7 +189,7 @@ httpAction it is `?tenantId=`. It is used for metering, not for access control.
 
 With several processes, each one evaluates its own process-local rules (errors, latencies, CPU,
 tenants, `job_failed`, `cron_failed`, `tenant_limited`, `ext_wide_flood`, `ext_capture_broken`,
-`ext_schema_exposed`, `ext_owner_problems`). The shared rules (`db_busy`, `job_backlog_growing`, `job_lag`,
+`ext_schema_exposed`, `ext_owner_problems`, `auth_sign_in_failures`). The shared rules (`db_busy`, `job_backlog_growing`, `job_lag`,
 `cron_stalled`, `db_size`, `disk_free`, `backup_stale`) are evaluated only by the process with the
 job worker, so they are not reported twice.
 `VITRAL_ALERTS_SHARED=1` or `=0` forces shared evaluation on or off in a process. `cron_stalled`

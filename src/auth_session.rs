@@ -19,6 +19,7 @@ use sqlx::PgPool;
 
 use crate::anno::Change;
 use crate::auth::AuthConfig;
+use crate::mutate::StepErr;
 use crate::sequence::Kick;
 
 /// Session lifetime from creation. A refresh does not rewrite `expires_at`.
@@ -287,6 +288,68 @@ async fn revoke_except_in(tx: &mut Tx<'_>, user_id: &str, keep: Option<&str>) ->
         }
     }
     Ok(commits)
+}
+
+/// Sessions per `commits` row when everyone is revoked at once.
+const REVOKE_CHUNK: usize = 1000;
+
+/// Revokes every open session of every user inside `tx`, for a compromised signing key. Returns how
+/// many changed and the commits, which the caller numbers after committing.
+///
+/// The table lock waits for sign-ins that already inserted their session, so the UPDATE sees them,
+/// and holds back the ones that have not: a session created after this commits is a new sign-in.
+/// `Retry` is a deadlock (a refresh revoking a reused token locks in the other order) or in-flight
+/// writes that did not finish within the lock timeout.
+pub(crate) async fn revoke_everyone_in(tx: &mut Tx<'_>) -> Result<(usize, Vec<i64>), StepErr> {
+    for sql in [
+        "SET LOCAL lock_timeout = '5s'",
+        "LOCK TABLE auth_sessions IN SHARE ROW EXCLUSIVE MODE",
+    ] {
+        sqlx::query(sql).execute(&mut **tx).await.map_err(step_err)?;
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE auth_sessions SET revoked_at = now() WHERE revoked_at IS NULL RETURNING id, user_id",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(step_err)?;
+    let meta = json!({ "reason": "emergency_rotation" });
+    let mut commits = Vec::new();
+    for chunk in rows.chunks(REVOKE_CHUNK) {
+        let (sids, users): (Vec<String>, Vec<String>) = chunk.iter().cloned().unzip();
+        sqlx::query("DELETE FROM auth_refresh_tokens WHERE session_id = ANY($1)")
+            .bind(&sids)
+            .execute(&mut **tx)
+            .await
+            .map_err(step_err)?;
+        crate::auth_audit::append_revocations(tx, &users, &sids, &meta).await.map_err(step_err)?;
+        let changes: Vec<Change> = sids.iter().map(|sid| revoked_change(sid)).collect();
+        if let Some(id) = crate::mutate::write_commit(tx, &changes).await? {
+            commits.push(id);
+        }
+    }
+    Ok((rows.len(), commits))
+}
+
+fn step_err(err: sqlx::Error) -> StepErr {
+    let code = err.as_database_error().and_then(|db| db.code());
+    if matches!(code.as_deref(), Some("40001" | "40P01" | "55P03")) {
+        StepErr::Retry
+    } else {
+        // Without the error: it may quote a value.
+        StepErr::Internal("auth session: database error".into())
+    }
+}
+
+/// The change that wakes the subscriptions of a revoked session.
+fn revoked_change(sid: &str) -> Change {
+    Change {
+        table: "auth_sessions".into(),
+        id: sid.to_string(),
+        tenant_id: String::new(),
+        before: Some(json!({"revokedAt": null})),
+        after: Some(json!({"revokedAt": true})),
+    }
 }
 
 /// Revokes a session from the admin API. Returns `false` if it was already revoked. With no row,
@@ -751,14 +814,7 @@ async fn revoke_open(
     )
     .await
     .map_err(|_| SessionErr::Internal)?;
-    let changes = vec![Change {
-        table: "auth_sessions".into(),
-        id: sid.to_string(),
-        tenant_id: String::new(),
-        before: Some(json!({"revokedAt": null})),
-        after: Some(json!({"revokedAt": true})),
-    }];
-    match crate::mutate::write_commit(tx, &changes).await {
+    match crate::mutate::write_commit(tx, &[revoked_change(sid)]).await {
         Ok(id) => Ok(id),
         Err(_) => Err(internal_log()),
     }

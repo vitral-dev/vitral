@@ -200,7 +200,42 @@ a new one in one database transaction (advisory lock). New tokens use the new `k
 signed with the previous key still verify during the overlap. The command prints the new
 `kid` and needs `DATABASE_URL` and `VITRAL_MASTER_KEY`. There is no public rotation route.
 Rotation appends an `auth_audit` row through the audit helper, event `key_rotation`, meta
-`kid` / `previous_kid` only. Rotating a key does not revoke sessions.
+`kid` / `previous_kid` only. Rotating a key does not revoke sessions. This is the rotation for
+hygiene. It does not help against a leaked key, which keeps signing good tokens for the whole
+overlap: use the emergency rotation.
+
+### A compromised signing key
+
+`vitral auth rotate-key --emergency`, or `POST /admin/auth/keys/emergency-rotate`
+([auth-admin.md](auth-admin.md#emergency-key-rotation)), does this in one transaction:
+
+1. Checks that `VITRAL_MASTER_KEY` opens the current key. If not, nothing changes.
+2. Deletes every row of `auth_signing_keys` (the current key and one still in its overlap) and
+   inserts a new current key. There is no overlap. Every verification and every signature reads
+   that table, so from the commit on no engine process accepts, publishes or signs with an old
+   key, and none needs a restart.
+3. Revokes every open session of every user and deletes their refresh tokens. It locks
+   `auth_sessions` first: a sign-in that had already inserted its session is waited for and
+   revoked, one that had not starts after the rotation. The lock waits up to 5 s and the
+   transaction is tried up to 5 times. After that it fails with nothing changed: run it again.
+4. Appends one `revocation` row per session, meta `{"reason":"emergency_rotation"}`, and one
+   `key_rotation` row with `mode` `emergency`, `count` (sessions revoked), `kid`, `previous_kid`
+   and `actor` (`cli`, or the admin credential). No key material is in either.
+
+Each revocation is in a `commits` row (up to 1000 sessions per row), so live subscriptions get
+`NOT_LOGGED_IN` and are dropped, in every process, without a last result. Everyone has to sign in
+again. Passwords, factors and linked accounts are not touched.
+
+The command prints the new `kid` on stdout and the rest on stderr. What it does not cover:
+
+- **A service that verifies tokens with a cached JWKS** accepts the old key until its cache
+  expires. The response allows 60 s of HTTP caching. `getSession()` of `@vitral-dev/auth/server`
+  keeps the keys for up to 10 minutes: restart the app servers
+  ([auth-client.md](auth-client.md#ssr)).
+- **A leaked `VITRAL_MASTER_KEY`.** The new signing key is stored encrypted under the same master
+  key. Whoever has it and can read the database can open the new key too. Close the access to the
+  database first.
+- **Tokens of external `providers`.** Their keys are the provider's.
 
 ## Sessions and refresh
 
@@ -311,7 +346,8 @@ not burn the bucket. `consume` runs before hash, verify, and challenge consume. 
 bucket is already `Limited`, the route returns 429 and does not consume the account and does
 not hash. If the account bucket is then `Limited`, the route returns 429 and the IP attempt
 stays. A 429 is not refunded. Sign-up and recovery start keep the attempt (that is the mail
-budget). Verify, sign-in, recovery complete, and password change refund only on success.
+budget). With [bot protection](#bot-protection) on, the check runs between the two buckets.
+Verify, sign-in, recovery complete, and password change refund only on success.
 
 Both an IP bucket and an account bucket are enforced. The subject is the canonical IP or an
 account id (1–256 bytes, no whitespace, no controls, no `@`). It is never a code, a password,
@@ -418,6 +454,48 @@ TCP peer (`ConnectInfo`; the server is `into_make_service_with_connect_info`) an
 `HeaderMap::get` would return only the first line. The client is still the rightmost
 address of the last matching line.
 
+## Bot protection
+
+Off by default. `native.botProtection` in `auth.config.json` turns it on for the two routes that
+send an email to an address nobody has proven yet: `POST /auth/password/sign-up` and
+`POST /auth/password/recovery`.
+
+```json
+{ "native": { "applicationID": "my-app", "methods": ["password"], "botProtection": {} } }
+```
+
+- `{}` is Cloudflare Turnstile (`https://challenges.cloudflare.com/turnstile/v0/siteverify`).
+- `{ "verifyUrl": "https://…" }` is any verifier that speaks the same protocol (hCaptcha,
+  reCAPTCHA, or your own). `https://` only, or `http://` to this machine, and no credentials in the
+  URL. Any other key fails start-up: the secret does not go in this file.
+- `VITRAL_BOT_PROTECTION_SECRET` is the verifier's secret, a variable of the engine process. The
+  name is fixed on purpose: the config is deployed with the scenes and chooses the URL, so it must
+  not choose which variable of the process is sent there. Without it the engine starts, logs a
+  warning, and rejects both routes. A change needs a restart.
+
+The page solves the challenge with its public site key and sends the token as `botToken` in the
+JSON body. The engine posts `secret` and `response` (form-encoded) to the verifier and goes on only
+when the answer is a 2xx JSON object with `success: true`. A token works once: get a new one for
+every request, also after an error. `remoteip` is added only when a trusted proxy named the client
+([Client IP](#client-ip)). `hostname`, `action` and scores in the answer are not read: restrict the
+hostnames in the provider's settings.
+
+| Answer | When |
+|---|---|
+| 400 `bot check required` | no `botToken`, or empty |
+| 403 `bot check failed` | the verifier rejects it (wrong, expired, or used), or it cannot be a token (not a string, control characters, over 8192 bytes) |
+| 503 `bot check unavailable` | no secret, a secret the verifier refuses, no answer in 3 s, a status other than 2xx (redirects are not followed), or an answer that is not the protocol |
+
+It fails closed: while the verifier is down there is no sign-up and no recovery start. Sign-in and
+the other routes go on. The check runs after the IP bucket and before the account bucket and any
+lookup of the email. So hammering it costs the caller its IP budget, a failed check does not spend
+the budget of the address it names, and the answer is the same whether or not the account exists.
+The log has fixed texts: never the secret, the token, the address, or the email.
+
+Not covered: `/auth/password/verify` and `/auth/password/recovery/complete` need the emailed code
+and the browser secret of a start that passed the check. Magic link and email OTP only send to an
+address that is already verified and create no user. OAuth sign-up is behind the provider.
+
 ## Audit
 
 `auth_audit::append` inserts one allowed event: `sign_in_success`, `sign_in_failure`,
@@ -427,14 +505,18 @@ address of the last matching line.
 (`password`, `token`, `code`, `email`, and the same words as a `_` segment), `@` in string
 values, control characters, strings longer than 64 bytes, all-digit strings of length 4 or
 more, and a payload over 512 bytes. `kid` and `previous_kid` are accepted. The helper does
-not log `meta`. It returns no id, so a `?` cannot be mistaken for a commit id.
+not log `meta`. A `sign_in_failure` also adds one to the `auth_sign_in_failures` counter, which
+feeds the [alert](alerts.md#rules) of the same name: more than 50 in 5 minutes. The alert has the
+count and no user, address or method. Read this table for those. The helper returns no id, so a
+`?` cannot be mistaken for a commit id.
 
 Rotation and revocation already call it inside their own transactions. Sign-in appends
 `sign_in_success` or `sign_in_failure` (the failure uses the pool when there is no session
 transaction). Recovery completion and password change append `password_change`. The
 sessions they revoke (every one on recovery, the other ones on a change) also append
-`revocation`, one row per session, through the same helper `revoke_open` already uses. `meta` on these rows is `{}`. Sign-up and verify do not
-append. The helper still does not log `meta`.
+`revocation`, one row per session, through the same helper `revoke_open` already uses. `meta` on these rows is `{}`.
+An emergency rotation writes its `revocation` rows in bulk (`append_revocations`), with a
+`reason`. Sign-up and verify do not append. The helper still does not log `meta`.
 
 Retention is 90 days (the same idea as `admin_audit`), not an environment variable. The
 hourly sweeper deletes one batch of 5000 oldest rows past that, using the index on `at`.
@@ -567,8 +649,9 @@ can retry. Emails are trimmed and lowercased. The code is not written to logs or
 `auth_audit.meta`. The hourly sweeper deletes expired unconsumed challenges of every
 kind. See Email sign-in.
 
-- `POST /auth/password/sign-up` with `{ email, password }`. After the length check and
-  `consume`, the password is hashed and a `verify_email` challenge stores that PHC. The
+- `POST /auth/password/sign-up` with `{ email, password, botToken? }` (`botToken` only with
+  [bot protection](#bot-protection)). After the length check and `consume`, the password is
+  hashed and a `verify_email` challenge stores that PHC. The
   response is `{ message, id, browserSecret }` with message `check your email`. The attempt
   is kept. If that email is already verified, the response has the same status, the same
   message, and the same keys. The `id` is not a stored challenge. A `sign_up_notice` job is
@@ -598,7 +681,8 @@ kind. See Email sign-in.
   `FOR SHARE` and the PHC must still match the one just verified. The disabled flag is
   checked there too. If either check fails, the transaction rolls back, nothing is
   rewritten, and the client sees the same mismatch message.
-- `POST /auth/password/recovery` with `{ email }`. The response is always
+- `POST /auth/password/recovery` with `{ email, botToken? }`. Past the bot check, if there is
+  one, the response is always
   `{ message, id, browserSecret }` and `check your email`, whether or not the email exists.
   The ids differ; the status, the message, and the set of keys match. A known email stores
   a `recovery` challenge (`phc` null, `user_id` set) and schedules `sendEmail`. An unknown
@@ -663,6 +747,7 @@ revoked by the disable. Enable clears the flag and does not bring sessions back.
 
 Other client strings: `invalid email` (400, format only, before `consume`),
 `invalid json` (400), `password too short`, `password too long`,
+`bot check required` (400), `bot check failed` (403), `bot check unavailable` (503),
 `invalid code` (400, missing challenge, wrong secret, wrong code, expired, or already
 consumed), `too many attempts` (429), `too many sessions`, `too many outstanding refresh tokens`,
 `duplicate session (23505)`, and `duplicate refresh (23505)` (409). Anything else the scene
@@ -1043,7 +1128,8 @@ Client strings: `invalid code`, `invalid json`, `passkey is not configured`,
 ## Admin and import
 
 Auth admin adds `/admin/auth/*` (list users and sessions, revoke one or all, disable, enable,
-reveal an email, read the audit, import) behind the `auth:admin` scope on `admin_keys`, a
+reveal an email, rotate a compromised signing key, read the audit, import) behind the
+`auth:admin` scope on `admin_keys`, a
 bulk import (`vitral auth import`, and `POST /admin/auth/import` behind
 `VITRAL_AUTH_IMPORT`), and the redacted Data Browser view. See
 [auth-admin.md](auth-admin.md), [auth-import.md](auth-import.md), and
@@ -1051,8 +1137,6 @@ bulk import (`vitral auth import`, and `POST /admin/auth/import` behind
 
 ## Still open
 
-There is no single call that revokes every session when a signing key is compromised
-(the admin API can revoke a user's sessions one user at a time).
 A shorter inactivity timeout for a SPA can replace the 30 day refresh check without rewriting
 `auth_sessions`. The common-password list is still not vendored. The one-replica grace cache
 for refresh is unchanged. The browser client is [auth-client.md](auth-client.md).

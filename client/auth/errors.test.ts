@@ -86,10 +86,11 @@ test("error messages never include the password, token, code, or browserSecret",
     return new Response(JSON.stringify({ error: `received ${String(init?.body ?? "")} ${auth}` }), { status: 400 });
   }) as typeof fetch;
   const auth = createVitralAuth({ url: URL_BASE, storage: "memory", sync: false, locks: null, fetch: fetchImpl, env, autoRefresh: false });
-  const secrets = ["Secret-Password-9", "87654321", "browser-secret-value", "New-Long-Password-1", "mfa-token-xyz", "445566"];
+  const secrets = ["Secret-Password-9", "87654321", "browser-secret-value", "New-Long-Password-1", "mfa-token-xyz", "445566", "bot-token-value"];
   const calls: (() => Promise<unknown>)[] = [
     () => auth.signIn.password({ email: "a@x.test", password: secrets[0] }),
-    () => auth.signUp.password({ email: "a@x.test", password: secrets[0] }),
+    () => auth.signUp.password({ email: "a@x.test", password: secrets[0], botToken: secrets[6] }),
+    () => auth.recovery.start({ email: "a@x.test", botToken: secrets[6] }),
     () => auth.signUp.verify({ id: "c1", browserSecret: secrets[2], code: secrets[1] }),
     () => auth.recovery.complete({ id: "c1", browserSecret: secrets[2], code: secrets[1], newPassword: secrets[3] }),
     () => auth.mfa.verify({ id: "m1", mfaToken: secrets[4], code: secrets[5] }),
@@ -115,7 +116,7 @@ test("drift guard: every mapped text still appears in the engine sources", async
   const root = resolve(import.meta.dir, "../../src");
   // `auth_password.rs` holds the password-length error texts (not in the client map).
   // `auth_oauth.rs` and `auth_passkey.rs` hold the OAuth and passkey texts.
-  const files = ["auth_flow.rs", "auth_session.rs", "auth_http.rs", "auth_totp.rs", "auth_password.rs", "auth_oauth.rs", "auth_passkey.rs"];
+  const files = ["auth_flow.rs", "auth_session.rs", "auth_http.rs", "auth_totp.rs", "auth_password.rs", "auth_oauth.rs", "auth_passkey.rs", "auth_bot.rs"];
   const sources = (await Promise.all(files.map((f) => Bun.file(resolve(root, f)).text()))).join("\n");
   const missing = Object.keys(ENGINE_ERRORS).filter((text) => !sources.includes(`"${text}"`));
   expect(missing).toEqual([]);

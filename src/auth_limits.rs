@@ -484,6 +484,17 @@ pub fn client_ip_from_headers(
     client_ip(peer, trust, &pairs)
 }
 
+/// The client's address only when a trusted proxy named it. `None` when the key is the TCP peer,
+/// which may be an app server and says nothing about the client.
+pub fn forwarded_ip_from_headers(
+    peer: IpAddr,
+    trust: &TrustedProxy,
+    headers: &axum::http::HeaderMap,
+) -> Option<IpAddr> {
+    let ip = client_ip_from_headers(peer, trust, headers);
+    (ip != canonical_addr(peer)).then_some(ip)
+}
+
 pub fn client_ip(peer: IpAddr, trust: &TrustedProxy, headers: &[(&str, &str)]) -> IpAddr {
     let peer = canonical_addr(peer);
     let Some(name) = trust.header.as_deref() else {

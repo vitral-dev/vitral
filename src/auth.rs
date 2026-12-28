@@ -4,7 +4,7 @@
 
 #[path = "auth_native.rs"]
 mod auth_native;
-pub use auth_native::rotate_signing_key;
+pub use auth_native::{EmergencyRotation, emergency_rotate_signing_key, rotate_signing_key};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -79,6 +79,9 @@ struct NativeFile {
     /// Name the user sees. If missing: `Vitral`.
     #[serde(default)]
     rp_name: Option<String>,
+    /// Bot check on sign-up and recovery. Missing: off.
+    #[serde(default)]
+    bot_protection: Option<crate::auth_bot::BotFile>,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +153,7 @@ pub struct AuthConfig {
     send_email: Option<String>,
     rp_id: Option<String>,
     rp_name: Option<String>,
+    bot_protection: Option<crate::auth_bot::BotProtection>,
     native: Option<auth_native::NativeAuth>,
 }
 
@@ -200,9 +204,13 @@ impl AuthConfig {
                 return Err(format!("origin not allowed in allowedOrigins: {origin}"));
             }
         }
+        let mut bot_protection = None;
         let (native_application_id, native_without_id, native_methods, create_user, send_email, rp_id, rp_name) =
             match file.native {
                 Some(native) => {
+                    if let Some(bot) = native.bot_protection {
+                        bot_protection = Some(crate::auth_bot::BotProtection::from_file(bot, jwks_url_ok)?);
+                    }
                     if let Some(callback) = &native.create_user {
                         callback_ref(callback)?;
                     }
@@ -232,6 +240,7 @@ impl AuthConfig {
             send_email,
             rp_id,
             rp_name,
+            bot_protection,
             native: None,
         })
     }
@@ -284,6 +293,11 @@ impl AuthConfig {
         self.send_email.as_deref()
     }
 
+    /// `native.botProtection`. `None`: off, sign-up and recovery ask for no token.
+    pub fn bot_protection(&self) -> Option<&crate::auth_bot::BotProtection> {
+        self.bot_protection.as_ref()
+    }
+
     /// Creates the issuer and the key the first time. Without `VITRAL_MASTER_KEY` native auth stays off
     /// and the process keeps going. A malformed master key has already failed in `envvars::load`.
     pub async fn activate_native(&mut self, pool: &sqlx::PgPool) -> Result<(), String> {
@@ -308,6 +322,9 @@ impl AuthConfig {
         let native = auth_native::ensure(pool, &master, &app, &issuers).await?;
         eprintln!("vitral: native auth active (iss {}, kid {})", native.issuer(), native.kid());
         self.native = Some(native);
+        if let Some(bot) = &self.bot_protection {
+            bot.warn_if_unusable();
+        }
         Ok(())
     }
 
@@ -356,6 +373,19 @@ impl AuthConfig {
             return Err("native auth is off".into());
         };
         native.rotate().await
+    }
+
+    /// For a compromised key: a new key with no overlap for the old ones, and every session revoked,
+    /// in one transaction. Reloads this process's key. The second value is the commits to number.
+    pub(crate) async fn emergency_rotate(
+        &self,
+        actor: &Map<String, Value>,
+        action: &str,
+    ) -> Result<(EmergencyRotation, Vec<i64>), String> {
+        let Some(native) = &self.native else {
+            return Err("native auth is off".into());
+        };
+        native.emergency_rotate(actor, action).await
     }
 
     /// `None`: native auth is off or there is no publishable key. It never includes private material.

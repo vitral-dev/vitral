@@ -11,6 +11,7 @@ pub mod auth;
 pub mod auth_admin;
 pub mod auth_area;
 pub mod auth_audit;
+pub mod auth_bot;
 pub mod auth_email;
 pub mod auth_flow;
 pub mod auth_http;

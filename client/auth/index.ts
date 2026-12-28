@@ -4,6 +4,7 @@ export {
   vitralAuthTokenFetcher,
   type AuthClient,
   type AuthState,
+  type BotTokenInput,
   type EmailChallenge,
   type EmailSignInKind,
   type MfaVerifyInput,

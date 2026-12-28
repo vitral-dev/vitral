@@ -426,6 +426,18 @@ async fn no_route_returns_secrets() {
     assert_eq!(reply.status, 200, "{}", reply.text);
     s.check("enable", &reply, false);
     mark("POST", "/admin/auth/users/{user_id}/enable");
+    let reply = post(&format!("{base}/admin/auth/keys/emergency-rotate"), &auth_key, "{}").await;
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    // The new key's stored form is a sentinel too: neither this reply nor the audit below has it.
+    let (nonce, sealed): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT private_key_nonce, private_key_ciphertext FROM auth_signing_keys")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    s.bytes(&nonce);
+    s.bytes(&sealed);
+    s.check("emergency rotate", &reply, false);
+    mark("POST", "/admin/auth/keys/emergency-rotate");
 
     // After the actions, the detail and the audit still carry no secrets.
     for url in [

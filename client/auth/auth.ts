@@ -44,6 +44,12 @@ export type SignedInState = Extract<AuthState, { status: "signedIn" }>;
 /** What starting a sign-up or a recovery returns. Keep it in the app, never in a URL. */
 export type EmailChallenge = { id: string; browserSecret: string };
 
+/**
+ * The bot challenge's token (Turnstile's `cf-turnstile-response`, or your verifier's). Only needed when
+ * the engine has `native.botProtection`. It works once: get a new one for every call, also after an error.
+ */
+export type BotTokenInput = { botToken?: string };
+
 export type SignInResult =
   | { status: "signedIn"; state: SignedInState }
   | { status: "mfaRequired"; challenge: { id: string; mfaToken: string } };
@@ -75,11 +81,11 @@ export interface AuthClient {
   fetchAccessToken(o?: { forceRefreshToken?: boolean }): Promise<string | null>;
   signIn: { password(i: { email: string; password: string }): Promise<SignInResult> };
   signUp: {
-    password(i: { email: string; password: string }): Promise<EmailChallenge>;
+    password(i: { email: string; password: string } & BotTokenInput): Promise<EmailChallenge>;
     verify(i: EmailChallenge & { code: string }): Promise<SignInResult>;
   };
   recovery: {
-    start(i: { email: string }): Promise<EmailChallenge>;
+    start(i: { email: string } & BotTokenInput): Promise<EmailChallenge>;
     complete(i: EmailChallenge & { code: string; newPassword: string }): Promise<void>;
   };
   mfa: { verify(i: MfaVerifyInput): Promise<SignInResult> };
@@ -163,6 +169,7 @@ const SECRET_FIELDS = [
   "codeVerifier",
   "nonce",
   "state",
+  "botToken",
 ];
 
 const EMAIL_KINDS: readonly EmailSignInKind[] = ["magic", "otp"];
@@ -189,6 +196,11 @@ function secretsOf(body: unknown, accessToken?: string): string[] {
     }
   }
   return out;
+}
+
+/** The field is only sent when there is a token: without one the body is the same as always. */
+function withBotToken(body: Record<string, string>, i: BotTokenInput): Record<string, string> {
+  return i.botToken === undefined ? body : { ...body, botToken: i.botToken };
 }
 
 function toAuthError(error: unknown): VitralAuthError {
@@ -281,14 +293,17 @@ export class VitralAuthClient implements AuthClient {
     };
     this.signUp = {
       password: async (i) =>
-        this.challengeFrom(await this.request("POST", "/auth/password/sign-up", { email: i.email, password: i.password })),
+        this.challengeFrom(
+          await this.request("POST", "/auth/password/sign-up", withBotToken({ email: i.email, password: i.password }, i)),
+        ),
       verify: async (i) =>
         this.acceptSignInResponse(
           await this.request("POST", "/auth/password/verify", { id: i.id, browserSecret: i.browserSecret, code: i.code }),
         ),
     };
     this.recovery = {
-      start: async (i) => this.challengeFrom(await this.request("POST", "/auth/password/recovery", { email: i.email })),
+      start: async (i) =>
+        this.challengeFrom(await this.request("POST", "/auth/password/recovery", withBotToken({ email: i.email }, i))),
       complete: async (i) => {
         await this.request("POST", "/auth/password/recovery/complete", {
           id: i.id,

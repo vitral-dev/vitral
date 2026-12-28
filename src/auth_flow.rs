@@ -109,12 +109,9 @@ pub async fn sign_up(
     if let Err(err) = auth_password::validate_new_password(password) {
         return finish(origin.as_deref(), password_error(err));
     }
-    let ip = client_ip(&engine, peer.ip(), &headers);
-    let account = email_subject(&email);
-    let _spent = match take(&engine, Scope::SignUp, &ip, Some(&account)).await {
-        Ok(spent) => spent,
-        Err(response) => return finish(origin.as_deref(), *response),
-    };
+    if let Err(response) = take_checked(&engine, Scope::SignUp, peer.ip(), &headers, &email, &value).await {
+        return finish(origin.as_deref(), *response);
+    }
     let phc = match auth_password::hash_password(password).await {
         Ok(phc) => phc,
         Err(err) => return finish(origin.as_deref(), password_error(err)),
@@ -299,9 +296,7 @@ pub async fn recovery_start(
     let Some(email) = value.get("email").and_then(Value::as_str).and_then(|raw| normalize_email(raw).ok()) else {
         return finish(origin.as_deref(), error(StatusCode::BAD_REQUEST, "invalid email"));
     };
-    let ip = client_ip(&engine, peer.ip(), &headers);
-    let account = email_subject(&email);
-    if let Err(response) = take(&engine, Scope::Recovery, &ip, Some(&account)).await {
+    if let Err(response) = take_checked(&engine, Scope::Recovery, peer.ip(), &headers, &email, &value).await {
         return finish(origin.as_deref(), *response);
     }
     match recovery_tx(&engine, &ready, &email).await {
@@ -920,24 +915,44 @@ fn client_ip(engine: &Engine, peer: std::net::IpAddr, headers: &HeaderMap) -> St
     auth_limits::client_ip_from_headers(peer, engine.auth_proxy(), headers).to_string()
 }
 
-async fn take(engine: &Engine, scope: Scope, ip: &str, account: Option<&str>) -> Result<Spent, Box<Response>> {
-    match auth_limits::consume(engine.pool(), scope, SubjectKind::Ip, ip).await {
-        Ok(Attempt::Allowed { .. }) => {}
-        Ok(Attempt::Limited { retry_after_secs, .. }) => return Err(Box::new(too_many(retry_after_secs))),
+/// The attempt of a route that sends an email to an address nobody has proven yet, plus the bot
+/// check when it is on. The check sits between the two buckets: an address that hammers it is cut
+/// off by its IP bucket, and a request that fails it does not spend the budget of someone else's
+/// email. It runs before anything looks the email up, so the answer never depends on whether the
+/// account exists. The attempt is not refunded.
+async fn take_checked(
+    engine: &Engine,
+    scope: Scope,
+    peer: std::net::IpAddr,
+    headers: &HeaderMap,
+    email: &str,
+    value: &Value,
+) -> Result<(), Box<Response>> {
+    take_one(engine, scope, SubjectKind::Ip, &client_ip(engine, peer, headers)).await?;
+    if let Some(bot) = engine.auth().bot_protection() {
+        let remote = auth_limits::forwarded_ip_from_headers(peer, engine.auth_proxy(), headers);
+        bot.check(value.get("botToken"), remote)
+            .await
+            .map_err(|fail| Box::new(error(fail.status(), fail.message())))?;
+    }
+    take_one(engine, scope, SubjectKind::Account, &email_subject(email)).await
+}
+
+async fn take_one(engine: &Engine, scope: Scope, kind: SubjectKind, subject: &str) -> Result<(), Box<Response>> {
+    match auth_limits::consume(engine.pool(), scope, kind, subject).await {
+        Ok(Attempt::Allowed { .. }) => Ok(()),
+        Ok(Attempt::Limited { retry_after_secs, .. }) => Err(Box::new(too_many(retry_after_secs))),
         Err(_) => {
             eprintln!("vitral: auth limit: database error");
-            return Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")));
+            Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")))
         }
     }
+}
+
+async fn take(engine: &Engine, scope: Scope, ip: &str, account: Option<&str>) -> Result<Spent, Box<Response>> {
+    take_one(engine, scope, SubjectKind::Ip, ip).await?;
     if let Some(account) = account {
-        match auth_limits::consume(engine.pool(), scope, SubjectKind::Account, account).await {
-            Ok(Attempt::Allowed { .. }) => {}
-            Ok(Attempt::Limited { retry_after_secs, .. }) => return Err(Box::new(too_many(retry_after_secs))),
-            Err(_) => {
-                eprintln!("vitral: auth limit: database error");
-                return Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")));
-            }
-        }
+        take_one(engine, scope, SubjectKind::Account, account).await?;
     }
     Ok(Spent {
         scope,

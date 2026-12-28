@@ -30,6 +30,9 @@ export type VitralAuthErrorCode =
   | "factor_active"
   | "reauth_required"
   | "too_many_passkeys"
+  | "bot_check_required"
+  | "bot_check_failed"
+  | "bot_check_unavailable"
   | "network"
   | "timeout"
   | "rejected";
@@ -79,6 +82,10 @@ export const ENGINE_ERRORS: Readonly<Record<string, VitralAuthErrorCode>> = Obje
   "a factor is already active": "factor_active",
   "reauthentication required": "reauth_required",
   "too many passkeys": "too_many_passkeys",
+  // Bot protection on sign-up and recovery (`src/auth_bot.rs`).
+  "bot check required": "bot_check_required",
+  "bot check failed": "bot_check_failed",
+  "bot check unavailable": "bot_check_unavailable",
   "invalid json": "bad_request",
   "invalid data": "bad_request",
   "the body exceeds the limit": "bad_request",
