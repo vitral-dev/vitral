@@ -38,7 +38,7 @@ test("src imports stay inside the open dependency set", () => {
   expect(bad).toEqual([]);
 });
 
-test("only src/vitral/auth-client.ts imports @vitral-dev/auth, and only the adapter imports it", () => {
+test("only src/vitral/auth-client.ts imports @vitral-dev/auth, and only the Vitral adapters import it", () => {
   const reach: string[] = [];
   const c1Users: string[] = [];
   for (const file of files) {
@@ -49,7 +49,7 @@ test("only src/vitral/auth-client.ts imports @vitral-dev/auth, and only the adap
     }
   }
   expect(reach).toEqual(["src/vitral/auth-client.ts"]);
-  expect([...new Set(c1Users)].sort()).toEqual(["src/adapters/vitral.ts"]);
+  expect([...new Set(c1Users)].sort()).toEqual(["src/adapters/vitral-account.ts", "src/adapters/vitral-errors.ts", "src/adapters/vitral.ts"]);
 });
 
 test("core and the react entry do not load the auth client or an adapter", () => {

@@ -1,8 +1,18 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import type { MfaChallenge, Pending, PendingCode } from "../core/client";
-import { EMAIL_SHAPE, digitsPattern, isDigits, readField, useFormKit, useHeadingFocus, type BaseFormProps, type FormKit } from "./kit";
+import {
+  EMAIL_SHAPE,
+  digitsPattern,
+  isDigits,
+  readField,
+  useFormKit,
+  useHeadingFocus,
+  type ActionKit,
+  type BaseFormProps,
+  type FormKit,
+} from "./kit";
 
-function Title(p: { kit: FormKit; id: string; children: ReactNode }) {
+function Title(p: { kit: ActionKit; id: string; children: ReactNode }) {
   return (
     <h2 id={p.id} tabIndex={-1} {...p.kit.part("title")}>
       {p.children}
@@ -10,7 +20,7 @@ function Title(p: { kit: FormKit; id: string; children: ReactNode }) {
   );
 }
 
-function SubmitButton(p: { kit: FormKit; children: ReactNode }) {
+function SubmitButton(p: { kit: ActionKit; children: ReactNode }) {
   const { Button } = p.kit.ui.components;
   return (
     <Button type="submit" variant="primary" disabled={p.kit.pending} {...p.kit.part("submit")}>
@@ -38,9 +48,9 @@ function EmailField(p: { kit: FormKit; defaultValue?: string }) {
   );
 }
 
-function NewPasswordField(p: { kit: FormKit; name: "password" | "newPassword" }) {
+export function NewPasswordField(p: { kit: ActionKit; name: "password" | "newPassword"; min: number }) {
   const { Field, Input } = p.kit.ui.components;
-  const min = p.kit.client.capabilities.passwordPolicy.minLength;
+  const min = p.min;
   const hintId = `${p.kit.inputId(p.name)}-hint`;
   return (
     <Field
@@ -55,7 +65,7 @@ function NewPasswordField(p: { kit: FormKit; name: "password" | "newPassword" })
   );
 }
 
-export function CodeField(p: { kit: FormKit; length: number; name?: "code" }) {
+export function CodeField(p: { kit: ActionKit; length: number; name?: "code" }) {
   const { Field, Input } = p.kit.ui.components;
   return (
     <Field htmlFor={p.kit.inputId("code")} label={p.kit.ui.t("fields.code")} {...p.kit.part("field")}>
@@ -168,7 +178,7 @@ export function SignUpForm(p: SignUpFormProps) {
         </Field>
       ) : null}
       <EmailField kit={kit} defaultValue={p.defaultEmail} />
-      <NewPasswordField kit={kit} name="password" />
+      <NewPasswordField kit={kit} name="password" min={caps.passwordPolicy.minLength} />
       <SubmitButton kit={kit}>{t("signUp.submit")}</SubmitButton>
       {p.footer}
     </Form>
@@ -345,7 +355,7 @@ export function PasswordResetForm(p: PasswordResetFormProps) {
       {byCode ? <p {...kit.part("description")}>{t("recovery.completeBody", { length })}</p> : null}
       {kit.alert}
       {byCode ? <CodeField kit={kit} length={length} /> : null}
-      <NewPasswordField kit={kit} name="newPassword" />
+      <NewPasswordField kit={kit} name="newPassword" min={caps.passwordPolicy.minLength} />
       <SubmitButton kit={kit}>{t("recovery.completeSubmit")}</SubmitButton>
     </Form>
   );

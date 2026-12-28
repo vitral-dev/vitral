@@ -16,15 +16,25 @@ export const FORM_NAMES = [
   "oauth",
   "oauth-callback",
   "sign-out",
+  "account",
+  "change-password",
+  "sessions",
+  "totp",
+  "passkeys",
+  "step-up",
   "orgs-create",
   "orgs-invite",
   "orgs-role",
   "orgs-invitation",
+  "orgs-members",
+  "orgs-invitations",
+  "orgs-leave",
 ] as const;
 
 export type FormName = (typeof FORM_NAMES)[number];
 
 export const PART_ELEMENTS = [
+  "section",
   "form",
   "title",
   "description",
@@ -36,6 +46,11 @@ export const PART_ELEMENTS = [
   "alert",
   "notice",
   "divider",
+  "list",
+  "item",
+  "term",
+  "detail",
+  "code",
 ] as const;
 
 export type PartElement = (typeof PART_ELEMENTS)[number];

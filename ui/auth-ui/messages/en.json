@@ -1,12 +1,17 @@
 {
   "common": {
     "working": "Working…",
-    "or": "or"
+    "or": "or",
+    "loading": "Loading…",
+    "retry": "Try again",
+    "cancel": "Cancel"
   },
   "fields": {
     "email": "Email",
     "password": "Password",
+    "currentPassword": "Current password",
     "newPassword": "New password",
+    "confirmPassword": "Repeat the new password",
     "name": "Name",
     "code": "Code",
     "backupCode": "Backup code"
@@ -69,6 +74,85 @@
   "signOut": {
     "submit": "Sign out"
   },
+  "account": {
+    "title": "Your account",
+    "userId": "User ID",
+    "noEmail": "No verified email",
+    "emailVerified": "{email} (verified)",
+    "emailUnverified": "{email} (not verified)",
+    "passwordSet": "Set",
+    "passwordNotSet": "Not set",
+    "providers": "Connected accounts",
+    "noProviders": "None"
+  },
+  "changePassword": {
+    "title": "Change your password",
+    "body": "Your other sessions will be signed out.",
+    "submit": "Change password",
+    "done": "Your password was changed. Your other sessions were signed out.",
+    "noPassword": "This account has no password. It signs in another way."
+  },
+  "sessions": {
+    "title": "Sessions and devices",
+    "unknownDevice": "Unknown device",
+    "current": "This device",
+    "lastSeen": "Last active: {date}",
+    "since": "Signed in: {date}",
+    "revoke": "Sign out",
+    "revokeLabel": "Sign out {device}, last active {date}",
+    "revokeCurrentLabel": "Sign out this device ({device})",
+    "revokeOthers": "Sign out all other sessions",
+    "revoked": "{device} was signed out.",
+    "othersRevoked": "Your other sessions were signed out.",
+    "noOthers": "There were no other sessions."
+  },
+  "totp": {
+    "title": "Authenticator app",
+    "on": "On. We ask for a code when you sign in.",
+    "off": "Off. Turn it on to ask for a code when you sign in.",
+    "enroll": "Set up",
+    "enrollBody": "Add this key to your authenticator app, then enter the 6-digit code it shows.",
+    "secret": "Key",
+    "uri": "Setup link",
+    "enrollSubmit": "Turn on",
+    "saveCodes": "Save these backup codes now. They are not shown again. Each one works once, if you lose your authenticator app.",
+    "codesLabel": "Backup codes",
+    "codesSaved": "I saved them",
+    "regenerate": "Get new backup codes",
+    "regenerateBody": "Enter a code from your authenticator app. Your current backup codes will stop working.",
+    "remove": "Turn off",
+    "removeBody": "Enter a code to turn off the authenticator app.",
+    "removed": "The authenticator app is off."
+  },
+  "passkeys": {
+    "title": "Passkeys",
+    "body": "A passkey confirms it is you with your fingerprint, your face or your device's PIN.",
+    "empty": "You have no passkeys.",
+    "created": "Added: {date}",
+    "name": "Name (optional)",
+    "add": "Add a passkey",
+    "waiting": "Follow the steps in your browser…",
+    "added": "The passkey “{name}” was added.",
+    "cancelled": "No passkey was added.",
+    "unsupported": "This browser does not support passkeys, so you cannot add one here.",
+    "rename": "Rename",
+    "renameLabel": "Rename {name}",
+    "newName": "New name for {name}",
+    "save": "Save",
+    "renamed": "The passkey is now called “{name}”.",
+    "remove": "Remove",
+    "removeLabel": "Remove {name}",
+    "removeQuestion": "Remove {name}? You will not be able to use it here again.",
+    "removed": "The passkey “{name}” was removed."
+  },
+  "stepUp": {
+    "title": "Confirm it is you",
+    "body": "This change needs a recent sign-in.",
+    "submit": "Confirm",
+    "passkey": "Use a passkey",
+    "cancelled": "The passkey was not used. Try again or use another way.",
+    "signInAgain": "This change needs a recent sign-in. Sign out, sign in again and repeat it within 10 minutes."
+  },
   "errors": {
     "invalid_credentials": "That email or password is not valid.",
     "invalid_email": "Enter a valid email address.",
@@ -79,6 +163,16 @@
     "email_taken": "That email is already registered.",
     "account_conflict": "That account is already linked to another user.",
     "invalid_code": "That code is not valid.",
+    "invalid_password": "That is not your current password.",
+    "password_mismatch": "The two passwords are not the same.",
+    "invalid_name": "Enter a name of up to 64 characters.",
+    "reauth_required": "This change needs a recent sign-in. Sign out, sign in again and repeat it.",
+    "factor_active": "The authenticator app is already on.",
+    "too_many_passkeys": "You have too many passkeys. Remove one first.",
+    "passkey_cancelled": "The passkey was not used.",
+    "passkey_unsupported": "This browser does not support passkeys.",
+    "passkey_exists": "This device already has a passkey for your account.",
+    "passkey_failed": "The passkey could not be checked. Try again.",
     "expired": "That request expired. Start again.",
     "wrong_browser": "Open the link in the browser where you asked for it, or ask for a new one.",
     "oauth_failed": "Sign-in with the provider did not finish. Try again.",
@@ -129,6 +223,39 @@
       "declined": "Invitation declined.",
       "loading": "Loading the invitation…",
       "wrongAccount": "This invitation was sent to another email address. Sign in with that account to accept it."
+    },
+    "members": {
+      "title": "Members",
+      "you": "You",
+      "noRole": "No role",
+      "roleFor": "Role of {name}",
+      "more": "Show more",
+      "remove": "Remove",
+      "removeLabel": "Remove {name}",
+      "removeQuestion": "Remove {name} from the organization?",
+      "removed": "{name} was removed."
+    },
+    "invitations": {
+      "title": "Pending invitations",
+      "empty": "There are no pending invitations.",
+      "expires": "Expires: {date}",
+      "expired": "Expired: {date}",
+      "resend": "Send again",
+      "resendLabel": "Send the invitation to {email} again",
+      "resent": "The invitation to {email} was sent again.",
+      "revoke": "Cancel invitation",
+      "revokeLabel": "Cancel the invitation to {email}",
+      "revokeQuestion": "Cancel the invitation to {email}? Its link will stop working.",
+      "keep": "Keep it",
+      "revoked": "The invitation to {email} was cancelled."
+    },
+    "leave": {
+      "title": "Leave the organization",
+      "body": "You will lose access to it.",
+      "submit": "Leave",
+      "question": "Leave the organization? Someone will have to invite you again.",
+      "lastOwner": "You are its only owner. Make someone else an owner first.",
+      "done": "You left the organization."
     },
     "errors": {
       "forbidden": "You don't have access to this organization.",

@@ -64,6 +64,13 @@ export async function until(pred: () => boolean, what = "condition"): Promise<vo
   });
 }
 
+/** Lets answers that are already on their way arrive, inside `act`. */
+export async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 /** Records every console call during `fn` and returns the text of all of them. */
 export async function captureConsole(fn: () => Promise<void>): Promise<string> {
   const seen: string[] = [];

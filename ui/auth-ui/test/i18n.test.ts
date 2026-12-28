@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import en from "../messages/en.json";
 import es from "../messages/es.json";
 import { AUTH_ERROR_CODES } from "../src/core/errors";
@@ -36,6 +38,20 @@ test("every error code has a message in both catalogs, plus rate_limited_retry",
     .map((k) => k.slice(7))
     .filter((c) => c !== "rate_limited_retry" && !(AUTH_ERROR_CODES as readonly string[]).includes(c));
   expect(extra).toEqual([]);
+});
+
+test("every key the screens ask for is in both catalogs", () => {
+  const used = new Set<string>();
+  for (const dir of ["react", "orgs"]) {
+    const root = join(import.meta.dir, "../src", dir);
+    for (const file of readdirSync(root)) {
+      const text = readFileSync(join(root, file), "utf8");
+      // `t("a.b"` and both sides of `t(on ? "a.b" : "a.c"`.
+      for (const call of text.matchAll(/\bt\(([^()]*)/g)) for (const key of call[1].matchAll(/"([a-zA-Z]+(?:\.[a-zA-Z]+)+)"/g)) used.add(key[1]);
+    }
+  }
+  expect(used.size).toBeGreaterThan(100);
+  for (const key of used) expect({ key, en: flatEn.has(key), es: flatEs.has(key) }).toEqual({ key, en: true, es: true });
 });
 
 test("placeholders match per key, and no string is empty", () => {

@@ -20,7 +20,7 @@ export interface BaseFormProps {
   onError?: (error: AuthError) => void;
 }
 
-export type FieldName = "email" | "password" | "newPassword" | "name" | "code" | "backupCode";
+export type FieldName = "email" | "password" | "currentPassword" | "newPassword" | "confirmPassword" | "name" | "code" | "backupCode";
 
 /** Which field an error code points at, in this form. */
 function fieldFor(code: AuthErrorCode, passwordField: FieldName, codeField: FieldName): FieldName | null {
@@ -40,14 +40,19 @@ export function readField(form: HTMLFormElement, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
-export interface FormKit {
+export interface RunOptions {
+  /** Returns true when it dealt with the error: it is then neither shown nor reported. */
+  intercept?: (error: AuthError) => boolean;
+}
+
+/** What a screen needs whatever client it talks to. */
+export interface ActionKit {
   ui: AuthUIContextValue;
-  client: AuthClient;
   pending: boolean;
   error: AuthError | null;
   part(element: PartElement, extra?: string): PartProps;
   /** Runs one call. A second submit while one is in flight is ignored. */
-  run<T>(form: HTMLFormElement | null, call: () => Promise<AuthResult<T>>, onOk: (value: T) => void): Promise<void>;
+  run<T>(form: HTMLFormElement | null, call: () => Promise<AuthResult<T>>, onOk: (value: T) => void, o?: RunOptions): Promise<void>;
   /** A local check failed: show it like a backend error, without a request. */
   reject(code: AuthErrorCode, form?: HTMLFormElement | null): void;
   clearError(): void;
@@ -58,9 +63,22 @@ export interface FormKit {
   alert: ReactNode;
 }
 
-export function useFormKit(form: FormName, props: BaseFormProps, o: { passwordField?: FieldName; codeField?: FieldName } = {}): FormKit {
-  const ui = useAuthUIContext();
+export interface FormKit extends ActionKit {
+  client: AuthClient;
+}
+
+interface KitFields {
+  passwordField?: FieldName;
+  codeField?: FieldName;
+}
+
+export function useFormKit(form: FormName, props: BaseFormProps, o: KitFields = {}): FormKit {
   const client = useAuthClient(props.client);
+  return { ...useActionKit(form, props, o), client };
+}
+
+export function useActionKit(form: FormName, props: { onError?: (error: AuthError) => void }, o: KitFields = {}): ActionKit {
+  const ui = useAuthUIContext();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<AuthError | null>(null);
   const busy = useRef(false);
@@ -102,7 +120,7 @@ export function useFormKit(form: FormName, props: BaseFormProps, o: { passwordFi
   );
 
   const run = useCallback(
-    async <T,>(formEl: HTMLFormElement | null, call: () => Promise<AuthResult<T>>, onOk: (value: T) => void) => {
+    async <T,>(formEl: HTMLFormElement | null, call: () => Promise<AuthResult<T>>, onOk: (value: T) => void, opts?: RunOptions) => {
       if (busy.current) return;
       busy.current = true;
       setPending(true);
@@ -119,7 +137,7 @@ export function useFormKit(form: FormName, props: BaseFormProps, o: { passwordFi
         if (mounted.current) setPending(false);
       }
       if (result.ok) onOk(result.value);
-      else showError(result.error);
+      else if (!opts?.intercept?.(result.error)) showError(result.error);
     },
     [showError],
   );
@@ -136,7 +154,7 @@ export function useFormKit(form: FormName, props: BaseFormProps, o: { passwordFi
   const invalidField = error ? fieldFor(error.code, passwordField, o.codeField ?? "code") : null;
 
   const inputId = (name: FieldName) => `${baseId}-${name}`;
-  const input: FormKit["input"] = (name, extra) => {
+  const input: ActionKit["input"] = (name, extra) => {
     const { hintId, className, ...rest } = extra;
     const invalid = invalidField === name;
     const describedBy = joinClasses(hintId, invalid ? alertId : undefined);
@@ -160,7 +178,6 @@ export function useFormKit(form: FormName, props: BaseFormProps, o: { passwordFi
 
   return {
     ui,
-    client,
     pending,
     error,
     part,

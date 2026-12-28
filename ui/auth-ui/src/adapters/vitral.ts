@@ -13,14 +13,21 @@ import {
   type MfaChallenge,
   type SignInOutcome,
 } from "../core/client";
-import type { AuthErrorCode } from "../core/errors";
-import { VitralAuthError, type SignInResult, type VitralAuthClient, type VitralAuthErrorCode } from "../vitral/auth-client";
+import { VitralAuthError, type SignInResult, type VitralAuthClient } from "../vitral/auth-client";
 import { browserPendingStore, type PendingStore } from "./pending";
+import { VITRAL_MIN_PASSWORD_CHARS } from "./vitral-account";
+import { attempt } from "./vitral-errors";
 
 export { browserPendingStore, memoryPendingStore, type PendingStore } from "./pending";
+export { createVitralAccountAdapter, type VitralAccountAdapterOptions } from "./vitral-account";
+export { fromVitralError } from "./vitral-errors";
+export type { CredentialsLike } from "./webauthn";
 
-/** Same names as `native.methods` in `auth.config.json`. Passkeys are not in C3. */
-export type VitralMethod = "password" | "magic" | "otp" | "google" | "github" | "totp";
+/**
+ * Same names as `native.methods` in `auth.config.json`. `passkey` only matters to the account adapter:
+ * there is no form that signs in with a passkey.
+ */
+export type VitralMethod = "password" | "magic" | "otp" | "google" | "github" | "totp" | "passkey";
 
 export interface VitralAdapterOptions {
   /** `createVitralProxyAuth(...)` (recommended: apps with a server) or `createVitralAuth(...)` (static SPAs). */
@@ -31,54 +38,9 @@ export interface VitralAdapterOptions {
   pending?: PendingStore;
 }
 
-/** Engine password limits (`src/auth_password.rs`). */
-export const VITRAL_MIN_PASSWORD_CHARS = 10;
+export { VITRAL_MIN_PASSWORD_CHARS };
 /** Codes sent by email are 8 digits (`src/auth_flow.rs`, `src/auth_email.rs`). */
 export const VITRAL_EMAIL_CODE_LENGTH = 8;
-
-/** Where a call happened. `NOT_LOGGED_IN` means "disabled" after a credential, "signed out" on a bearer route. */
-type Route = "first" | "bearer";
-
-const C1_TO_UI: Readonly<Partial<Record<VitralAuthErrorCode, AuthErrorCode>>> = Object.freeze({
-  invalid_credentials: "invalid_credentials",
-  invalid_password: "invalid_credentials",
-  invalid_code: "invalid_code",
-  invalid_email: "invalid_email",
-  password_too_short: "password_too_short",
-  password_too_long: "password_too_long",
-  rate_limited: "rate_limited",
-  email_taken: "email_taken",
-  too_many_sessions: "session_limit",
-  too_many_refresh: "session_limit",
-  invalid_refresh: "not_signed_in",
-  session_inactive: "not_signed_in",
-  invalid_token: "not_signed_in",
-  missing_token: "not_signed_in",
-  session_not_found: "not_signed_in",
-  native_off: "method_unavailable",
-  method_unavailable: "method_unavailable",
-  misconfigured: "misconfigured",
-  origin_not_allowed: "misconfigured",
-  email_not_verified: "provider_email_unverified",
-  account_linked: "account_conflict",
-  oauth_invalid: "oauth_failed",
-  provider_unavailable: "oauth_failed",
-  expired: "expired",
-  network: "network",
-  timeout: "network",
-});
-
-/** Auth-client error → UI error. `detail` is the auth-client code, or the (already redacted) server text when unmapped. */
-export function fromVitralError(error: unknown, route: Route = "first"): AuthResult<never> {
-  if (!(error instanceof VitralAuthError)) return fail("unknown", { detail: "unexpected" });
-  if (error.code === "not_logged_in") {
-    return fail(route === "first" ? "account_disabled" : "not_signed_in", { detail: error.code });
-  }
-  const mapped = C1_TO_UI[error.code];
-  if (mapped === "rate_limited") return fail("rate_limited", { retryAfterSeconds: error.retryAfterSeconds, detail: error.code });
-  if (mapped) return fail(mapped, { detail: error.code });
-  return fail("unknown", { detail: error.code === "rejected" && error.serverMessage ? error.serverMessage : error.code });
-}
 
 type Flow = "signup" | "recovery" | "otp";
 type CodeSecret = { flow: Flow; id: string; browserSecret: string };
@@ -115,14 +77,6 @@ function mfaSecretOf(challenge: MfaChallenge | null | undefined): MfaSecret | nu
   const handle = challenge?.handle;
   if (!handle || typeof handle !== "object") return null;
   return mfaSecrets.get(handle) ?? null;
-}
-
-async function attempt<T>(route: Route, fn: () => Promise<AuthResult<T>>): Promise<AuthResult<T>> {
-  try {
-    return await fn();
-  } catch (error) {
-    return fromVitralError(error, route);
-  }
 }
 
 function isProvider(value: unknown): value is Provider {
