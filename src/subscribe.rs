@@ -1986,6 +1986,18 @@ impl Engine {
         Ok((disabled_at, commits.len()))
     }
 
+    /// For a compromised signing key: a new key, the old ones deleted with no overlap, and every
+    /// session of every user revoked, in one transaction. `actor` goes to the audit.
+    pub(crate) async fn admin_emergency_rotate(
+        &self,
+        actor: &serde_json::Map<String, Value>,
+    ) -> Result<crate::auth::EmergencyRotation, String> {
+        let action = "keys_emergency_rotate";
+        let (done, commits) = self.auth.emergency_rotate(actor, action).await?;
+        self.settle_after_admin_commit(&commits, action).await;
+        Ok(done)
+    }
+
     /// Numbers the commits of an admin action that has already committed. If that fails, the change
     /// is already in the database and `sequence_soon` will pick it up: a warning is logged (only the
     /// action, no ids or emails) and the route still responds 200.

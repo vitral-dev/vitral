@@ -49,6 +49,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/auth/users/{user_id}/enable"),
     ("POST", "/admin/auth/users/{user_id}/reveal-email"),
     ("POST", "/admin/auth/sessions/{session_id}/revoke"),
+    ("POST", "/admin/auth/keys/emergency-rotate"),
     ("GET", "/admin/auth/audit"),
     ("POST", "/admin/auth/import"),
 ];
@@ -110,6 +111,7 @@ pub fn handler_for(method: &str, path: &str) -> MethodRouter<Arc<Engine>> {
         ("POST", "/admin/auth/users/{user_id}/enable") => post(user_enable),
         ("POST", "/admin/auth/users/{user_id}/reveal-email") => post(user_reveal),
         ("POST", "/admin/auth/sessions/{session_id}/revoke") => post(session_revoke),
+        ("POST", "/admin/auth/keys/emergency-rotate") => post(keys_emergency_rotate),
         ("GET", "/admin/auth/audit") => get(audit_list),
         ("POST", "/admin/auth/import") => post(import),
         _ => panic!("/admin/auth route without a handler: {method} {path}"),
@@ -1093,6 +1095,37 @@ async fn user_action_prelude(
         Ok(true) => Ok(user),
         Ok(false) => Err(not_found()),
         Err(_) => Err(db_fail("user")),
+    }
+}
+
+/// `POST /admin/auth/keys/emergency-rotate`. For a compromised signing key. Deletes every signing key (no overlap), creates a new one and
+/// revokes every session of every user.
+async fn keys_emergency_rotate(
+    State(engine): State<Arc<Engine>>,
+    caller: AuthAdminCaller,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err(res) = require_native(&engine) {
+        return res;
+    }
+    if let Err(res) = empty_body(&headers, body).await {
+        return res;
+    }
+    match engine.admin_emergency_rotate(&caller.actor_meta()).await {
+        Ok(done) => {
+            log(&caller, "keys_emergency_rotate", "ok");
+            ok(&json!({
+                "kid": done.kid,
+                "previousKid": done.previous_kid,
+                "revokedSessions": done.revoked_sessions,
+            }))
+        }
+        Err(err) => {
+            // Fixed texts and database errors about keys: never key material.
+            eprintln!("vitral: auth admin: keys_emergency_rotate: {err}");
+            internal()
+        }
     }
 }
 

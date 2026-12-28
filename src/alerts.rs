@@ -321,6 +321,17 @@ pub fn default_rules() -> Vec<Rule> {
             "problems",
             "capture objects owned by another role, or callable or writable by one (docs/operations/external-writes.md)",
         ),
+        rule(
+            "auth_sign_in_failures",
+            Warning,
+            50.0,
+            0.0,
+            300.0,
+            0.0,
+            Above,
+            "failures",
+            "failed sign-ins (last 5 min) (docs/operations/auth-area.md)",
+        ),
     ]
 }
 
@@ -354,6 +365,9 @@ pub struct Sample {
     pub ext_exposed: u64,
     /// Problems with who owns the capture objects and who may use them (`ext_owner_problems`).
     pub ext_owner: u64,
+    /// Failed sign-ins of native auth (`auth_sign_in_failures`). A count and nothing else: no user,
+    /// email, or address gets here, so none can reach a notification.
+    pub sign_in_failures: u64,
     pub cron_overdue_secs: Option<f64>,
     pub db_bytes: Option<f64>,
     pub disk_free: Option<f64>,
@@ -453,11 +467,14 @@ pub struct Evaluator {
     repeat_secs: f64,
     prev: Option<Sample>,
     due: VecDeque<(f64, i64)>,
+    /// (when, failed sign-ins since the snapshot before) for the last `SIGN_IN_WINDOW_SECS`.
+    sign_in_failures: VecDeque<(f64, u64)>,
     db_ewma: Option<f64>,
     states: HashMap<(&'static str, String), State>,
 }
 
 const BACKLOG_WINDOW_SECS: f64 = 300.0;
+const SIGN_IN_WINDOW_SECS: f64 = 300.0;
 
 fn delta(now: &Option<[u64; BUCKETS]>, prev: &Option<[u64; BUCKETS]>) -> Option<[u64; BUCKETS]> {
     let (now, prev) = (now.as_ref()?, prev.as_ref()?);
@@ -486,6 +503,7 @@ impl Evaluator {
             repeat_secs,
             prev: None,
             due: VecDeque::new(),
+            sign_in_failures: VecDeque::new(),
             db_ewma: None,
             states: HashMap::new(),
         }
@@ -606,6 +624,18 @@ impl Evaluator {
         ));
         obs.push(("ext_schema_exposed", g(), Some(now.ext_exposed as f64), 0.0, true));
         obs.push(("ext_owner_problems", g(), Some(now.ext_owner as f64), 0.0, true));
+        // Failed sign-ins of the last 5 min: the sum of the windows that ended in it.
+        let failed = now.sign_in_failures.saturating_sub(prev.sign_in_failures);
+        self.sign_in_failures.push_back((now.at, failed));
+        while self
+            .sign_in_failures
+            .front()
+            .is_some_and(|(t, _)| now.at - t >= SIGN_IN_WINDOW_SECS)
+        {
+            self.sign_in_failures.pop_front();
+        }
+        let failed: u64 = self.sign_in_failures.iter().map(|(_, n)| n).sum();
+        obs.push(("auth_sign_in_failures", g(), Some(failed as f64), 0.0, true));
         obs.push((
             "cron_stalled",
             g(),
@@ -669,6 +699,7 @@ impl Evaluator {
             return Vec::new();
         };
         let reset = now.calls < prev.calls
+            || now.sign_in_failures < prev.sign_in_failures
             || went_back(&now.ack, &prev.ack)
             || went_back(&now.delivery, &prev.delivery)
             || went_back(&now.lock_wait, &prev.lock_wait)
@@ -1274,6 +1305,7 @@ impl Probe {
                 + metrics::counter(Counter::ExtWatchdogFailures),
             ext_exposed: metrics::counter(Counter::ExtSchemaCreateExposed),
             ext_owner: metrics::counter(Counter::ExtOwnerProblems),
+            sign_in_failures: metrics::counter(Counter::AuthSignInFailures),
             // With no worker in this process the crons are not its own: another process runs them.
             cron_overdue_secs: if self.worker {
                 db.map(|r| r.2.unwrap_or(0.0))
@@ -1449,6 +1481,54 @@ mod tests {
 
     fn firing<'a>(ev: &'a [Event], rule: &str) -> Option<&'a Event> {
         ev.iter().find(|e| e.rule == rule && e.status == "firing")
+    }
+
+    /// `(seconds, failed sign-ins so far)` in, `(seconds, status, value)` of every event out.
+    fn sign_in_events(e: &mut Evaluator, samples: &[(f64, u64)]) -> Vec<(f64, &'static str, f64)> {
+        let mut out = Vec::new();
+        for (at, failures) in samples {
+            for ev in e.eval(Sample { sign_in_failures: *failures, ..base(*at) }) {
+                assert_eq!(ev.rule, "auth_sign_in_failures");
+                assert_eq!((ev.tenant.as_deref(), ev.unit, ev.threshold), (None, "failures", 50.0));
+                out.push((*at, ev.status, ev.value));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sign_in_failures_fire_over_five_minutes_and_resolve() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        // What the counter held at startup is not a spike. 50 in 5 minutes is the limit, not over it.
+        assert!(sign_in_events(&mut e, &[(0.0, 900), (15.0, 930), (30.0, 950), (290.0, 950)]).is_empty());
+        // The first 30 leave the window at 315 s: 20 + 25 stays under.
+        assert!(sign_in_events(&mut e, &[(320.0, 975)]).is_empty());
+        // 25 + 30 is over. It is told once, however long it goes on.
+        assert_eq!(
+            sign_in_events(&mut e, &[(335.0, 1005), (350.0, 1100), (600.0, 1101)]),
+            [(335.0, "firing", 55.0)]
+        );
+        // The burst of 95 left the window at 650 s; 300 s of calm later it resolves.
+        assert_eq!(
+            sign_in_events(&mut e, &[(650.0, 1101), (900.0, 1101), (949.0, 1101), (950.0, 1101)]),
+            [(950.0, "resolved", 0.0)]
+        );
+    }
+
+    #[test]
+    fn sign_in_failures_repeat_only_after_the_repeat_time() {
+        let mut e = Evaluator::new(default_rules(), 600.0);
+        let samples: Vec<(f64, u64)> = (0..=80).map(|i| (f64::from(i) * 15.0, u64::from(i as u32) * 60)).collect();
+        let sent: Vec<f64> = sign_in_events(&mut e, &samples).iter().map(|(at, ..)| *at).collect();
+        assert_eq!(sent, [15.0, 615.0]);
+    }
+
+    #[test]
+    fn sign_in_failures_survive_a_metrics_reset() {
+        let mut e = Evaluator::new(default_rules(), 3600.0);
+        // The counter goes back to 0: that window is not judged, and the next ones are.
+        assert!(sign_in_events(&mut e, &[(0.0, 500), (15.0, 3), (30.0, 40)]).is_empty());
+        assert_eq!(sign_in_events(&mut e, &[(45.0, 60)]), [(45.0, "firing", 57.0)]);
     }
 
     #[test]

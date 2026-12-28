@@ -536,6 +536,35 @@ test("cookie, origin, referer, user-agent, and the browser's IP headers never re
   expect(Object.keys(refreshReq.body as object)).toEqual(["refreshToken"]);
 });
 
+test("sign-up and recovery bodies reach the engine as they came, with and without botToken; its error comes back", async () => {
+  const answers = [
+    Response.json({ message: "check your email", id: "c1", browserSecret: "bs" }),
+    Response.json({ error: "bot check failed" }, { status: 403 }),
+  ];
+  const sent: { path: string; body: string }[] = [];
+  const s = setup({
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      sent.push({ path: new URL(req.url).pathname, body: await req.text() });
+      return answers[(sent.length - 1) % 2].clone();
+    }) as typeof fetch,
+  });
+  for (const [route, fields] of [
+    ["/auth/password/sign-up", { email: "ana@x.test", password: PASSWORD }],
+    ["/auth/password/recovery", { email: "ana@x.test" }],
+  ] as const) {
+    sent.length = 0;
+    const plain = await s.call(route, { body: fields });
+    expect([plain.status, plain.json.id]).toEqual([200, "c1"]);
+    const withToken = await s.call(route, { body: { ...fields, botToken: "tok-1" } });
+    expect([withToken.status, withToken.json]).toEqual([403, { error: "bot check failed" }]);
+    expect(sent.map((r) => [r.path, JSON.parse(r.body)])).toEqual([
+      [route, fields],
+      [route, { ...fields, botToken: "tok-1" }],
+    ]);
+  }
+});
+
 test("clientIp: IPv6 passes; garbage, a function that throws, or none send no header", async () => {
   const cases: [VitralAuthServerOptions["clientIp"], string | null][] = [
     [() => "2001:db8::1", "2001:db8::1"],

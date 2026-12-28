@@ -100,6 +100,35 @@ test("email.complete and oauth.callback: an MFA challenge passes through as-is a
   expect(auth.getState()).toEqual({ status: "signedOut" });
 });
 
+test("signUp.password and recovery.start: botToken goes in the body only when given, and its errors have codes", async () => {
+  const { auth, sent } = setup({
+    "/auth/password/sign-up": { status: 200, body: CHALLENGE },
+    "/auth/password/recovery": { status: 200, body: CHALLENGE },
+  });
+  await auth.signUp.password({ email: "a@x.test", password: "pw-1" });
+  await auth.signUp.password({ email: "a@x.test", password: "pw-1", botToken: undefined });
+  await auth.signUp.password({ email: "a@x.test", password: "pw-1", botToken: "tok-1" });
+  await auth.recovery.start({ email: "a@x.test" });
+  await auth.recovery.start({ email: "a@x.test", botToken: "tok-2" });
+  expect(sent.map((r) => [r.path, r.body])).toEqual([
+    ["/auth/password/sign-up", { email: "a@x.test", password: "pw-1" }],
+    ["/auth/password/sign-up", { email: "a@x.test", password: "pw-1" }],
+    ["/auth/password/sign-up", { email: "a@x.test", password: "pw-1", botToken: "tok-1" }],
+    ["/auth/password/recovery", { email: "a@x.test" }],
+    ["/auth/password/recovery", { email: "a@x.test", botToken: "tok-2" }],
+  ]);
+  for (const [status, error, code] of [
+    [400, "bot check required", "bot_check_required"],
+    [403, "bot check failed", "bot_check_failed"],
+    [503, "bot check unavailable", "bot_check_unavailable"],
+  ] as const) {
+    const failing = setup({ "/auth/password/recovery": { status, body: { error } } });
+    const err = await failing.auth.recovery.start({ email: "a@x.test" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VitralAuthError);
+    expect(err).toMatchObject({ code, status });
+  }
+});
+
 test("oauth.start: path per provider, body {}, returns the four fields", async () => {
   const start = { authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?x=1", state: "st", nonce: "no", codeVerifier: "ver" };
   const { auth, sent } = setup({ "/auth/oauth/google/start": { status: 200, body: { ...start, extra: 1 } } });

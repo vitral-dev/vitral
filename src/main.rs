@@ -566,28 +566,52 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339()
 }
 
-/// `vitral auth rotate-key`. Needs `DATABASE_URL` and `VITRAL_MASTER_KEY`. Prints the new `kid`.
-/// Does not start the engine. Does not revoke sessions.
+/// `vitral auth rotate-key [--emergency]`. Needs `DATABASE_URL` and `VITRAL_MASTER_KEY`. Prints the
+/// new `kid`. Does not start the engine. Without the flag the previous key keeps verifying during the
+/// overlap and sessions stay. `--emergency` is for a compromised key: no overlap, every session revoked.
 /// `vitral auth import <file.jsonl> [--dry-run]`: see `auth_import_cmd`.
 async fn auth_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    const USAGE: &str = "usage: vitral auth rotate-key | vitral auth import <file.jsonl> [--dry-run]";
+    const USAGE: &str =
+        "usage: vitral auth rotate-key [--emergency] | vitral auth import <file.jsonl> [--dry-run]";
     match args.next().as_deref() {
         Some("rotate-key") => {}
         Some("import") => return auth_import_cmd(args).await,
         _ => return Err(USAGE.into()),
     }
-    if args.next().is_some() {
-        return Err(format!("too many arguments\n{USAGE}"));
-    }
+    let emergency = match (args.next().as_deref(), args.next()) {
+        (None, _) => false,
+        (Some("--emergency"), None) => true,
+        (Some(other), None) if other.starts_with('-') => {
+            return Err(format!("unknown option: {other}\n{USAGE}"));
+        }
+        _ => return Err(format!("too many arguments\n{USAGE}")),
+    };
     let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
     let (pool, _opts) = vitral::db::pool_for(&database_url, "public").await?;
     vitral::db::apply_schema(&pool).await?;
+    if emergency {
+        let done = vitral::auth::emergency_rotate_signing_key(&pool).await?;
+        println!("{}", done.kid);
+        eprintln!(
+            "new key {}. The previous one ({}) and any other older key were deleted: their tokens are rejected now.",
+            done.kid, done.previous_kid
+        );
+        eprintln!("{} sessions revoked. Every user has to sign in again.", done.revoked_sessions);
+        if !done.announced {
+            eprintln!(
+                "WARNING: could not notify the running engines of the revocations. They reject the sessions already; \
+                 open subscriptions close when an engine numbers the commits (about a second)."
+            );
+        }
+        eprintln!("a service that verifies tokens with a cached JWKS accepts the old key until its cache expires: restart it.");
+        return Ok(());
+    }
     let kid = vitral::auth::rotate_signing_key(&pool).await?;
     println!("{kid}");
     eprintln!(
         "new key {kid}. The previous one stays in the JWKS during the overlap (access token + leeway + JWKS TTL)."
     );
-    eprintln!("rotating does not revoke sessions. A compromised key calls for revoking all sessions.");
+    eprintln!("rotating does not revoke sessions. For a compromised key use --emergency.");
     Ok(())
 }
 

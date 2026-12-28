@@ -244,7 +244,7 @@ pub static DRAIN: Hist = Hist::new();
 /// its documents being up to date (the reconcile batch that covers it has committed).
 pub static EXT_RECONCILE_LAG: Hist = Hist::new();
 
-const N_COUNTERS: usize = 59;
+const N_COUNTERS: usize = 60;
 static COUNTERS: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 pub enum Counter {
     /// Extra isolates created because the pool was full.
@@ -380,9 +380,13 @@ pub enum Counter {
     /// counted apart from `ext_owner_problems`: a deployment that accepts them keeps that one at 0
     /// when nothing else is wrong. `reset()` leaves it alone.
     ExtOwnerWarnings = 58,
+    /// Failed sign-ins of native auth, any method: one per `sign_in_failure` audit row
+    /// (`auth_audit.rs`). An attempt cut off by a rate limit is not one. A bare count: no user,
+    /// method, or address.
+    AuthSignInFailures = 59,
 }
 /// Every variant has a name: a new one without a name does not compile.
-const _: () = assert!(Counter::ExtOwnerWarnings as usize == N_COUNTERS - 1);
+const _: () = assert!(Counter::AuthSignInFailures as usize == N_COUNTERS - 1);
 
 /// The counters that a watchdog round rewrites instead of counting.
 const GAUGES: [usize; 5] = [
@@ -452,6 +456,7 @@ const COUNTER_NAMES: [&str; N_COUNTERS] = [
     "ext_wide_throttled",
     "ext_wide_lock_long_holds",
     "ext_owner_warnings",
+    "auth_sign_in_failures",
 ];
 
 pub fn bump(counter: Counter, n: u64) {

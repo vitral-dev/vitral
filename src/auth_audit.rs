@@ -126,6 +126,10 @@ where
         eprintln!("vitral: auth audit: invalid reference");
         return Err(AuditErr::InvalidRef);
     }
+    if event == Event::SignInFailure {
+        // Before the INSERT: the alert still counts it if the row cannot be written.
+        crate::metrics::bump(crate::metrics::Counter::AuthSignInFailures, 1);
+    }
     sqlx::query(
         "INSERT INTO auth_audit (event, user_id, session_id, meta) VALUES ($1, $2, $3, $4)",
     )
@@ -139,6 +143,28 @@ where
         eprintln!("vitral: auth audit: database error");
         AuditErr::Internal
     })?;
+    Ok(())
+}
+
+/// One `revocation` row per session, for a revocation that covers every user. Same table and same
+/// rules as [`append`], in one statement. `users` and `sids` go in pairs.
+pub(crate) async fn append_revocations(
+    conn: &mut sqlx::PgConnection,
+    users: &[String],
+    sids: &[String],
+    meta: &Value,
+) -> Result<(), sqlx::Error> {
+    debug_assert!(meta_ok(meta));
+    sqlx::query(
+        "INSERT INTO auth_audit (event, user_id, session_id, meta) \
+         SELECT $1, pair.user_id, pair.sid, $4 FROM unnest($2::text[], $3::text[]) AS pair(user_id, sid)",
+    )
+    .bind(Event::Revocation.as_str())
+    .bind(users)
+    .bind(sids)
+    .bind(sqlx::types::Json(meta))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

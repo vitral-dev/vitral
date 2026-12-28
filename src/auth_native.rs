@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 
 use super::{AuthFail, Identity};
+use crate::mutate::StepErr;
 
 /// Transaction lock for the issuer and the keys.
 /// 7243001 indexes, 7243002 crons, 7243003 SQL views.
@@ -76,32 +77,13 @@ pub(super) async fn ensure(
 }
 
 /// Rotates in a transaction. It does not reload an `Engine`'s memory: `NativeAuth::rotate` does that.
-/// There is no HTTP route. Rotating the key does not revoke sessions.
+/// There is no HTTP route. Rotating the key does not revoke sessions, and the previous key keeps
+/// verifying during the overlap: for a compromised key use [`emergency_rotate_signing_key`].
 /// The master key has to open the current key; otherwise nothing is retired.
 pub async fn rotate_signing_key(pool: &PgPool) -> Result<String, String> {
     let master = require_master()?;
     let mut tx = lock_tx(pool).await?;
-    let rows: Vec<StoredKey> = sqlx::query_as(
-        "SELECT kid, private_key_nonce, private_key_ciphertext \
-         FROM auth_signing_keys WHERE retired_at IS NULL \
-         ORDER BY created_at DESC FOR UPDATE",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_msg)?;
-    if rows.is_empty() {
-        return Err("native auth: there is no current key".into());
-    }
-    // With a different key, the new row could not be read and the current one would already be retired, so
-    // the next startup would fail: before writing, the key has to open the current row.
-    let current = &rows[0];
-    encoding_from_stored(
-        &master,
-        &current.kid,
-        &current.private_key_nonce,
-        &current.private_key_ciphertext,
-    )?;
-    let previous = current.kid.clone();
+    let previous = checked_current_kid(&mut tx, &master).await?;
     let issued = generate_key(&master)?;
     sqlx::query("UPDATE auth_signing_keys SET retired_at = now() WHERE retired_at IS NULL")
         .execute(&mut *tx)
@@ -120,6 +102,134 @@ pub async fn rotate_signing_key(pool: &PgPool) -> Result<String, String> {
     .map_err(|err| format!("native auth: {}", err.message()))?;
     tx.commit().await.map_err(db_msg)?;
     Ok(issued.kid)
+}
+
+/// The `kid` of the current key, with its row locked. With a different master key, the new row could
+/// not be read and the current one would already be gone, so the next startup would fail: before
+/// writing, the master key has to open the current row.
+async fn checked_current_kid(tx: &mut Tx<'_>, master: &[u8; 32]) -> Result<String, String> {
+    let rows: Vec<StoredKey> = sqlx::query_as(
+        "SELECT kid, private_key_nonce, private_key_ciphertext \
+         FROM auth_signing_keys WHERE retired_at IS NULL \
+         ORDER BY created_at DESC FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_msg)?;
+    let Some(current) = rows.into_iter().next() else {
+        return Err("native auth: there is no current key".into());
+    };
+    encoding_from_stored(
+        master,
+        &current.kid,
+        &current.private_key_nonce,
+        &current.private_key_ciphertext,
+    )?;
+    Ok(current.kid)
+}
+
+/// Attempts of an emergency rotation that lost a deadlock or waited too long for in-flight
+/// sign-ins. Each attempt is a whole transaction: a failed one changes nothing.
+const EMERGENCY_ATTEMPTS: u32 = 5;
+
+/// What an emergency rotation did. No key material.
+#[derive(Debug, Clone)]
+pub struct EmergencyRotation {
+    pub kid: String,
+    pub previous_kid: String,
+    pub revoked_sessions: usize,
+    /// Every revocation commit has its number, so running engines were told. When false, a running
+    /// engine numbers them in its own background pass.
+    pub announced: bool,
+    commits: Vec<i64>,
+}
+
+/// For a compromised signing key, from the CLI. See [`emergency_rotate`]. It then numbers the
+/// revocation commits itself, which notifies every running engine: they drop the live
+/// subscriptions of the revoked sessions.
+pub async fn emergency_rotate_signing_key(pool: &PgPool) -> Result<EmergencyRotation, String> {
+    let mut actor = Map::new();
+    actor.insert("actor".into(), Value::String("cli".into()));
+    let mut done = emergency_rotate(pool, &actor, None).await?;
+    let kick = crate::sequence::Kick::new();
+    for id in &done.commits {
+        if kick.settle(pool, *id).await.is_err() {
+            return Ok(done);
+        }
+    }
+    done.announced = true;
+    Ok(done)
+}
+
+/// In one transaction: inserts a new current key, deletes every other key (the compromised one and
+/// any still in its overlap) and revokes every open session of every user. There is no overlap:
+/// the keys are read from the table on every verification, so from the commit on no process accepts
+/// or publishes them. `actor` goes to the `key_rotation` audit row and, with `action`, to an
+/// `admin_action` row. The caller numbers `commits`.
+async fn emergency_rotate(
+    pool: &PgPool,
+    actor: &Map<String, Value>,
+    action: Option<&str>,
+) -> Result<EmergencyRotation, String> {
+    let master = require_master()?;
+    for attempt in 1..=EMERGENCY_ATTEMPTS {
+        match emergency_attempt(pool, &master, actor, action).await {
+            Ok(done) => return Ok(done),
+            Err(StepErr::Internal(message)) => return Err(message),
+            Err(StepErr::Retry | StepErr::Conflict) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt))).await;
+            }
+        }
+    }
+    Err("native auth: sign-ins in progress blocked the emergency rotation; nothing changed, run it again".into())
+}
+
+async fn emergency_attempt(
+    pool: &PgPool,
+    master: &[u8; 32],
+    actor: &Map<String, Value>,
+    action: Option<&str>,
+) -> Result<EmergencyRotation, StepErr> {
+    let mut tx = lock_tx(pool).await.map_err(StepErr::Internal)?;
+    let previous = checked_current_kid(&mut tx, master).await.map_err(StepErr::Internal)?;
+    let issued = generate_key(master).map_err(StepErr::Internal)?;
+    // Deleted, not retired: a retired row would still be published during the overlap. The `kid`
+    // of the compromised key stays in the audit row.
+    sqlx::query("DELETE FROM auth_signing_keys")
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| StepErr::Internal(db_msg(err)))?;
+    insert_key(&mut tx, &issued).await.map_err(StepErr::Internal)?;
+    let (revoked, commits) = crate::auth_session::revoke_everyone_in(&mut tx).await?;
+    let mut meta = actor.clone();
+    meta.insert("count".into(), Value::from(revoked));
+    if let Some(action) = action {
+        let mut row = meta.clone();
+        row.insert("action".into(), Value::String(action.to_string()));
+        audit_in(&mut tx, crate::auth_audit::Event::AdminAction, row).await?;
+    }
+    meta.insert("kid".into(), Value::String(issued.kid.clone()));
+    meta.insert("previous_kid".into(), Value::String(previous.clone()));
+    meta.insert("mode".into(), Value::String("emergency".into()));
+    audit_in(&mut tx, crate::auth_audit::Event::KeyRotation, meta).await?;
+    tx.commit().await.map_err(|err| StepErr::Internal(db_msg(err)))?;
+    Ok(EmergencyRotation {
+        kid: issued.kid,
+        previous_kid: previous,
+        revoked_sessions: revoked,
+        announced: false,
+        commits,
+    })
+}
+
+async fn audit_in(
+    tx: &mut Tx<'_>,
+    event: crate::auth_audit::Event,
+    meta: Map<String, Value>,
+) -> Result<(), StepErr> {
+    crate::auth_audit::append(&mut **tx, event, None, None, &Value::Object(meta))
+        .await
+        .map_err(|err| StepErr::Internal(format!("native auth: {}", err.message())))
 }
 
 /// Copies the profile into the access token claims. Every `email` that gets here comes from
@@ -275,6 +385,24 @@ impl NativeAuth {
             );
         }
         Ok(kid)
+    }
+
+    /// [`emergency_rotate`] and then reloads this process's key. Returns the commits to number too.
+    pub(super) async fn emergency_rotate(
+        &self,
+        actor: &Map<String, Value>,
+        action: &str,
+    ) -> Result<(EmergencyRotation, Vec<i64>), String> {
+        let mut done = emergency_rotate(&self.pool, actor, Some(action)).await?;
+        if let Err(err) = self.reload_current().await {
+            // Not fatal: `signer` compares the `kid` with the table before every signature.
+            eprintln!(
+                "vitral: native auth: the emergency rotation was saved (kid {}); this process did not reload the key ({err})",
+                done.kid
+            );
+        }
+        let commits = std::mem::take(&mut done.commits);
+        Ok((done, commits))
     }
 
     async fn signer(&self) -> Result<CurrentKey, String> {

@@ -160,6 +160,7 @@ still starts. The route then answers `oauth is not configured`.
 | `VITRAL_OAUTH_GITHUB_TOKEN_URL` | `https://github.com/login/oauth/access_token` | Optional override. |
 | `VITRAL_OAUTH_GITHUB_USER_URL` | `https://api.github.com/user` | Optional override. |
 | `VITRAL_OAUTH_GITHUB_EMAILS_URL` | `https://api.github.com/user/emails` | Optional override. |
+| `VITRAL_BOT_PROTECTION_SECRET` | unset | Secret of the bot verifier (Turnstile or the one in `verifyUrl`). Read only when `auth.config.json` has `native.botProtection`; then, without it, sign-up and recovery are rejected ([auth-area.md](operations/auth-area.md#bot-protection)). Not written to logs. |
 
 A credential is 1–512 bytes with no whitespace and no controls. A URL is at most 2048
 bytes, `https`, or `http` only to loopback, with no userinfo and no fragment. Google's

@@ -166,6 +166,10 @@ anyway). `getSession()`, middleware and Server Components only read the access c
 - `live: true` also calls `GET {engineUrl}/auth/sessions` with the token: a 401 is `stale`, a network
   error keeps the local result.
 
+After an [emergency key rotation](auth-area.md#a-compromised-signing-key) the cached JWKS still has
+the leaked key for up to 10 minutes, and `getSession` accepts a token signed with it. Restart the app
+servers after one. `live: true` is not affected: the engine rejects the token at once.
+
 By default, after a revoke an SSR page can render as signed in for up to 300 s. Scene calls made with
 that token are still checked by the engine on every call. After more than 5 minutes idle the access
 cookie is gone, so SSR says `stale`: render a "restoring" shell, and the page re-renders once the
@@ -221,10 +225,10 @@ the cookie (see [Races](#races)).
 
 | Route | Body | Answer it reads |
 |---|---|---|
-| `POST /auth/password/sign-up` | `{ email, password }` | `{ id, browserSecret }` (and `message`) |
+| `POST /auth/password/sign-up` | `{ email, password, botToken? }` | `{ id, browserSecret }` (and `message`) |
 | `POST /auth/password/verify` | `{ id, browserSecret, code }` | tokens or `{ mfaRequired, id, mfaToken }` |
 | `POST /auth/password/sign-in` | `{ email, password }` | tokens or the MFA challenge |
-| `POST /auth/password/recovery` | `{ email }` | `{ id, browserSecret }` |
+| `POST /auth/password/recovery` | `{ email, botToken? }` | `{ id, browserSecret }` |
 | `POST /auth/password/recovery/complete` | `{ id, browserSecret, code, newPassword }` | `{ ok }` |
 | `POST /auth/password/change` | bearer + `{ currentPassword, newPassword }` | `{ ok }`; the user's other sessions are closed, this one stays |
 | `POST /auth/totp/verify` | `{ id, mfaToken, code }` or `{ …, backupCode }` | tokens |
@@ -241,7 +245,17 @@ Requests go with `content-type: application/json`, `credentials: "omit"` (`"same
 mode), `cache: "no-store"`, `redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the
 exact text (`ENGINE_ERRORS` in `client/auth/errors.ts`). A test reads the engine sources and fails if
 a mapped text disappears from `src/auth_flow.rs`, `auth_session.rs`, `auth_http.rs`, `auth_totp.rs`,
-`auth_password.rs`, `auth_oauth.rs` or `auth_passkey.rs`.
+`auth_password.rs`, `auth_oauth.rs`, `auth_passkey.rs` or `auth_bot.rs`.
+
+`botToken` is for an engine with [bot protection](auth-area.md#bot-protection):
+`auth.signUp.password({ email, password, botToken })` and `auth.recovery.start({ email, botToken })`.
+The page gets it from the challenge widget (Turnstile's `cf-turnstile-response`). The client sends the
+field only when it is given and does not store it. The proxy forwards the body as it came, so both
+modes work the same and the app's server needs no secret. Without the option in the engine the field
+is ignored. The errors are `bot_check_required` (400), `bot_check_failed` (403: reset the widget and
+send a new token) and `bot_check_unavailable` (503: the engine could not check; try again later with a
+new token). In proxy mode the verifier gets the browser's address only with the
+[client IP](#client-ip) setup.
 
 The access token is decoded without verification for `sub`, `sid`, `iss`, `iat`, `exp`, and
 `amr`/`auth_time` when present. Its local expiry is `receivedAt + (exp − iat)·1000 − 5000`, so clock
@@ -343,6 +357,10 @@ Vitral adapter (this client, proxy or direct) and a structural Better Auth adapt
 | `TwoFactorForm` | `/auth/totp/verify` (code or backup code) |
 | `OAuthButtons` → `OAuthCallback` | `/auth/oauth/{p}/start`; the redirect URI page calls `/auth/oauth/{p}/callback` |
 | `SignOutButton` | `/auth/sign-out` |
+
+The forms do not render a bot challenge or send `botToken` yet. With bot protection on in the engine,
+`SignUpForm` and `PasswordResetRequestForm` get `bot check required`: call `auth.signUp.password` and
+`auth.recovery.start` from your own form.
 
 Where the browser-held secrets live:
 

@@ -16,6 +16,7 @@ command except `env keygen` needs `DATABASE_URL`.
 | `vitral admin-keys revoke <name-or-id>` | Revoke a data-browser key. The next `/admin/data/*` request with that key is rejected, without a restart. |
 | `vitral env list \| get NAME \| set NAME [VALUE] \| unset NAME \| keygen` | Scene environment variables ([env.md](operations/env.md)). |
 | `vitral auth rotate-key` | Retire the current native ES256 signing key and print the new `kid`. Needs `DATABASE_URL` and `VITRAL_MASTER_KEY`. The previous public key stays in the JWKS for the overlap. Does not revoke sessions ([auth-area.md](operations/auth-area.md)). |
+| `vitral auth rotate-key --emergency` | For a compromised signing key: delete every signing key with no overlap, create a new one, and revoke **every session of every user**, in one transaction. Running engines need no restart. Prints the new `kid` ([auth-area.md](operations/auth-area.md#a-compromised-signing-key)). |
 | `vitral logs [--function NAME] [--tenant ID] [--level L] [--since 2h] [--limit N] [--follow] [--json]` | Function logs ([logs.md](operations/logs.md)). |
 | `vitral backup run \| list \| verify <name\|path\|latest> [--restore-into URL] \| restore <name\|path\|latest> [--from-s3] --yes` | Backups ([backups.md](operations/backups.md)); also `--dir PATH` and `--no-s3`. |
 | `vitral migrate run <name> [--dry-run]` | Run a scene `migration(name, { table, batch, handler })` in batches (default 100, max 1000), one mutation per batch, with the cursor in `migrations`; resumes where it stopped. `--dry-run` writes nothing. |
