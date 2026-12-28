@@ -7,22 +7,24 @@ import { createVitralAuth, VitralAuthError, type VitralAuthClient } from "@vitra
 import { VitralAuthProvider } from "@vitral-dev/auth/react";
 import { createVitralAuthServer } from "@vitral-dev/auth/server";
 import { createOrgsClient, ORGS_ERROR_CODES } from "@vitral-dev/orgs";
-import { createTranslator, type AuthClient } from "@vitral-dev/auth-ui/core";
-import { AuthUIProvider } from "@vitral-dev/auth-ui/react";
-import { createVitralAdapter } from "@vitral-dev/auth-ui/vitral";
+import { createTranslator, type AccountClient, type AuthClient } from "@vitral-dev/auth-ui/core";
+import { AuthUIProvider, SecuritySettings } from "@vitral-dev/auth-ui/react";
+import { createVitralAccountAdapter, createVitralAdapter } from "@vitral-dev/auth-ui/vitral";
 import { createBetterAuthAdapter } from "@vitral-dev/auth-ui/better-auth";
-import { OrgsProvider } from "@vitral-dev/auth-ui/orgs";
+import { OrganizationMembers, OrgsProvider } from "@vitral-dev/auth-ui/orgs";
 
 const client: VitralClient = new VitralClient("ws://127.0.0.1:3000/ws");
 const args: Json = { ok: true };
 // The adapter takes the client of the installed `@vitral-dev/auth`: one type, not two copies.
 const auth: VitralAuthClient = createVitralAuth({ url: "http://127.0.0.1:3000", storage: "memory" });
 const adapter: AuthClient = createVitralAdapter({ auth });
+const account: AccountClient = createVitralAccountAdapter({ auth });
 
 export const used = [
   client,
   args,
   adapter,
+  account,
   VitralProvider,
   useQuery,
   VitralHttpClient,
@@ -33,6 +35,8 @@ export const used = [
   ORGS_ERROR_CODES,
   createTranslator,
   AuthUIProvider,
+  SecuritySettings,
   createBetterAuthAdapter,
   OrgsProvider,
+  OrganizationMembers,
 ];

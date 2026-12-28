@@ -11,10 +11,10 @@ const expect = {
   "@vitral-dev/auth/server": ["createVitralAuthServer"],
   "@vitral-dev/orgs": ["createOrgsClient", "ORGS_ERROR_CODES"],
   "@vitral-dev/auth-ui/core": ["createTranslator", "AUTH_ERROR_CODES"],
-  "@vitral-dev/auth-ui/react": ["AuthUIProvider"],
-  "@vitral-dev/auth-ui/vitral": ["createVitralAdapter"],
+  "@vitral-dev/auth-ui/react": ["AuthUIProvider", "AccountProvider", "AccountProfile", "SecuritySettings"],
+  "@vitral-dev/auth-ui/vitral": ["createVitralAdapter", "createVitralAccountAdapter"],
   "@vitral-dev/auth-ui/better-auth": ["createBetterAuthAdapter"],
-  "@vitral-dev/auth-ui/orgs": ["OrgsProvider", "ORGS_ERROR_CODES"],
+  "@vitral-dev/auth-ui/orgs": ["OrgsProvider", "OrganizationMembers", "ORGS_ERROR_CODES"],
 };
 
 for (const [spec, names] of Object.entries(expect)) {

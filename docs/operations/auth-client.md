@@ -395,6 +395,21 @@ Vitral adapter (this client, proxy or direct) and a structural Better Auth adapt
 | `OAuthButtons` → `OAuthCallback` | `/auth/oauth/{p}/start`; the redirect URI page calls `/auth/oauth/{p}/callback` |
 | `SignOutButton` | `/auth/sign-out` |
 
+The account and security screens use a second interface, `AccountClient`, with its own adapter over the
+same client (`createVitralAccountAdapter({ auth, methods })`):
+
+| Screen | Routes |
+|---|---|
+| `AccountProfile` | `GET /auth/account` (read-only) |
+| `ChangePasswordForm` | `/auth/password/change` |
+| `SessionsList` | `GET /auth/sessions`, `/auth/sessions/revoke`, `/auth/sessions/revoke-others` |
+| `TotpSettings` | `/auth/totp/enroll`, `/auth/totp/enroll/complete`, `/auth/totp/backup/regenerate`, `/auth/totp/remove` |
+| `PasskeySettings` | `/auth/passkey/list`, `/auth/passkey/register/start`, `/auth/passkey/register/complete`, `/auth/passkey/rename`, `/auth/passkey/remove` |
+| `StepUpForm` | `/auth/totp/verify`, or `/auth/passkey/authenticate/start` and `/complete` with `stepUp` |
+
+On `reauth_required` they show `StepUpForm` and repeat the call once. The TOTP secret and the backup
+codes stay in React memory while they are on screen.
+
 The forms do not render a bot challenge or send `botToken` yet. With bot protection on in the engine,
 `SignUpForm` and `PasswordResetRequestForm` get `bot check required`: call `auth.signUp.password` and
 `auth.recovery.start` from your own form.
@@ -435,9 +450,12 @@ with a direct client, the proxy, or a provider JWT.
   { pageSize })` (`loadMore` grows `numItems` up to 1000 on one subscription), `useInvitations`,
   `useMyInvitations`, `useInvitationPreview(ref)` and `useOrgActions()`. Forms:
   `CreateOrganizationForm`, `InviteMemberForm`, `MemberRoleForm` (role options come from
-  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). They use the slots,
-  classNames and catalogs of `AuthUIProvider` (form names `orgs-create`, `orgs-invite`, `orgs-role`,
-  `orgs-invitation`; messages under `orgs.*`).
+  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). Screens:
+  `OrganizationMembers`, made of `MembersList` (role change and remove), `InviteMemberForm`,
+  `InvitationsList` (send again, cancel) and `LeaveOrganization`; each hides what the caller may not
+  do. They use the slots, classNames and catalogs of `AuthUIProvider` (form names `orgs-create`,
+  `orgs-invite`, `orgs-role`, `orgs-invitation`, `orgs-members`, `orgs-invitations`, `orgs-leave`;
+  messages under `orgs.*`).
 
 The invitation link carries its token in the URL fragment (`/invitation/{orgId}/{invitationId}#token`):
 it never reaches the app server or a `Referer`, and the hooks never store it.
