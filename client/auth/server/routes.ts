@@ -16,6 +16,7 @@ const post = (kind: RouteKind = "plain"): ProxyRoute => Object.freeze({ method: 
 export const PROXY_ROUTES: ReadonlyMap<string, ProxyRoute> = new Map<string, ProxyRoute>([
   ["/auth/token/refresh", post("refresh")],
   ["/auth/sign-out", post("signout")],
+  ["/auth/account", Object.freeze({ method: "GET", kind: "plain" } as const)],
   ["/auth/sessions", Object.freeze({ method: "GET", kind: "plain" } as const)],
   ["/auth/sessions/revoke", post()],
   ["/auth/sessions/revoke-others", post()],

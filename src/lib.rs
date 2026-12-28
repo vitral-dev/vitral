@@ -8,6 +8,7 @@ pub mod alerts;
 pub mod anno;
 pub mod apikeys;
 pub mod auth;
+pub mod auth_account;
 pub mod auth_admin;
 pub mod auth_area;
 pub mod auth_audit;

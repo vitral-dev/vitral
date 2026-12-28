@@ -59,7 +59,7 @@ added or excluded.
 |---|---|
 | `refresh` | `POST /auth/token/refresh` |
 | `signout` | `POST /auth/sign-out` |
-| `plain` | `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
+| `plain` | `GET /auth/account`, `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
 | not forwarded | `GET /auth/.well-known/jwks.json` (`getSession` reads it from the engine), the `GET`s of the email routes |
 
 An unknown path, `//`, `.`/`..` segments, or an encoded `/` or `\` is 404 `route not found`. A
@@ -80,7 +80,7 @@ Every `POST`, before the body is read:
 - Over 16 384 bytes (by `content-length`, or while reading the stream) is 413
   `the body exceeds the limit`. A body that is not a JSON object is 400 `invalid json`.
 
-`GET /auth/sessions` needs `Authorization: Bearer <jwt>` (otherwise 401 `token is required`) and follows the
+`GET /auth/account` and `GET /auth/sessions` need `Authorization: Bearer <jwt>` (otherwise 401 `token is required`) and follow the
 same `Origin` and `Sec-Fetch-Site` rules when those headers are present. A cross-site page cannot add
 a bearer without a preflight, and the proxy never answers one.
 
