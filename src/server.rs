@@ -40,6 +40,10 @@ pub async fn serve(engine: Arc<Engine>, addr: &str) -> Result<Listener, String> 
             post(crate::auth_http::sign_out).options(crate::auth_http::preflight),
         )
         .route(
+            "/auth/account",
+            get(crate::auth_account::account).options(crate::auth_http::preflight),
+        )
+        .route(
             "/auth/sessions",
             get(crate::auth_http::list_sessions).options(crate::auth_http::preflight),
         )

@@ -15,6 +15,16 @@ export const AUTH_ERROR_CODES = Object.freeze([
   "email_taken",
   "account_conflict",
   "invalid_code",
+  "invalid_password",
+  "password_mismatch",
+  "invalid_name",
+  "reauth_required",
+  "factor_active",
+  "too_many_passkeys",
+  "passkey_cancelled",
+  "passkey_unsupported",
+  "passkey_exists",
+  "passkey_failed",
   "expired",
   "wrong_browser",
   "oauth_failed",
@@ -54,10 +64,15 @@ export function authError(code: AuthErrorCode, extra: { retryAfterSeconds?: numb
   return out;
 }
 
+export type ErrorField = "email" | "password" | "code" | "currentPassword" | "confirmPassword" | "name";
+
 /** Error codes that belong to one input. The form marks that input `aria-invalid`. */
-export const FIELD_OF_ERROR: Readonly<Partial<Record<AuthErrorCode, "email" | "password" | "code">>> = Object.freeze({
+export const FIELD_OF_ERROR: Readonly<Partial<Record<AuthErrorCode, ErrorField>>> = Object.freeze({
   invalid_email: "email",
   password_too_short: "password",
   password_too_long: "password",
   invalid_code: "code",
+  invalid_password: "currentPassword",
+  password_mismatch: "confirmPassword",
+  invalid_name: "name",
 });

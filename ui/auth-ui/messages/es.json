@@ -1,12 +1,17 @@
 {
   "common": {
     "working": "Procesando…",
-    "or": "o"
+    "or": "o",
+    "loading": "Cargando…",
+    "retry": "Reintentar",
+    "cancel": "Cancelar"
   },
   "fields": {
     "email": "Correo",
     "password": "Contraseña",
+    "currentPassword": "Contraseña actual",
     "newPassword": "Contraseña nueva",
+    "confirmPassword": "Repite la nueva contraseña",
     "name": "Nombre",
     "code": "Código",
     "backupCode": "Código de respaldo"
@@ -69,6 +74,85 @@
   "signOut": {
     "submit": "Cerrar sesión"
   },
+  "account": {
+    "title": "Tu cuenta",
+    "userId": "ID de usuario",
+    "noEmail": "Sin correo verificado",
+    "emailVerified": "{email} (verificado)",
+    "emailUnverified": "{email} (sin verificar)",
+    "passwordSet": "Configurada",
+    "passwordNotSet": "Sin configurar",
+    "providers": "Cuentas conectadas",
+    "noProviders": "Ninguna"
+  },
+  "changePassword": {
+    "title": "Cambiar tu contraseña",
+    "body": "Se cerrarán tus otras sesiones.",
+    "submit": "Cambiar contraseña",
+    "done": "Tu contraseña cambió. Se cerraron tus otras sesiones.",
+    "noPassword": "Esta cuenta no tiene contraseña. Entra de otra forma."
+  },
+  "sessions": {
+    "title": "Sesiones y dispositivos",
+    "unknownDevice": "Dispositivo desconocido",
+    "current": "Este dispositivo",
+    "lastSeen": "Última actividad: {date}",
+    "since": "Inicio de sesión: {date}",
+    "revoke": "Cerrar sesión",
+    "revokeLabel": "Cerrar la sesión de {device}, última actividad {date}",
+    "revokeCurrentLabel": "Cerrar la sesión de este dispositivo ({device})",
+    "revokeOthers": "Cerrar todas las demás sesiones",
+    "revoked": "Se cerró la sesión de {device}.",
+    "othersRevoked": "Se cerraron tus otras sesiones.",
+    "noOthers": "No había otras sesiones."
+  },
+  "totp": {
+    "title": "Aplicación de autenticación",
+    "on": "Activada. Te pedimos un código al iniciar sesión.",
+    "off": "Desactivada. Actívala para que te pidamos un código al iniciar sesión.",
+    "enroll": "Configurar",
+    "enrollBody": "Agrega esta clave a tu aplicación de autenticación y escribe el código de 6 dígitos que muestra.",
+    "secret": "Clave",
+    "uri": "Enlace de configuración",
+    "enrollSubmit": "Activar",
+    "saveCodes": "Guarda ahora estos códigos de respaldo. No se vuelven a mostrar. Cada uno funciona una vez, por si pierdes tu aplicación de autenticación.",
+    "codesLabel": "Códigos de respaldo",
+    "codesSaved": "Ya los guardé",
+    "regenerate": "Obtener códigos de respaldo nuevos",
+    "regenerateBody": "Escribe un código de tu aplicación de autenticación. Tus códigos de respaldo actuales dejarán de funcionar.",
+    "remove": "Desactivar",
+    "removeBody": "Escribe un código para desactivar la aplicación de autenticación.",
+    "removed": "La aplicación de autenticación está desactivada."
+  },
+  "passkeys": {
+    "title": "Llaves de acceso",
+    "body": "Una llave de acceso confirma que eres tú con tu huella, tu cara o el PIN de tu dispositivo.",
+    "empty": "No tienes llaves de acceso.",
+    "created": "Agregada: {date}",
+    "name": "Nombre (opcional)",
+    "add": "Agregar una llave de acceso",
+    "waiting": "Sigue los pasos en tu navegador…",
+    "added": "Se agregó la llave de acceso «{name}».",
+    "cancelled": "No se agregó ninguna llave de acceso.",
+    "unsupported": "Este navegador no admite llaves de acceso, así que no puedes agregar una aquí.",
+    "rename": "Cambiar nombre",
+    "renameLabel": "Cambiar el nombre de {name}",
+    "newName": "Nuevo nombre para {name}",
+    "save": "Guardar",
+    "renamed": "La llave de acceso ahora se llama «{name}».",
+    "remove": "Quitar",
+    "removeLabel": "Quitar {name}",
+    "removeQuestion": "¿Quitar {name}? No podrás volver a usarla aquí.",
+    "removed": "Se quitó la llave de acceso «{name}»."
+  },
+  "stepUp": {
+    "title": "Confirma que eres tú",
+    "body": "Este cambio necesita un inicio de sesión reciente.",
+    "submit": "Confirmar",
+    "passkey": "Usar una llave de acceso",
+    "cancelled": "No se usó la llave de acceso. Inténtalo de nuevo o usa otra forma.",
+    "signInAgain": "Este cambio necesita un inicio de sesión reciente. Cierra sesión, vuelve a entrar y repítelo antes de 10 minutos."
+  },
   "errors": {
     "invalid_credentials": "Ese correo o esa contraseña no es válido.",
     "invalid_email": "Escribe un correo válido.",
@@ -79,6 +163,16 @@
     "email_taken": "Ese correo ya está registrado.",
     "account_conflict": "Esa cuenta ya está vinculada a otro usuario.",
     "invalid_code": "Ese código no es válido.",
+    "invalid_password": "Esa no es tu contraseña actual.",
+    "password_mismatch": "Las dos contraseñas no son iguales.",
+    "invalid_name": "Escribe un nombre de hasta 64 caracteres.",
+    "reauth_required": "Este cambio necesita un inicio de sesión reciente. Cierra sesión, vuelve a entrar y repítelo.",
+    "factor_active": "La aplicación de autenticación ya está activada.",
+    "too_many_passkeys": "Tienes demasiadas llaves de acceso. Quita una primero.",
+    "passkey_cancelled": "No se usó la llave de acceso.",
+    "passkey_unsupported": "Este navegador no admite llaves de acceso.",
+    "passkey_exists": "Este dispositivo ya tiene una llave de acceso para tu cuenta.",
+    "passkey_failed": "No se pudo comprobar la llave de acceso. Inténtalo de nuevo.",
     "expired": "La solicitud venció. Empieza de nuevo.",
     "wrong_browser": "Abre el enlace en el navegador donde lo pediste, o pide uno nuevo.",
     "oauth_failed": "El inicio de sesión con el proveedor no terminó. Inténtalo de nuevo.",
@@ -129,6 +223,39 @@
       "declined": "Invitación rechazada.",
       "loading": "Cargando la invitación…",
       "wrongAccount": "Esta invitación se envió a otro correo. Inicia sesión con esa cuenta para aceptarla."
+    },
+    "members": {
+      "title": "Miembros",
+      "you": "Tú",
+      "noRole": "Sin rol",
+      "roleFor": "Rol de {name}",
+      "more": "Mostrar más",
+      "remove": "Quitar",
+      "removeLabel": "Quitar a {name}",
+      "removeQuestion": "¿Quitar a {name} de la organización?",
+      "removed": "Se quitó a {name}."
+    },
+    "invitations": {
+      "title": "Invitaciones pendientes",
+      "empty": "No hay invitaciones pendientes.",
+      "expires": "Vence: {date}",
+      "expired": "Venció: {date}",
+      "resend": "Enviar de nuevo",
+      "resendLabel": "Enviar de nuevo la invitación a {email}",
+      "resent": "Se envió de nuevo la invitación a {email}.",
+      "revoke": "Cancelar invitación",
+      "revokeLabel": "Cancelar la invitación a {email}",
+      "revokeQuestion": "¿Cancelar la invitación a {email}? Su enlace dejará de funcionar.",
+      "keep": "Conservarla",
+      "revoked": "Se canceló la invitación a {email}."
+    },
+    "leave": {
+      "title": "Salir de la organización",
+      "body": "Perderás el acceso.",
+      "submit": "Salir",
+      "question": "¿Salir de la organización? Alguien tendrá que volver a invitarte.",
+      "lastOwner": "Eres su único propietario. Primero nombra a otro propietario.",
+      "done": "Saliste de la organización."
     },
     "errors": {
       "forbidden": "No tienes acceso a esta organización.",

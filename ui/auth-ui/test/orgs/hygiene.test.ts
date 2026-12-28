@@ -81,7 +81,7 @@ test("every orgs error code has a message in both catalogs, and no extra ones", 
 });
 
 test("every orgs key the forms use exists", () => {
-  const text = readFileSync(join(root, "src/orgs/forms.tsx"), "utf8");
+  const text = ["forms", "members"].map((name) => readFileSync(join(root, `src/orgs/${name}.tsx`), "utf8")).join("\n");
   const used = [...text.matchAll(/t\("(orgs\.[a-zA-Z.]+)"/g)].map((m) => m[1]);
   expect(used.length).toBeGreaterThan(15);
   const flat = flatten(en as Messages);

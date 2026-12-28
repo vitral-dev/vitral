@@ -25,6 +25,8 @@ export interface ButtonSlotProps extends PartProps {
   variant: ButtonVariant;
   disabled?: boolean;
   onClick?: () => void;
+  /** What the button acts on, when its text alone does not say (one "Remove" per row). */
+  "aria-label"?: string;
   children?: ReactNode;
 }
 

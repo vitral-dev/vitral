@@ -2,17 +2,18 @@
 
 Headless React auth forms with es/en catalogs, over an `AuthClient` interface. The same forms run
 on Vitral native auth (`client/auth`, through the HttpOnly cookie proxy or direct) and on Better Auth.
+Also the account, security and organization screens of a signed-in user.
 Licensed under MIT. Build and tarball check: `scripts/sdk/`.
 
 ## Entries
 
 | Import | What |
 |---|---|
-| `@vitral-dev/auth-ui/core` | `AuthClient`, `AuthResult`, `AuthCapabilities`, `AUTH_ERROR_CODES`, `createTranslator`, `errorMessage`. No React. |
-| `@vitral-dev/auth-ui/react` | Forms, `<AuthUIProvider>`, slots (`"use client"`). |
-| `@vitral-dev/auth-ui/vitral` | `createVitralAdapter`, the pending store. The only entry that loads `@vitral-dev/auth` (`client/auth`). |
+| `@vitral-dev/auth-ui/core` | `AuthClient`, `AccountClient`, `AuthResult`, `AuthCapabilities`, `AUTH_ERROR_CODES`, `createTranslator`, `errorMessage`. No React. |
+| `@vitral-dev/auth-ui/react` | Forms, account and security screens, `<AuthUIProvider>`, `<AccountProvider>`, slots (`"use client"`). |
+| `@vitral-dev/auth-ui/vitral` | `createVitralAdapter`, `createVitralAccountAdapter`, the pending store. The only entry that loads `@vitral-dev/auth` (`client/auth`). |
 | `@vitral-dev/auth-ui/better-auth` | `createBetterAuthAdapter`. Structural: it does not import `better-auth`. |
-| `@vitral-dev/auth-ui/orgs` | Org provider, hooks and forms over `@vitral-dev/orgs` (`client/orgs`) (`"use client"`). |
+| `@vitral-dev/auth-ui/orgs` | Org provider, hooks, forms and member management over `@vitral-dev/orgs` (`client/orgs`) (`"use client"`). |
 | `@vitral-dev/auth-ui/messages/{en,es}.json` | The catalogs. |
 
 No runtime dependencies. Peers: `react` and `react-dom` ^19.2; `@vitral-dev/auth` (for `./vitral`)
@@ -45,6 +46,10 @@ client the Vitral adapter wraps.
 `invalid_code`, `expired`, `wrong_browser`, `oauth_failed`, `rate_limited` (with
 `retryAfterSeconds` when the backend said), `account_disabled`, `session_limit`, `not_signed_in`,
 `method_unavailable`, `misconfigured`, `network`, `unknown`.
+
+Only the account screens get: `invalid_password` (the current one), `password_mismatch`,
+`invalid_name`, `reauth_required`, `factor_active`, `too_many_passkeys`, `passkey_cancelled`,
+`passkey_unsupported`, `passkey_exists`, `passkey_failed`.
 
 `detail` is for developers (logs, `onError`): the backend code, or the Vitral server text of an
 unmapped 400 such as a `createUser` throw. It is never rendered by default and never holds a request
@@ -82,6 +87,60 @@ The app always navigates; forms only call back. Rules every form follows:
   without a request.
 - `MagicLinkCallback` and `OAuthCallback` submit once on mount, also under `StrictMode`.
 
+## Account and security screens
+
+For a signed-in user. They call an `AccountClient`, not the `AuthClient`: a flat interface of its own,
+so a sign-in adapter does not have to implement it. `createVitralAccountAdapter` is the one here; there
+is none for Better Auth, so such an app writes its own or leaves these screens out.
+
+```tsx
+import { AccountProfile, AccountProvider, AuthUIProvider, SecuritySettings } from "@vitral-dev/auth-ui/react";
+import { createVitralAccountAdapter } from "@vitral-dev/auth-ui/vitral";
+
+// Once, next to the sign-in adapter and over the same `auth`.
+const account = createVitralAccountAdapter({ auth, methods: ["password", "totp", "passkey"] });
+
+<AuthUIProvider client={client} locale="es">
+  <AccountProvider key={userId} client={account}>
+    <AccountProfile />
+    <SecuritySettings onSignedOut={() => location.assign("/sign-in")} />
+  </AccountProvider>
+</AuthUIProvider>;
+```
+
+`AccountProvider` reads the account once for all its screens, and a change in one refreshes the others.
+A screen on its own takes `client={account}` instead. Create the client once, not on every render, and
+key the provider on the user, so that nothing of one user is on screen for the next.
+
+| Component | Props (plus `client?`, `className?`, `onError?`) | What |
+|---|---|---|
+| `AccountProfile` | | User ID, email and whether it is verified, password set or not, linked providers. Read-only: the engine has no route that changes the email or a profile. |
+| `ChangePasswordForm` | `onChanged?`, `confirm?` (default true) | Current and new password, and the new one again (compared here). The engine signs out the other sessions, and the screen says so. |
+| `SessionsList` | `onSignedOut` | Device, last use and start of each session, with this one marked. Signs out one, or all the others. `onSignedOut` runs when it was this one. |
+| `TotpSettings` | `renderQr?` | Turn on (key and `otpauth://` URI as text, a code, then the backup codes, once), new backup codes, turn off. |
+| `PasskeySettings` | | List, add (with the browser's prompt), rename, remove. |
+| `SecuritySettings` | `onSignedOut`, `renderQr?` (no `className`) | The four above, one under the other. |
+| `StepUpForm` | `onDone`, `onCancel?`, `focusHeading?` | The proof the others ask for. For your own sensitive actions. |
+
+- A screen whose capability is off (`methods`) renders nothing.
+- **Recent sign-in.** Turning TOTP on, and adding or removing a passkey, need a sign-in from the last 10
+  minutes. When the engine answers `reauth_required` the screen shows `StepUpForm`: an authenticator or
+  backup code if TOTP is on, a passkey if there is one and this browser can use it. Then it repeats the
+  action, once. If that is refused again it is an error, with no second prompt. With neither factor
+  the screen asks the user to sign out and sign in again.
+- **Adding a passkey after a passkey step-up** opens two browser prompts for one click, and Safari may
+  refuse the second. The screen then says no passkey was added, and the next click works, because the
+  sign-in is recent by then.
+- **QR code.** There is no QR dependency: `renderQr={(uri) => <QRCode value={uri} />}` draws it with the
+  component of your choice. The URI holds the secret, so do not send it to an image service.
+- The TOTP secret and the backup codes are in React state while they are on screen, and nowhere else.
+- Closing the browser's passkey prompt is a notice, not an error, and does not reach `onError`.
+- Without WebAuthn (an old browser, or a page that is not HTTPS) the list still works and a notice
+  takes the place of the add form.
+- Removing a passkey asks first, in place: no dialog and no `window.confirm`.
+- `passkey` in `methods` needs `rpID` in `auth.config.json`
+  ([auth area](../../docs/operations/auth-area.md#passkeys)).
+
 ## Styling
 
 No CSS and no Tailwind. Two hooks:
@@ -90,9 +149,13 @@ No CSS and no Tailwind. Two hooks:
   `Select` (only the org forms use it), `Field`, `Alert`, `Notice`, `Divider`; the default is
   `htmlAuthUI`. A slot must forward
   `data-vitral-auth-part`, `className`, `type`, `disabled` and the ARIA props to the real element.
+  `Button` also gets an `aria-label` where several share a text ("Sign out Chrome on macOS, …").
 - **Class hooks**: every element carries `data-vitral-auth-part="<form>.<element>"`
   (`sign-in.input`, `two-factor.submit`, …). `classNames={{ input: "…", "sign-in.submit": "…" }}`
-  adds classes: a bare element applies to every form, a full part to one.
+  adds classes: a bare element applies to every form, a full part to one. The account and org screens
+  are a `section` (`sessions.section`) with `list`, `item`, `term`, `detail` and `code` parts, and may
+  hold a `form`. Their names: `account`, `change-password` (a form itself), `sessions`, `totp`,
+  `passkeys`, `step-up` (a form itself), `orgs-members`, `orgs-invitations`, `orgs-leave`.
 
 ## i18n
 
@@ -196,17 +259,35 @@ through `src/vitral/orgs.ts`; it has no React, so there is one copy of React. It
   `invitationRefFromUrl(location.href)`). Form names `orgs-create`, `orgs-invite`, `orgs-role`,
   `orgs-invitation`; the role is a `Select` slot (part `select`). Messages under `orgs.*`, with
   one per error code in `orgs.errors`.
-- Not here yet: a members table, settings screens, the audit viewer, transfer and delete UI. The
-  hooks cover them.
+- Member management: `OrganizationMembers` (`orgId`, `currentUserId?`, `pageSize?`, `onLeft?`) is the
+  four pieces below, each usable alone:
+
+  | Component | Props (plus `className?`, `onError?`) | What |
+  |---|---|---|
+  | `MembersList` | `orgId`, `currentUserId?`, `pageSize?` | Name, email and role, live. Role change and remove on the rows where the caller may. |
+  | `InviteMemberForm` | `orgId`, `onInvited?` | Above. |
+  | `InvitationsList` | `orgId`, `now?` | Pending invitations: send again, cancel. Hidden, and not read, for a plain member. |
+  | `LeaveOrganization` | `orgId`, `onLeft?` | Leave. The only owner reads why they cannot. |
+
+  They hide what the server would refuse: an admin does nothing to an owner and does not send an
+  owner's invitation again, and the only owner cannot be demoted or removed. The server still decides,
+  and its refusal is an alert. Remove, cancel and leave ask first, in place. `currentUserId` is the
+  member's `userId`, `<issuer>|<user id>`: with it the caller's row says "You" and has no remove button
+  (that is `LeaveOrganization`).
+- Not here yet: org settings (rename, delete), ownership transfer as one step, and the audit viewer.
+  The hooks and `useOrgActions()` cover them.
 
 ## Not here
 
-Change password, the sessions list, TOTP enroll/regenerate/remove, and passkeys (C3b).
+- Signing in with a passkey and no password: `PasskeySettings` manages passkeys, and a step-up uses
+  them, but no form here starts a session with one.
+- Changing the email, a name or a picture, linking or unlinking a provider, setting a first password
+  while signed in, and deleting the account: the engine has no such route for the signed-in user.
 
 ## Tests
 
 `bun install --frozen-lockfile && bun test`. The shared contract suites run the same scenarios
 against the Better Auth fake, Vitral direct and Vitral proxy; `test/vitral.integration.test.tsx`
-runs sign-up, TOTP and email OTP against the real engine (it needs Postgres and builds the binary
+runs sign-up, TOTP, email OTP, sessions and the password change against the real engine (it needs Postgres and builds the binary
 like the `client/auth` tests). DOM tests import Testing Library through `test/dom.tsx`, which
 registers happy-dom first.

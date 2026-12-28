@@ -57,6 +57,14 @@ export function unsignedJwt(claims: Record<string, unknown>): string {
 
 type TokenRow = { sid: string; state: "issued" | "redeemed" | "spent"; redeemedAt?: number; successor?: string };
 type SessionRow = { userId: string; revoked: boolean; createdAt: number };
+type PasskeyRow = { id: string; name: string; transports: string[]; createdAt: string; credentialId: string };
+/** What `/auth/account` and the factor routes read and write for a user. */
+type AccountRow = { totp: "pending" | "active" | null; passkeys: PasskeyRow[]; providers: string[] };
+
+/** The only TOTP code the fake accepts, and its backup codes. */
+export const TOTP_CODE = "123456";
+export const TOTP_SECRET = "JBSWY3DPEHPK3PXP";
+const RECENT_MS = 600_000;
 
 /** What an injected fault does to the next call to `/auth/token/refresh`. */
 export type RefreshFault =
@@ -91,6 +99,8 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
   const issuer = o.issuer ?? "vitral-fake";
   const sessions = new Map<string, SessionRow>();
   const tokens = new Map<string, TokenRow>();
+  const accounts = new Map<string, AccountRow>();
+  const ceremonies = new Map<string, { userId: string; kind: "register" | "step_up" }>();
   const faults: RefreshFault[] = [];
   let seq = 0;
   const stats = {
@@ -139,12 +149,18 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
     for (const [token, row] of [...tokens]) if (row.sid === sid && token !== keep) tokens.delete(token);
   }
 
-  function identity(req: Request): { userId: string; sid: string } | Response {
+  function accountOf(userId: string): AccountRow {
+    let row = accounts.get(userId);
+    if (!row) accounts.set(userId, (row = { totp: null, passkeys: [], providers: [] }));
+    return row;
+  }
+
+  function identity(req: Request): { userId: string; sid: string; recent: boolean } | Response {
     const header = req.headers.get("authorization") ?? "";
     if (!header.startsWith("Bearer ")) return json(401, { error: "token is required" });
     const token = header.slice(7);
     const parts = token.split(".");
-    let claims: { sub?: string; sid?: string; exp?: number };
+    let claims: { sub?: string; sid?: string; exp?: number; auth_time?: number };
     try {
       claims = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
     } catch {
@@ -155,7 +171,85 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
     }
     const session = sessions.get(claims.sid);
     if (!session || session.revoked) return json(401, { error: "NOT_LOGGED_IN" });
-    return { userId: claims.sub, sid: claims.sid };
+    const recent = o.now() - (claims.auth_time !== undefined ? claims.auth_time * 1000 : session.createdAt) <= RECENT_MS;
+    return { userId: claims.sub, sid: claims.sid, recent };
+  }
+
+  /** The TOTP and passkey routes that need a bearer. `null`: the path is not one of them. */
+  function factors(path: string, req: Request, body: Record<string, unknown> | null): Response | null {
+    const isFactorCode = () => body?.code === TOTP_CODE || body?.backupCode === "backup-1";
+    const stepUp = (who: { userId: string; sid: string }, amr: string) =>
+      json(200, { accessToken: access(who.userId, who.sid, { amr: [amr], auth_time: Math.floor(o.now() / 1000) }) });
+    const reauth = () => json(401, { error: "reauthentication required" });
+    const known = /^\/auth\/(totp\/(enroll|enroll\/complete|backup\/regenerate|remove)|passkey\/(register\/(start|complete)|authenticate\/(start|complete)|list|rename|remove))$/;
+    if (!known.test(path)) return null;
+    const who = identity(req);
+    if (who instanceof Response) return who;
+    const account = accountOf(who.userId);
+    switch (path.slice("/auth/".length)) {
+      case "totp/enroll":
+        if (!who.recent) return reauth();
+        if (account.totp === "active") return json(409, { error: "a factor is already active" });
+        account.totp = "pending";
+        return json(200, { secret: TOTP_SECRET, otpauthUri: `otpauth://totp/fake:${who.userId}?secret=${TOTP_SECRET}` });
+      case "totp/enroll/complete":
+        if (!who.recent) return reauth();
+        if (account.totp !== "pending" || body?.code !== TOTP_CODE) return json(400, { error: "invalid code" });
+        account.totp = "active";
+        return json(200, { backupCodes: ["backup-1", "backup-2"] });
+      case "totp/backup/regenerate":
+        if (account.totp !== "active" || body?.code !== TOTP_CODE) return json(400, { error: "invalid code" });
+        return json(200, { backupCodes: ["backup-3", "backup-4"] });
+      case "totp/remove":
+        if (account.totp !== "active" || !isFactorCode()) return json(400, { error: "invalid code" });
+        account.totp = null;
+        return json(200, { ok: true });
+      case "passkey/register/start": {
+        if (!who.recent) return reauth();
+        const id = `reg-${++seq}`;
+        ceremonies.set(id, { userId: who.userId, kind: "register" });
+        return json(200, { id, publicKey: { challenge: "Y2hhbGxlbmdl", user: { id: "dQ", name: who.userId, displayName: who.userId } } });
+      }
+      case "passkey/register/complete": {
+        if (!who.recent) return reauth();
+        const id = String(body?.id ?? "");
+        const ceremony = ceremonies.get(id);
+        if (ceremony?.kind !== "register" || ceremony.userId !== who.userId || !body?.credential) return json(400, { error: "invalid code" });
+        ceremonies.delete(id);
+        const name = typeof body.name === "string" ? body.name : "Passkey";
+        const key = { id: `pk-${++seq}`, name, transports: ["internal"], createdAt: new Date(o.now()).toISOString(), credentialId: "Y3JlZA" };
+        account.passkeys.push(key);
+        return json(200, { id: key.id, name });
+      }
+      case "passkey/authenticate/start": {
+        if (body?.stepUp !== true) return json(400, { error: "invalid json" });
+        const id = `up-${++seq}`;
+        ceremonies.set(id, { userId: who.userId, kind: "step_up" });
+        return json(200, { id, publicKey: { challenge: "Y2hhbGxlbmdl", rpId: "app.test", allowCredentials: [] } });
+      }
+      case "passkey/authenticate/complete": {
+        const id = String(body?.id ?? "");
+        const ceremony = ceremonies.get(id);
+        if (ceremony?.kind !== "step_up" || ceremony.userId !== who.userId || !body?.credential) return json(400, { error: "invalid code" });
+        ceremonies.delete(id);
+        return stepUp(who, "passkey");
+      }
+      case "passkey/list":
+        return json(200, { passkeys: account.passkeys });
+      case "passkey/rename": {
+        const key = account.passkeys.find((k) => k.id === body?.id);
+        if (!key || typeof body?.name !== "string") return json(400, { error: "invalid code" });
+        key.name = body.name;
+        return json(200, { id: key.id, name: key.name });
+      }
+      default: {
+        if (!who.recent) return reauth();
+        const at = account.passkeys.findIndex((k) => k.id === body?.id);
+        if (at < 0) return json(400, { error: "invalid code" });
+        account.passkeys.splice(at, 1);
+        return json(200, { ok: true });
+      }
+    }
   }
 
   function refresh(presented: string): Response {
@@ -236,6 +330,24 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
       revoke(who.sid);
       return json(200, { ok: true });
     }
+    if (path === "/auth/account" && req.method === "GET") {
+      const who = identity(req);
+      if (who instanceof Response) return who;
+      const account = accountOf(who.userId);
+      return json(200, {
+        userId: who.userId,
+        email: who.userId.slice(2),
+        emailVerified: true,
+        hasPassword: true,
+        totpEnabled: account.totp === "active",
+        passkeyCount: account.passkeys.length,
+        providers: account.providers,
+      });
+    }
+    if (req.method === "POST") {
+      const answer = factors(path, req, body);
+      if (answer) return answer;
+    }
     if (path === "/auth/sessions" && req.method === "GET") {
       const who = identity(req);
       if (who instanceof Response) return who;
@@ -295,6 +407,15 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
     },
     revoke(sid: string) {
       revoke(sid);
+    },
+    /** `sid` of an access token. */
+    sessionOf(accessToken: string): string {
+      return (JSON.parse(atob(accessToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))) as { sid: string }).sid;
+    },
+    accountOf,
+    /** The access token a step-up of that session would return, without going through the network. */
+    stepUpToken(sid: string, amr: string): string {
+      return access(sessions.get(sid)!.userId, sid, { amr: [amr], auth_time: Math.floor(o.now() / 1000) });
     },
     setOffline(value: boolean) {
       offline = value;

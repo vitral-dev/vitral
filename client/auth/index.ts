@@ -1,3 +1,14 @@
+export type {
+  AccountInfo,
+  BackupCodes,
+  FactorInput,
+  PasskeyActions,
+  PasskeyCeremony,
+  PasskeyCompletion,
+  PasskeyInfo,
+  TotpActions,
+  TotpEnrollment,
+} from "./account";
 export {
   VitralAuthClient,
   createVitralAuth,

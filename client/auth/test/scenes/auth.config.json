@@ -1,7 +1,7 @@
 {
   "native": {
     "applicationID": "vitral-auth-c1",
-    "methods": ["password"],
+    "methods": ["password", "totp"],
     "createUser": "users:createFromAuth",
     "sendEmail": "email:sendAuthEmail"
   },

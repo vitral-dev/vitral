@@ -41,6 +41,9 @@ export type AuthActions = Pick<
   | "signUp"
   | "recovery"
   | "mfa"
+  | "totp"
+  | "passkeys"
+  | "getAccount"
   | "changePassword"
   | "signOut"
   | "listSessions"
@@ -57,6 +60,9 @@ export function useAuthActions(): AuthActions {
       signUp: auth.signUp,
       recovery: auth.recovery,
       mfa: auth.mfa,
+      totp: auth.totp,
+      passkeys: auth.passkeys,
+      getAccount: () => auth.getAccount(),
       changePassword: (i) => auth.changePassword(i),
       signOut: () => auth.signOut(),
       listSessions: () => auth.listSessions(),

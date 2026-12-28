@@ -527,6 +527,41 @@ test("methods and routes: 405 without CORS, 404 outside the list, and GET /auth/
   expect(site.status).toBe(403);
 });
 
+test("GET /auth/account: same rules as /auth/sessions, and the summary passes through unchanged", async () => {
+  const s = setup();
+  const route = "/auth/account";
+  const noBearer = await s.call(route, { method: "GET" });
+  expect({ status: noBearer.status, json: noBearer.json }).toEqual({ status: 401, json: { error: "token is required" } });
+  expect((await s.call(route)).status).toBe(405);
+  expect(s.engine.stats.requests).toEqual([]);
+
+  await s.signIn();
+  const bearer = { authorization: `Bearer ${s.jar.get(ACCESS)}` };
+  for (const headers of [{ origin: "https://evil.test" }, { "sec-fetch-site": "cross-site" }]) {
+    const r = await s.call(route, { method: "GET", headers: { ...bearer, ...headers } });
+    expect({ headers, status: r.status }).toEqual({ headers, status: 403 });
+  }
+  expect(s.engine.stats.requests).not.toContain("GET /auth/account");
+
+  const got = await s.call(route, { method: "GET", headers: bearer });
+  expect(got.status).toBe(200);
+  // Exactly what the engine answers: no `expiresIn` added, no cookie set.
+  expect(got.json).toEqual({
+    userId: "u-ana@x.test",
+    email: "ana@x.test",
+    emailVerified: true,
+    hasPassword: true,
+    totpEnabled: false,
+    passkeyCount: 0,
+    providers: [],
+  });
+  expect(got.set).toEqual([]);
+
+  s.engine.revoke(s.engine.sessionOf(s.jar.get(ACCESS)!));
+  const revoked = await s.call(route, { method: "GET", headers: bearer });
+  expect({ status: revoked.status, json: revoked.json }).toEqual({ status: 401, json: { error: "NOT_LOGGED_IN" } });
+});
+
 // ── forwarding ──────────────────────────────────────────────────────────────
 
 test("cookie, origin, referer, and the browser's IP headers never reach the engine; user-agent does", async () => {

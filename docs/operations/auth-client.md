@@ -59,7 +59,7 @@ added or excluded.
 |---|---|
 | `refresh` | `POST /auth/token/refresh` |
 | `signout` | `POST /auth/sign-out` |
-| `plain` | `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
+| `plain` | `GET /auth/account`, `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
 | not forwarded | `GET /auth/.well-known/jwks.json` (`getSession` reads it from the engine), the `GET`s of the email routes |
 
 An unknown path, `//`, `.`/`..` segments, or an encoded `/` or `\` is 404 `route not found`. A
@@ -80,7 +80,7 @@ Every `POST`, before the body is read:
 - Over 16 384 bytes (by `content-length`, or while reading the stream) is 413
   `the body exceeds the limit`. A body that is not a JSON object is 400 `invalid json`.
 
-`GET /auth/sessions` needs `Authorization: Bearer <jwt>` (otherwise 401 `token is required`) and follows the
+`GET /auth/account` and `GET /auth/sessions` need `Authorization: Bearer <jwt>` (otherwise 401 `token is required`) and follow the
 same `Origin` and `Sec-Fetch-Site` rules when those headers are present. A cross-site page cannot add
 a bearer without a preflight, and the proxy never answers one.
 
@@ -246,9 +246,25 @@ the cookie (see [Races](#races)).
 | `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
 | `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
 | `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
+| `GET /auth/account` | bearer | `{ userId, email, emailVerified, hasPassword, totpEnabled, passkeyCount, providers }` |
 | `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt, lastSeenAt, device, current }] }` |
 | `POST /auth/sessions/revoke` | bearer + `{ sessionId }` | `{ ok }`; another user's id is 404 |
 | `POST /auth/sessions/revoke-others` | bearer | `{ ok, revoked }`; closes the user's other sessions, this one stays |
+| `POST /auth/totp/enroll` | bearer (recent) + `{}` | `{ secret, otpauthUri }` |
+| `POST /auth/totp/enroll/complete` | bearer (recent) + `{ code }` | `{ backupCodes }` |
+| `POST /auth/totp/verify` | bearer + `{ code }` or `{ backupCode }` | `{ accessToken }`; step-up of this session |
+| `POST /auth/totp/backup/regenerate` | bearer + `{ code }` | `{ backupCodes }` |
+| `POST /auth/totp/remove` | bearer + `{ code }` or `{ backupCode }` | `{ ok }` |
+| `POST /auth/passkey/register/start` | bearer (recent) + `{}` | `{ id, publicKey }` |
+| `POST /auth/passkey/register/complete` | bearer (recent) + `{ id, credential, name? }` | `{ id, name }` |
+| `POST /auth/passkey/authenticate/start` | bearer + `{ stepUp: true }` | `{ id, publicKey }` |
+| `POST /auth/passkey/authenticate/complete` | bearer + `{ id, credential }` | `{ accessToken }`; step-up of this session |
+| `POST /auth/passkey/list` | bearer + `{}` | `{ passkeys: [{ id, name, transports, createdAt, credentialId }] }` |
+| `POST /auth/passkey/rename` | bearer + `{ id, name }` | `{ id, name }` |
+| `POST /auth/passkey/remove` | bearer (recent) + `{ id }` | `{ ok }` |
+
+"Recent" is a sign-in or a step-up from the last 10 minutes. Otherwise the answer is 401
+`reauthentication required` (`reauth_required`).
 
 Requests go with `content-type: application/json`, `credentials: "omit"` (`"same-origin"` in proxy
 mode), `cache: "no-store"`, `redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the
@@ -339,16 +355,28 @@ cap of 100 per user. An MFA challenge writes nothing.
   expired`), `method_unavailable` (`oauth is not configured`, `passkey is not configured`),
   `factor_active`, `reauth_required`, `too_many_passkeys`, and `bad_request` (`invalid data`).
 
-## Not in the client yet
+## Account, TOTP and passkeys
 
-TOTP enroll, backup-code regeneration, removal and step-up, and passkeys have no wrappers. They use
-`auth.request(...)` (with `{ bearer: true }` where the route needs it) plus
-`auth.acceptSignInResponse(...)` for a route that signs in. In proxy mode they go through the proxy
-the same way.
+`auth.getAccount()`, `auth.totp.*` and `auth.passkeys.*` are the same in both modes. The client checks the
+shape of each answer (`internal` when it does not match) and never stores the TOTP secret, the backup codes
+or a credential. It does not run the WebAuthn ceremony: `publicKey` is handed over as the engine sent it.
 
-TOTP enroll and enroll complete, like passkey register and remove, need a sign-in from the last 10
-minutes. An older session gets `reauth_required`: ask the user to sign in again, or to step up with
-a passkey, and repeat the request.
+A step-up (`totp.stepUp`, `passkeys.stepUpComplete`) returns only `{ accessToken }`: a token of the same
+session with `amr` and `auth_time`. `acceptSignInResponse` does not take it, because it opens sessions.
+`acceptStepUpResponse` does, under the refresh lock:
+
+1. It reads the stored record again. No record (a sign-out while the request was in flight) is `not_logged_in`.
+2. The token's `sub`, `sid` and `iss` must be the record's. Otherwise it is `session_inactive` and nothing
+   is written, so a step-up cannot switch the user or the session.
+3. It replaces the access token and its expiry, keeps the refresh token, and tells the other tabs. A
+   `refreshToken` in the answer is ignored.
+
+In proxy mode the proxy has already swapped the access cookie for the same session, and the browser's
+in-memory token is the same one. In direct mode the other tabs read the new token from storage. A refresh
+does not carry `amr` or `auth_time`, so the proof lasts until the next one, about 4 minutes at most.
+
+Not in the client: signing in with a passkey and no password. Use `auth.request(...)` with
+`auth.acceptSignInResponse(...)`. It goes through the proxy the same way.
 
 ## UI forms (`@vitral-dev/auth-ui`)
 
@@ -366,6 +394,21 @@ Vitral adapter (this client, proxy or direct) and a structural Better Auth adapt
 | `TwoFactorForm` | `/auth/totp/verify` (code or backup code) |
 | `OAuthButtons` → `OAuthCallback` | `/auth/oauth/{p}/start`; the redirect URI page calls `/auth/oauth/{p}/callback` |
 | `SignOutButton` | `/auth/sign-out` |
+
+The account and security screens use a second interface, `AccountClient`, with its own adapter over the
+same client (`createVitralAccountAdapter({ auth, methods })`):
+
+| Screen | Routes |
+|---|---|
+| `AccountProfile` | `GET /auth/account` (read-only) |
+| `ChangePasswordForm` | `/auth/password/change` |
+| `SessionsList` | `GET /auth/sessions`, `/auth/sessions/revoke`, `/auth/sessions/revoke-others` |
+| `TotpSettings` | `/auth/totp/enroll`, `/auth/totp/enroll/complete`, `/auth/totp/backup/regenerate`, `/auth/totp/remove` |
+| `PasskeySettings` | `/auth/passkey/list`, `/auth/passkey/register/start`, `/auth/passkey/register/complete`, `/auth/passkey/rename`, `/auth/passkey/remove` |
+| `StepUpForm` | `/auth/totp/verify`, or `/auth/passkey/authenticate/start` and `/complete` with `stepUp` |
+
+On `reauth_required` they show `StepUpForm` and repeat the call once. The TOTP secret and the backup
+codes stay in React memory while they are on screen.
 
 The forms do not render a bot challenge or send `botToken` yet. With bot protection on in the engine,
 `SignUpForm` and `PasswordResetRequestForm` get `bot check required`: call `auth.signUp.password` and
@@ -407,9 +450,12 @@ with a direct client, the proxy, or a provider JWT.
   { pageSize })` (`loadMore` grows `numItems` up to 1000 on one subscription), `useInvitations`,
   `useMyInvitations`, `useInvitationPreview(ref)` and `useOrgActions()`. Forms:
   `CreateOrganizationForm`, `InviteMemberForm`, `MemberRoleForm` (role options come from
-  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). They use the slots,
-  classNames and catalogs of `AuthUIProvider` (form names `orgs-create`, `orgs-invite`, `orgs-role`,
-  `orgs-invitation`; messages under `orgs.*`).
+  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). Screens:
+  `OrganizationMembers`, made of `MembersList` (role change and remove), `InviteMemberForm`,
+  `InvitationsList` (send again, cancel) and `LeaveOrganization`; each hides what the caller may not
+  do. They use the slots, classNames and catalogs of `AuthUIProvider` (form names `orgs-create`,
+  `orgs-invite`, `orgs-role`, `orgs-invitation`, `orgs-members`, `orgs-invitations`, `orgs-leave`;
+  messages under `orgs.*`).
 
 The invitation link carries its token in the URL fragment (`/invitation/{orgId}/{invitationId}#token`):
 it never reaches the app server or a `Referer`, and the hooks never store it.

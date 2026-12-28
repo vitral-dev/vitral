@@ -9,6 +9,7 @@
 mod support;
 
 mod admin_data_redacted;
+mod auth_account;
 mod auth_admin;
 mod auth_admin_secrets;
 mod auth_alerts;

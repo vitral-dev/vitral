@@ -52,6 +52,7 @@ test("every forwarded route has the same method as in the engine", () => {
 test("route kinds: refresh, signout, and plain for the rest", () => {
   expect(PROXY_ROUTES.get("/auth/token/refresh")).toEqual({ method: "POST", kind: "refresh" });
   expect(PROXY_ROUTES.get("/auth/sign-out")).toEqual({ method: "POST", kind: "signout" });
+  expect(PROXY_ROUTES.get("/auth/account")).toEqual({ method: "GET", kind: "plain" });
   expect(PROXY_ROUTES.get("/auth/sessions")).toEqual({ method: "GET", kind: "plain" });
   const kinds = [...PROXY_ROUTES.values()].map((r) => r.kind);
   expect(kinds.filter((k) => k !== "plain").length).toBe(2);

@@ -291,6 +291,7 @@ Routes, all under `/auth` and without `auth:admin`:
 - `POST /auth/token/refresh`
 - `POST /auth/sign-out` revokes the session in the bearer access token (`revoked_at`, delete
   its refresh tokens). 200 `{ "ok": true }`. A second call is 401 `NOT_LOGGED_IN`.
+- `GET /auth/account` returns the caller's own summary; see [Account summary](#account-summary).
 - `GET /auth/sessions` lists the caller's active sessions, oldest first: `id`, `createdAt`,
   `expiresAt`, `lastSeenAt` (RFC3339), `device` (such as `Chrome on macOS`), and `current`
   (`true` on the session of the bearer). No tokens and no hashes.
@@ -307,7 +308,7 @@ Routes, all under `/auth` and without `auth:admin`:
   the meantime, nothing is revoked and the answer is 401 `NOT_LOGGED_IN`, so two sessions that
   close each other at the same time leave one open.
 
-`sign-out` and the three `/auth/sessions` routes accept only a native access
+`sign-out`, `/auth/account` and the three `/auth/sessions` routes accept only a native access
 token. A provider JWT is 401 `invalid token`, including when its `sub` equals a native
 `user_id` or the token carries its own `sid`.
 
@@ -317,6 +318,35 @@ that origin in `allowedOrigins` or the response is 403 `origin not allowed`. An 
 origin gets `Access-Control-Allow-Origin`. The engine sets no cookie: the refresh is the JSON field
 above. A web app with a server should keep it out of the browser with the HttpOnly cookie proxy
 (`@vitral-dev/auth/server`); see [auth-client.md](auth-client.md#proxy-mode).
+
+## Account summary
+
+`GET /auth/account` with a native access token returns what the caller may read about their own
+account. It has the same bearer, session liveness and `Origin` rules as `GET /auth/sessions`: a
+revoked session or a disabled user is 401 `NOT_LOGGED_IN`.
+
+```json
+{
+  "userId": "01J...",
+  "email": "ana@example.com",
+  "emailVerified": true,
+  "hasPassword": true,
+  "totpEnabled": false,
+  "passkeyCount": 2,
+  "providers": ["github", "google"]
+}
+```
+
+- `email` is the user's verified address from `auth_verified_emails`. With several, it is the last one
+  verified (a tie goes to the first by name). Without one it is `null` and `emailVerified` is
+  `false`.
+- `totpEnabled` is `true` only for an `active` factor. A pending enrollment does not count.
+- `providers` are the linked OAuth providers (`github`, `google`), sorted, each one once. Their
+  account ids are not returned.
+
+There is no display name, because the engine stores none. There are no hashes, secrets or
+credentials in the answer, and the route writes nothing except the session's
+[last use](#device-and-last-use). It is read-only: no route changes the email or a profile.
 
 ## Device and last use
 

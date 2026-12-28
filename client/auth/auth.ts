@@ -1,4 +1,16 @@
 import type { TokenFetcher, VitralClient } from "@vitral-dev/client";
+import {
+  factorBody,
+  readAccount,
+  readBackupCodes,
+  readCeremony,
+  readEnrollment,
+  readNamedPasskey,
+  readPasskeys,
+  type AccountInfo,
+  type PasskeyActions,
+  type TotpActions,
+} from "./account";
 import { defaultEnv, randomId, sleep, type AuthEnv } from "./env";
 import {
   BAD_RESPONSE_MESSAGE,
@@ -109,6 +121,15 @@ export interface AuthClient {
     start(i: { provider: OAuthProvider }): Promise<OAuthStart>;
     callback(i: OAuthCallbackInput): Promise<SignInResult>;
   };
+  /** What the account has: verified email, password, second factor, passkeys, linked providers. */
+  getAccount(): Promise<AccountInfo>;
+  /** The authenticator app of the signed-in user (`totp` in `native.methods`). */
+  totp: TotpActions;
+  /**
+   * The passkeys of the signed-in user (`passkey` in `native.methods`). The requests only: calling
+   * `navigator.credentials` and converting its buffers is up to the caller.
+   */
+  passkeys: PasskeyActions;
   /** Closes the user's other sessions. The current one stays signed in. */
   changePassword(i: { currentPassword: string; newPassword: string }): Promise<void>;
   listSessions(): Promise<SessionInfo[]>;
@@ -223,6 +244,12 @@ function badResponse(status: number): VitralAuthError {
   return new VitralAuthError("internal", BAD_RESPONSE_MESSAGE, { status });
 }
 
+/** The checked answer, or `internal` when the server sent something else. */
+function checked<T>(value: T | null): T {
+  if (value === null) throw badResponse(200);
+  return value;
+}
+
 function sameState(a: AuthState, b: AuthState): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -284,6 +311,8 @@ export class VitralAuthClient implements AuthClient {
   readonly mfa: AuthClient["mfa"];
   readonly email: AuthClient["email"];
   readonly oauth: AuthClient["oauth"];
+  readonly totp: AuthClient["totp"];
+  readonly passkeys: AuthClient["passkeys"];
 
   constructor(opts: VitralAuthOptions) {
     this.env = { ...defaultEnv(), ...(opts.env ?? {}) } as AuthEnv;
@@ -372,6 +401,38 @@ export class VitralAuthClient implements AuthClient {
             nonce: i.nonce,
           }),
         );
+      },
+    };
+
+    const send = (path: AuthPath, body: unknown) => this.request("POST", path, body, { bearer: true });
+    this.totp = {
+      enroll: async () => checked(readEnrollment(await send("/auth/totp/enroll", {}))),
+      completeEnrollment: async (i) => checked(readBackupCodes(await send("/auth/totp/enroll/complete", { code: i.code }))),
+      stepUp: async (i) => {
+        await this.acceptStepUpResponse(await send("/auth/totp/verify", factorBody(i)));
+      },
+      regenerateBackupCodes: async (i) => checked(readBackupCodes(await send("/auth/totp/backup/regenerate", { code: i.code }))),
+      remove: async (i) => {
+        await send("/auth/totp/remove", factorBody(i));
+      },
+    };
+    this.passkeys = {
+      registerStart: async () => checked(readCeremony(await send("/auth/passkey/register/start", {}))),
+      registerComplete: async (i) => {
+        const body: Record<string, unknown> = { id: i.id, credential: i.credential };
+        if (i.name !== undefined) body.name = i.name;
+        return checked(readNamedPasskey(await send("/auth/passkey/register/complete", body)));
+      },
+      stepUpStart: async () => checked(readCeremony(await send("/auth/passkey/authenticate/start", { stepUp: true }))),
+      stepUpComplete: async (i) => {
+        await this.acceptStepUpResponse(
+          await send("/auth/passkey/authenticate/complete", { id: i.id, credential: i.credential }),
+        );
+      },
+      list: async () => checked(readPasskeys(await send("/auth/passkey/list", {}))),
+      rename: async (i) => checked(readNamedPasskey(await send("/auth/passkey/rename", { id: i.id, name: i.name }))),
+      remove: async (i) => {
+        await send("/auth/passkey/remove", { id: i.id });
       },
     };
 
@@ -575,12 +636,18 @@ export class VitralAuthClient implements AuthClient {
   private recordFromTokens(body: unknown, receivedAt: number): StoredRecord | null {
     if (!body || typeof body !== "object" || Array.isArray(body)) return null;
     const value = body as Record<string, unknown>;
-    if (!looksLikeJwt(value.accessToken)) return null;
     let refresh: string | null = null;
     if (this.transport.refreshTokenInJs) {
       if (typeof value.refreshToken !== "string" || !/^\S{1,512}$/.test(value.refreshToken)) return null;
       refresh = value.refreshToken;
     }
+    const access = this.accessFrom(value, receivedAt);
+    return access && { v: 1, refreshToken: refresh, ...access };
+  }
+
+  /** The part of a record that comes from `accessToken`. Any other token in the body is ignored. */
+  private accessFrom(value: Record<string, unknown>, receivedAt: number): Omit<StoredRecord, "v" | "refreshToken"> | null {
+    if (!looksLikeJwt(value.accessToken)) return null;
     const claims = decodeAccessToken(value.accessToken);
     if (!claims?.sub || !claims.sid || claims.sub.length > 256 || claims.sid.length > 128) return null;
     let expiresAt = localExpiresAt(claims, receivedAt);
@@ -598,8 +665,6 @@ export class VitralAuthClient implements AuthClient {
       expiresAt = receivedAt + expiresIn * 1000 - 5000;
     }
     return {
-      v: 1,
-      refreshToken: refresh,
       accessToken: value.accessToken,
       expiresAt,
       userId: claims.sub,
@@ -904,6 +969,30 @@ export class VitralAuthClient implements AuthClient {
   }
 
   /**
+   * The answer of a step-up (`{ accessToken }`): a token for the session that is already open, with a
+   * fresh `auth_time`. Under the lock, it replaces the stored access token and nothing else. A token of
+   * another user or session is rejected (`session_inactive`) and the stored record stays as it was, so
+   * a step-up never signs anyone in: that is `acceptSignInResponse`.
+   */
+  async acceptStepUpResponse(body: unknown): Promise<void> {
+    const receivedAt = this.env.now();
+    const access = body && typeof body === "object" ? this.accessFrom(body as Record<string, unknown>, receivedAt) : null;
+    if (!access) throw badResponse(200);
+    await this.lock.run(async () => {
+      // Another tab may have signed out, or in as someone else, while the request was in flight.
+      const rec = this.readRecord();
+      if (!rec) throw new VitralAuthError("not_logged_in", "NOT_LOGGED_IN");
+      if (rec.sessionId !== access.sessionId || rec.userId !== access.userId || rec.issuer !== access.issuer) {
+        throw new VitralAuthError("session_inactive", "the step-up belongs to another session");
+      }
+      const next: StoredRecord = { ...rec, accessToken: access.accessToken, expiresAt: access.expiresAt, updatedAt: receivedAt };
+      this.writeRecord(next);
+      this.post("changed", next.sessionId);
+      if (!this.disposed) this.applyRecord(next);
+    });
+  }
+
+  /**
    * Always clears the local session and broadcasts. Under the lock: if another tab is
    * refreshing, that finishes first and the sign-out uses the new tokens.
    */
@@ -951,6 +1040,10 @@ export class VitralAuthClient implements AuthClient {
     if (res.status >= 200 && res.status < 300) return { serverRevoked: true };
     const err = errorFromResponse(res.status, res.body);
     return { serverRevoked: err.code === "not_logged_in" };
+  }
+
+  async getAccount(): Promise<AccountInfo> {
+    return checked(readAccount(await this.request("GET", "/auth/account", undefined, { bearer: true })));
   }
 
   async changePassword(i: { currentPassword: string; newPassword: string }): Promise<void> {
