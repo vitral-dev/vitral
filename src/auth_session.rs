@@ -254,6 +254,15 @@ pub(crate) async fn insert_new_session(tx: &mut Tx<'_>, new: NewSession) -> Resu
 /// Revokes every open session of the user, in id order, inside `tx`.
 /// Each row that changes writes a commit. The caller commits and then sequences them.
 pub(crate) async fn revoke_all_in(tx: &mut Tx<'_>, user_id: &str) -> Result<Vec<i64>, SessionErr> {
+    revoke_except_in(tx, user_id, None).await
+}
+
+/// [`revoke_all_in`], except for the session `keep`, which stays open with its refresh tokens.
+pub(crate) async fn revoke_others_in(tx: &mut Tx<'_>, user_id: &str, keep: &str) -> Result<Vec<i64>, SessionErr> {
+    revoke_except_in(tx, user_id, Some(keep)).await
+}
+
+async fn revoke_except_in(tx: &mut Tx<'_>, user_id: &str, keep: Option<&str>) -> Result<Vec<i64>, SessionErr> {
     if !valid_user(user_id) {
         return Err(SessionErr::BadInput);
     }
@@ -262,9 +271,11 @@ pub(crate) async fn revoke_all_in(tx: &mut Tx<'_>, user_id: &str) -> Result<Vec<
     // deadlock, and the SELECT below sees the session that sign-in inserted.
     lock_class(tx, USER_LOCK_CLASS, user_id).await?;
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM auth_sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY id",
+        "SELECT id FROM auth_sessions \
+         WHERE user_id = $1 AND revoked_at IS NULL AND ($2::text IS NULL OR id <> $2) ORDER BY id",
     )
     .bind(user_id)
+    .bind(keep)
     .fetch_all(&mut **tx)
     .await
     .map_err(map_db)?;
@@ -412,19 +423,21 @@ pub async fn refresh(
 
 /// The row exists, is not revoked, `expires_at` is still in the future, and the user is not
 /// disabled (`auth_users.disabled_at`). No extra leeway. With no `auth_users` row, the user
-/// counts as enabled.
+/// counts as enabled. The second column is the session's owner.
 const SESSION_OPEN_SQL: &str = "\
 SELECT (s.revoked_at IS NULL AND s.expires_at > now() AND NOT EXISTS ( \
     SELECT 1 FROM auth_users u WHERE u.user_id = s.user_id AND u.disabled_at IS NOT NULL \
-)) FROM auth_sessions s WHERE s.id = $1";
+)), s.user_id FROM auth_sessions s WHERE s.id = $1";
 
-pub async fn session_live(pool: &PgPool, sid: &str) -> Result<Live, sqlx::Error> {
+/// Whether `sid` is open and belongs to `user_id`, the token's subject. Another user's session
+/// is `Closed`, the same as one that does not exist.
+pub async fn session_live(pool: &PgPool, sid: &str, user_id: &str) -> Result<Live, sqlx::Error> {
     if !valid_sid(sid) {
         return Ok(Live::Closed);
     }
-    let open: Option<bool> = sqlx::query_scalar(SESSION_OPEN_SQL).bind(sid).fetch_optional(pool).await?;
-    Ok(match open {
-        Some(true) => Live::Open,
+    let row: Option<(bool, String)> = sqlx::query_as(SESSION_OPEN_SQL).bind(sid).fetch_optional(pool).await?;
+    Ok(match row {
+        Some((true, owner)) if owner == user_id => Live::Open,
         _ => Live::Closed,
     })
 }
@@ -625,12 +638,12 @@ async fn load_session(tx: &mut Tx<'_>, sid: &str) -> Result<Option<SessionRow>, 
 }
 
 async fn session_is_open(tx: &mut Tx<'_>, sid: &str) -> Result<bool, SessionErr> {
-    let open: Option<bool> = sqlx::query_scalar(SESSION_OPEN_SQL)
-    .bind(sid)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_db)?;
-    Ok(open == Some(true))
+    let row: Option<(bool, String)> = sqlx::query_as(SESSION_OPEN_SQL)
+        .bind(sid)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_db)?;
+    Ok(row.is_some_and(|(open, _)| open))
 }
 
 async fn insert_issued(tx: &mut Tx<'_>, token: &str, session_id: &str) -> Result<(), SessionErr> {

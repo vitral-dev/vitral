@@ -26,8 +26,9 @@ use webauthn_rs::prelude::{
 
 use crate::auth::AuthConfig;
 use crate::auth_audit::{self, Event};
-use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok, subject, user_identity};
+use crate::auth_http::{account_ok, allowed_origin, error, finish, json_body, json_ok, open_native, require_recent};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
+use crate::auth_notice::{self, Notice};
 use crate::auth_session::{self, SessionErr};
 use crate::auth_totp::{self, GateErr, SignInReady};
 use crate::subscribe::Engine;
@@ -46,9 +47,6 @@ const MSG_NOT_CONFIGURED: &str = "passkey is not configured";
 const MSG_TOO_MANY: &str = "too many passkeys";
 const MSG_DUP_CHALLENGE: &str = "duplicate challenge (23505)";
 const MSG_DUP_PASSKEY: &str = "duplicate passkey (23505)";
-const MSG_REAUTH: &str = "reauthentication required";
-/// Window for registering or removing. The same value applies to `auth_time` and to `created_at`.
-const RECENT_AUTH_SECS: i64 = 10 * 60;
 
 const SWEEP_SQL: &str = "\
 DELETE FROM auth_passkey_challenges WHERE id IN ( \
@@ -545,7 +543,9 @@ async fn register_complete_tx(
             eprintln!("vitral: auth passkey: database error");
             internal()
         })?;
+    let notice = auth_notice::queue(engine, &mut tx, user, Notice::PasskeyAdded).await;
     tx.commit().await.map_err(db_response)?;
+    notice.committed();
     Ok(json!({ "id": id, "name": input.name }))
 }
 
@@ -814,7 +814,9 @@ async fn remove_tx(engine: &Engine, user: &str, id: &str) -> Result<Value, Box<R
             eprintln!("vitral: auth passkey: database error");
             internal()
         })?;
+    let notice = auth_notice::queue(engine, &mut tx, user, Notice::PasskeyRemoved).await;
     tx.commit().await.map_err(db_response)?;
+    notice.committed();
     Ok(json!({ "ok": true }))
 }
 
@@ -1119,12 +1121,6 @@ fn profile_text_ok(text: &str) -> bool {
     !text.is_empty() && text.len() <= 256 && !text.chars().any(|ch| ch.is_control())
 }
 
-fn account_ok(subject: &str) -> bool {
-    !subject.is_empty()
-        && subject.len() <= 256
-        && !subject.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
-}
-
 fn fresh_id() -> String {
     let mut bytes = [0_u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -1165,65 +1161,9 @@ async fn read_json(engine: &Engine, request: Request) -> Result<(Option<String>,
     Ok((origin, parts.headers, value))
 }
 
-struct Bearer {
-    user: String,
-    sid: String,
-    auth_time: Option<u64>,
-}
-
-async fn open_native(engine: &Engine, headers: &HeaderMap) -> Result<Bearer, Box<Response>> {
-    let identity = user_identity(engine, headers).await?;
-    let Some(user) = subject(&identity).filter(|user| account_ok(user)) else {
-        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
-    };
-    let Some(sid) = identity.sid.as_deref().filter(|sid| !sid.is_empty()) else {
-        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
-    };
-    Ok(Bearer {
-        user: user.to_string(),
-        sid: sid.to_string(),
-        auth_time: identity.value.get("auth_time").and_then(Value::as_u64),
-    })
-}
-
 async fn native_session(engine: &Engine, headers: &HeaderMap) -> Result<(String, String), Box<Response>> {
     let opened = open_native(engine, headers).await?;
     Ok((opened.user, opened.sid))
-}
-
-/// `auth_time` is compared with `now_secs` (the clock that signed the access token). The session
-/// is compared with the database `now()` (the clock behind `created_at`). Either one is enough.
-fn auth_time_recent(stamp: Option<u64>) -> bool {
-    let Some(stamp) = stamp else {
-        return false;
-    };
-    match crate::auth::now_secs().checked_sub(stamp) {
-        Some(age) => i64::try_from(age).is_ok_and(|age| age <= RECENT_AUTH_SECS),
-        // An `auth_time` in the future was just issued.
-        None => true,
-    }
-}
-
-async fn require_recent(engine: &Engine, opened: &Bearer) -> Result<(), Box<Response>> {
-    if auth_time_recent(opened.auth_time) {
-        return Ok(());
-    }
-    let fresh: Option<bool> = sqlx::query_scalar(
-        "SELECT created_at >= now() - ($3::bigint * interval '1 second') \
-         FROM auth_sessions \
-         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
-    )
-    .bind(&opened.sid)
-    .bind(&opened.user)
-    .bind(RECENT_AUTH_SECS)
-    .fetch_optional(engine.pool())
-    .await
-    .map_err(db_response)?;
-    match fresh {
-        Some(true) => Ok(()),
-        Some(false) => Err(bad(StatusCode::UNAUTHORIZED, MSG_REAUTH)),
-        None => Err(bad(StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN")),
-    }
 }
 
 fn client_ip(engine: &Engine, peer: std::net::IpAddr, headers: &HeaderMap) -> String {

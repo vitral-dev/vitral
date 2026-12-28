@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vitral::auth::AuthFail;
 use vitral::auth_session;
-use vitral::harness::TestServer;
-use crate::support::{env_lock, set_master_key};
+use vitral::harness::{self, TestServer, WsClient};
+use crate::support::{env_lock, notices, set_master_key};
 
 const PASSWORD: &str = "secure-pass-1";
 const NEXT_PASSWORD: &str = "secure-pass-2";
@@ -770,7 +770,7 @@ async fn sign_up_leaves_no_residue_and_sign_in_does_not_enumerate() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn recovery_revokes_and_change_does_not() {
+async fn recovery_revokes_every_session_and_change_keeps_the_current_one() {
     let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
@@ -904,6 +904,7 @@ async fn recovery_revokes_and_change_does_not() {
     assert_eq!(wrong.status, 401);
     assert_eq!(error_text(&wrong.body), "incorrect password");
     assert_eq!(whoami(&base, &dana_access).await.status, 200);
+    assert_eq!(open_sessions(pool, &dana_user).await, 2, "a rejected change closed a session");
 
     let changed = post_json(
         &format!("{base}/auth/password/change"),
@@ -915,19 +916,84 @@ async fn recovery_revokes_and_change_does_not() {
     assert_eq!(changed.status, 200, "{}", error_text(&changed.body));
     assert_eq!(changed.body["ok"], true);
     assert_eq!(whoami(&base, &dana_access).await.status, 200, "{}", error_text(&whoami(&base, &dana_access).await.body));
-    assert_eq!(whoami(&base, &dana_access_b).await.status, 200);
-    assert_eq!(
-        count(
-            pool,
-            "SELECT count(*)::bigint FROM auth_sessions WHERE user_id = $1 AND revoked_at IS NULL",
-            &[&dana_user],
-        )
-        .await,
-        2
-    );
+    let closed = whoami(&base, &dana_access_b).await;
+    assert_eq!(closed.status, 401);
+    assert_eq!(error_text(&closed.body), "NOT_LOGGED_IN");
+    assert_eq!(open_sessions(pool, &dana_user).await, 1);
+    assert_eq!(notices(pool, "dana@x.test").await, ["password_changed"]);
     assert_eq!(sign_in(&base, "dana@x.test", PASSWORD).await.status, 401);
     assert_eq!(sign_in(&base, "dana@x.test", "secure-pass-3").await.status, 200);
 
+    server.shutdown().await;
+}
+
+async fn refresh(base: &str, token: &str) -> Reply {
+    post_json(&format!("{base}/auth/token/refresh"), None, None, Some(json!({"refreshToken": token}))).await
+}
+
+/// The other sessions lose their refresh token and their live subscriptions. The session that
+/// changed the password keeps both, and another user's session does not move.
+#[tokio::test]
+async fn change_cuts_the_subscriptions_of_the_other_sessions() {
+    let _env = env_lock().lock().await;
+    let (_scene, server) = start_main().await;
+    let base = http_base(&server.url);
+    let pool = server.pool();
+    let (user_id, first) = open_account(&base, pool, "gala@x.test").await;
+    let (stranger_id, stranger) = open_account(&base, pool, "hugo@x.test").await;
+    let current = sign_in(&base, "gala@x.test", PASSWORD).await;
+    let other = sign_in(&base, "gala@x.test", PASSWORD).await;
+    let (current_access, current_refresh) =
+        (take_str(&current.body, "accessToken"), take_str(&current.body, "refreshToken"));
+    let (other_access, other_refresh) = (take_str(&other.body, "accessToken"), take_str(&other.body, "refreshToken"));
+
+    let mut tabs = Vec::new();
+    for access in [&first, &other_access, &current_access, &stranger] {
+        let tab = WsClient::connect_anonymous(&server.url).await.unwrap();
+        tab.authenticate(Some(access)).await.unwrap();
+        let result = tab.subscribe("w", "whoami", json!({})).await.unwrap();
+        assert_eq!(result["type"], "result");
+        tabs.push(tab);
+    }
+    for tab in &tabs {
+        harness::settle_fanout(&server.engine, tab).await;
+    }
+    let seen: Vec<usize> = tabs.iter().map(|tab| tab.messages("w").len()).collect();
+
+    let changed = post_json(
+        &format!("{base}/auth/password/change"),
+        None,
+        Some(&current_access),
+        Some(json!({"currentPassword": PASSWORD, "newPassword": NEXT_PASSWORD})),
+    )
+    .await;
+    assert_eq!(changed.status, 200, "{}", error_text(&changed.body));
+    for tab in &tabs {
+        harness::settle_fanout(&server.engine, tab).await;
+    }
+    for (tab, name) in [(&tabs[0], "first"), (&tabs[1], "other")] {
+        let last = tab.messages("w").last().cloned().unwrap_or(Value::Null);
+        assert_eq!(last["type"], "error", "{name}");
+        assert_eq!(last["message"], "NOT_LOGGED_IN", "{name}");
+    }
+    assert_eq!(tabs[2].messages("w").len(), seen[2], "the current session moved");
+    assert_eq!(tabs[3].messages("w").len(), seen[3], "another user's session moved");
+
+    for access in [&first, &other_access] {
+        assert_eq!(server.engine.auth().verify(access).await, Err(AuthFail::NotLoggedIn));
+    }
+    assert_eq!(whoami(&base, &current_access).await.status, 200);
+    assert_eq!(whoami(&base, &stranger).await.status, 200);
+    assert_eq!(open_sessions(pool, &user_id).await, 1);
+    assert_eq!(open_sessions(pool, &stranger_id).await, 1);
+    assert_eq!(
+        count(pool, "SELECT count(*)::bigint FROM auth_audit WHERE event = 'revocation' AND user_id = $1", &[&user_id]).await,
+        2
+    );
+    let refused = refresh(&base, &other_refresh).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(error_text(&refused.body), "invalid refresh");
+    assert_eq!(refresh(&base, &current_refresh).await.status, 200);
     server.shutdown().await;
 }
 

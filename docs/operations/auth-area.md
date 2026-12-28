@@ -274,10 +274,10 @@ the JSON field above.
 ## Session liveness
 
 After the signature check, native verify reads `auth_sessions` by `sid`: the row must exist,
-`revoked_at` must be null, `expires_at` must be in the future (`now()` in the database,
+its `user_id` must be the token's `sub`, `revoked_at` must be null, `expires_at` must be in the future (`now()` in the database,
 no extra leeway), and `auth_users` must not have `disabled_at` set for that user. No row
 means enabled. The access token's own `exp` and the 60 s leeway are unchanged. A missing,
-revoked, expired, or disabled session fails even when JWT `exp` is still in the future. The error is
+revoked, expired, or disabled session, or the session of another user, fails even when JWT `exp` is still in the future. The error is
 `NOT_LOGGED_IN` (HTTP 401, WebSocket `message`). It is not `invalid token`, not
 `token expired`, and not `no access to this tenant`. A database error on that read is 500
 `internal error`. External `providers` do not grow a `sid` check.
@@ -430,9 +430,9 @@ not log `meta`. It returns no id, so a `?` cannot be mistaken for a commit id.
 
 Rotation and revocation already call it inside their own transactions. Sign-in appends
 `sign_in_success` or `sign_in_failure` (the failure uses the pool when there is no session
-transaction). Recovery completion and password change append `password_change`. Revoking
-every session on recovery also appends `revocation`, one row per session, through the same
-helper `revoke_open` already uses. `meta` on these rows is `{}`. Sign-up and verify do not
+transaction). Recovery completion and password change append `password_change`. The
+sessions they revoke (every one on recovery, the other ones on a change) also append
+`revocation`, one row per session, through the same helper `revoke_open` already uses. `meta` on these rows is `{}`. Sign-up and verify do not
 append. The helper still does not log `meta`.
 
 Retention is 90 days (the same idea as `admin_audit`), not an environment variable. The
@@ -480,7 +480,8 @@ The `FOR SHARE` is what makes a recovery already inside its password `UPDATE` wa
 recovery revokes in a later statement, which takes a new read-committed snapshot and sees
 the session this transaction inserted. A recovery that committed before the `SELECT`
 changed the PHC, so this sign-in does not open a session and does not put argon2id of the
-old password back. `revoke_all_in` also takes advisory class `7243006` after that password
+old password back. A password change relies on the same lock and the same order for the
+sessions it revokes. `revoke_all_in` also takes advisory class `7243006` after that password
 update and before it scans sessions (the same class session create takes, and after the
 row lock, so the two do not deadlock). Two sign-ins that both rehash can deadlock when
 they upgrade the shared row lock to the compare-and-swap `UPDATE`. Postgres aborts one
@@ -537,7 +538,8 @@ Native auth must be on and `password` must be in `native.methods`. Otherwise the
 
 `createUser` has to be an `internalMutation`. `sendEmail` has to be an `internalAction`.
 Sign-up and recovery start need `sendEmail`. Verify needs both. Sign-in, recovery complete,
-and password change need neither. A missing or wrong-kind callback fails the request before
+and password change need neither (the last two use `sendEmail` for a
+[security notice](#security-notices) when they can). A missing or wrong-kind callback fails the request before
 `consume`: `createUser is required`, `createUser must be an internalMutation`,
 `sendEmail is required`, `sendEmail must be an internalAction`. A public function is not
 called with a null identity, because that path walks the access gate. The identity is null
@@ -547,7 +549,7 @@ called with a null identity, because that path walks the access gate. The identi
 transaction as the challenge, the way `ctx.scheduler.runAt` does, with `run_at` of `now()`.
 The action runs after commit, when a worker claims the row. Arguments are
 `{ email, template, code? }`. Templates are `verify_email`, `sign_up_notice`, and
-`recovery`. The notice omits `code`, so the action's `code` argument has to be optional or
+`recovery`, plus the ones of the security notices. `sign_up_notice` omits `code`, so the action's `code` argument has to be optional or
 the route answers `sendEmail does not accept the arguments` and does not commit the challenge.
 The idempotency key is `auth:` plus a random id, not
 the address. The tenant is `(no tenant)`. Logs do not contain the address, the code, or a
@@ -613,7 +615,8 @@ kind. See Email sign-in.
   `{ ok: true }`. `refund` runs after commit. Revoke deletes
   the refresh rows (`revoke_open` with no hash to keep), writes `revocation`, and writes a
   `commits` row per session so a live subscription can wake. An existing access token then
-  fails with `NOT_LOGGED_IN`. Refresh of a deleted token is 401 `invalid refresh`.
+  fails with `NOT_LOGGED_IN`. Refresh of a deleted token is 401 `invalid refresh`. It queues
+  the `password_changed` notice.
 - `POST /auth/password/change` with `{ currentPassword, newPassword }` and a native access
   token. A provider JWT is 401 `invalid token`. The rate-limit scope is `sign_in` and the
   account subject is the user id. The current password is verified, the new one is hashed
@@ -621,9 +624,12 @@ kind. See Email sign-in.
   `UPDATE … WHERE user_id = $1 AND phc = $stored` (compare and swap). Zero rows is 401
   `incorrect password` (the stored PHC changed after the check, including a recovery
   that committed first). `password_change` is appended only when that update writes one
-  row. Sessions stay open. A wrong current password is the same 401 (the caller
-  is already signed in). Success is `{ ok: true }`. This route does not revoke every session.
-  Recovery does.
+  row. The same transaction revokes every other open session of the user, the way recovery
+  does (refresh rows deleted, one `revocation` and one `commits` row per session), so their
+  access tokens and live subscriptions get `NOT_LOGGED_IN`. The session that made the change
+  stays open and keeps its tokens. A wrong current password is the same 401 (the caller
+  is already signed in) and revokes nothing. Success is `{ ok: true }`. It queues the
+  `password_changed` notice.
 
 `createUser` and the auth inserts share one transaction, so a failed write leaves no
 password, verified email, session, refresh, consumed challenge, or `auth_users` row, and no
@@ -631,9 +637,9 @@ app user row. The sign-up challenge from the earlier committed request stays, wi
 `consumed_at` null. The sign-up `sendEmail` job stays pending. A job the failed `createUser`
 scheduled does not.
 
-Lock order on verify: the challenge row is locked before `createUser`. Recovery updates the
-password row, then `revoke_all_in` takes user class `7243006`, then locks session ids in
-order (advisory class `7243005`) and reuses `revoke_open`. Creating a session takes class
+Lock order on verify: the challenge row is locked before `createUser`. Recovery and password
+change update the password row, then take user class `7243006`, then lock session ids in
+order (advisory class `7243005`) and reuse `revoke_open`. Creating a session takes class
 `7243006` after the sign-in transaction has locked the password row `FOR SHARE`. Password
 row, then user class: that order does not deadlock sign-in against recovery. OAuth takes
 advisory class `7243008` on the provider account and the email hash (the two keys sorted)
@@ -661,6 +667,34 @@ consumed), `too many attempts` (429), `too many sessions`, `too many outstanding
 `duplicate session (23505)`, and `duplicate refresh (23505)` (409). Anything else the scene
 throws is returned as the caller message (400), so a scene must not put the address in the
 error. An internal failure is 500 `internal error`.
+
+## Security notices
+
+The user gets an email when the way into the account changes. The notice goes through the
+same `sendEmail` callback as the password routes, with these `template` values:
+
+| `template` | Sent after |
+|---|---|
+| `password_changed` | password change, or recovery complete |
+| `totp_enabled`, `totp_disabled` | TOTP enroll complete, TOTP remove |
+| `passkey_added`, `passkey_removed` | passkey register complete, passkey remove |
+| `google_linked`, `github_linked` | an OAuth sign-in that links the provider to an existing account |
+
+The arguments are `{ email, template }` and nothing else: no code, no token, no name of the
+factor. `email` is the user's verified email (the first one in alphabetical order if there
+are several). A user that OAuth creates gets no `*_linked` notice.
+
+The `jobs` row is inserted in the transaction of the change, so a change that rolls back
+sends nothing. A notice never blocks the change. It is skipped, and the change commits, when
+`sendEmail` is not configured, is not a registered `internalAction`, or does not accept the
+arguments, when the user has no verified email, when the job quota is reached, or when the
+insert fails (it runs in a savepoint). The log line is `vitral: auth notice: {template} was
+not queued: {reason}`. It has no address and no user id. A job that was queued and then fails
+is retried or not like any other job.
+
+An app that already has a `sendEmail` receives these values as soon as it updates the engine.
+Its `code` argument has to be optional, `template` has to accept the new values, and the
+handler needs a text for each one.
 
 ## OAuth (Google and GitHub)
 
@@ -709,7 +743,8 @@ A verified email that normalizes can sign in. If `auth_accounts` already points 
 and `auth_verified_emails` at user B, the result is 409 `this account is already linked` and
 no session. If the account exists, the user signs in to that account. A missing email row
 does not insert one, and the access token omits `email`. If only the email exists, the
-account is linked to that `userId` and `createUser` does not run. If neither exists,
+account is linked to that `userId`, `createUser` does not run, and the user gets a
+[security notice](#security-notices). If neither exists,
 `createUser` runs in the same transaction as the verified email, the account, and the
 session, with `{ email }` only. A throw leaves no `_auth` residue and no app user row. The
 request row is already gone. `factor_add` is written only when an `auth_accounts` row is
@@ -835,17 +870,23 @@ whose step is less than or equal to that counter is `invalid code` (anti-replay)
 A wrong code, a reused code, a missing factor, and an unknown challenge are the same
 text. Unauthenticated routes do not say whether a factor exists.
 
-- `POST /auth/totp/enroll` with `{}` and a native access token. One row per user. A new
+- `POST /auth/totp/enroll` with `{}` and a native access token. The sign-in must be recent,
+  by the same rule as [passkey register](#passkeys): `auth_time` or the session's
+  `created_at` within 10 minutes. Otherwise 401 `reauthentication required` and nothing is
+  stored, so a stolen old session cannot lock the user out with a factor of its own. One
+  row per user. A new
   enroll replaces a pending row and sets `expires_at` to 10 minutes. An active row is
   409 `a factor is already active` and is left as it is. A unique violation is 409
   `duplicate factor (23505)`. There is no `ON CONFLICT DO NOTHING`. A disabled user is
   401 `NOT_LOGGED_IN`.
-- `POST /auth/totp/enroll/complete` with `{ code }`. Scope `totp`, account subject the
+- `POST /auth/totp/enroll/complete` with `{ code }`. The same 10-minute rule as enroll, before
+  `consume`. Scope `totp`, account subject the
   user id, `consume` before decrypt. A matching code sets `status` to `active`, sets
   `last_used_counter`, clears `expires_at`, writes ten backup codes, appends
   `factor_add` with `meta` `{ "method": "totp" }`, and returns `{ backupCodes }` once.
   Only the SHA-256 of each code is stored. A wrong code leaves the row pending and
-  returns no codes. The attempt is refunded only on success.
+  returns no codes. The attempt is refunded only on success. Queues the `totp_enabled`
+  notice.
 - `POST /auth/totp/verify` completes a first factor or steps up a session.
   - `{ id, mfaToken, code }` or `{ id, mfaToken, backupCode }`. No session exists yet.
     The account subject is the user id on that challenge, or the SHA-256 hex of `mfa:`
@@ -864,7 +905,10 @@ text. Unauthenticated routes do not say whether a factor exists.
   stores only hashes. Scope `totp`. Refund only on success.
 - `POST /auth/totp/remove` with `{ code }` or `{ backupCode }`. Deletes the factor and
   every backup row. Appends `factor_remove` with `meta` `{ "method": "totp" }`. A later
-  sign-in no longer requires TOTP.
+  sign-in no longer requires TOTP. Queues the `totp_disabled` notice.
+
+Regeneration and removal do not ask for a recent sign-in. They already ask for a code of the
+active factor, which an old session alone does not have.
 
 Password sign-in, password verify, the OAuth callback, and magic or OTP complete do
 not insert a session and do not return `accessToken` or `refreshToken` when the user
@@ -894,8 +938,8 @@ Postgres message, the secret, the code, and the address are not logged.
 Client strings: `invalid code`, `invalid json`, `a factor is already active`,
 `duplicate factor (23505)`, `duplicate challenge (23505)`, `too many attempts` (429,
 `Retry-After`), `native auth is off`, `method unavailable`, `origin not allowed`,
-`NOT_LOGGED_IN`, `token is required`, `invalid token`, and the session cap strings from
-password sign-in. An internal failure is 500 `internal error`.
+`NOT_LOGGED_IN`, `reauthentication required` (enroll and enroll complete), `token is required`,
+`invalid token`, and the session cap strings from password sign-in. An internal failure is 500 `internal error`.
 
 ## Passkeys
 
@@ -943,7 +987,7 @@ routes.
   10-minute rule as start, also before `consume`. Verifies the registration, inserts
   the row, and appends `factor_add` with `meta` `{ "method": "passkey" }`. Returns
   `{ id, name }`. No session. `name` is 1–64 characters; omitted becomes `Passkey`.
-  A success refunds the attempt.
+  A success refunds the attempt and queues the `passkey_added` notice.
 - `POST /auth/passkey/authenticate/start` with `{}`. No session. Discoverable. Returns
   the request options and `id`. An email, or any key other than `stepUp`, is
   `invalid json`. The IP attempt stays.
@@ -962,7 +1006,7 @@ routes.
   (`auth_time` or `created_at`), before `consume`. Otherwise 401 `reauthentication required`.
   On success it deletes the owner's row and appends `factor_remove` with `meta`
   `{ "method": "passkey" }`. Other passkeys stay. A later authenticate of the removed
-  credential fails.
+  credential fails. Queues the `passkey_removed` notice.
 
 Step-up: `POST /auth/passkey/authenticate/start` with `{ "stepUp": true }` and a native
 bearer stores kind `step_up`. Complete returns `{ accessToken }` for that same session.

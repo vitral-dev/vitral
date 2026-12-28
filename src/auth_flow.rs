@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq;
 use crate::auth_audit::{self, Event};
 use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok, subject, user_identity};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
+use crate::auth_notice::{self, Notice};
 use crate::auth_password::{self, PasswordErr};
 use crate::auth_session::{self, SessionErr};
 use crate::isolate::CallFail;
@@ -374,7 +375,7 @@ pub async fn change_password(
         Ok(identity) => identity,
         Err(response) => return finish(origin.as_deref(), *response),
     };
-    let Some(user_id) = subject(&identity).map(str::to_string) else {
+    let (Some(user_id), Some(sid)) = (subject(&identity).map(str::to_string), identity.sid.clone()) else {
         return finish(origin.as_deref(), error(StatusCode::UNAUTHORIZED, "invalid token"));
     };
     let value = match json_body(body).await {
@@ -419,7 +420,7 @@ pub async fn change_password(
         Ok(phc) => phc,
         Err(err) => return finish(origin.as_deref(), password_error(err)),
     };
-    match change_tx(engine.pool(), &user_id, &stored, &phc).await {
+    match change_tx(&engine, &user_id, &sid, &stored, &phc).await {
         Ok(()) => {
             give_back(&engine, &spent).await;
             finish(origin.as_deref(), json_ok(json!({"ok": true})))
@@ -572,11 +573,24 @@ async fn recovery_finish(
     mark_consumed(&mut tx, id).await.map_err(|_| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")))?;
     store_password(&mut tx, &user_id, phc).await?;
     let commits = auth_session::revoke_all_in(&mut tx, &user_id).await.map_err(session_response)?;
-    audit(&mut *tx, Event::PasswordChange, Some(&user_id), None)
+    finish_password_change(engine, tx, &user_id, &commits).await
+}
+
+/// The end of recovery and of a password change: the audit row and the notice, the commit, and
+/// then the fan-out of the revocations, which drops the live subscriptions of those sessions.
+async fn finish_password_change(
+    engine: &Engine,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    commits: &[i64],
+) -> Result<(), Box<Response>> {
+    audit(&mut *tx, Event::PasswordChange, Some(user_id), None)
         .await
         .map_err(|_| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")))?;
+    let notice = auth_notice::queue(engine, &mut tx, user_id, Notice::PasswordChanged).await;
     tx.commit().await.map_err(db_response)?;
-    if engine.settle_commits(&commits).await.is_err() {
+    notice.committed();
+    if engine.settle_commits(commits).await.is_err() {
         eprintln!("vitral: auth password: the revocation was committed and the fan-out will catch up");
     }
     Ok(())
@@ -645,8 +659,10 @@ async fn sign_in_tx(engine: &Engine, cred: &Cred, replacement: Option<&str>) -> 
     Ok(crate::auth_totp::ready_body(&ready))
 }
 
-async fn change_tx(pool: &sqlx::PgPool, user_id: &str, stored: &str, phc: &str) -> Result<(), Box<Response>> {
-    let mut tx = pool.begin().await.map_err(db_response)?;
+/// Stores the new password and closes the user's other sessions. `sid`, the session that asked,
+/// stays open with its refresh tokens.
+async fn change_tx(engine: &Engine, user_id: &str, sid: &str, stored: &str, phc: &str) -> Result<(), Box<Response>> {
+    let mut tx = engine.pool().begin().await.map_err(db_response)?;
     // Compare-and-swap: a recovery that committed a different PHC is not overwritten.
     // Zero rows is the same 401 as a current password that does not match.
     let updated = sqlx::query(
@@ -662,11 +678,8 @@ async fn change_tx(pool: &sqlx::PgPool, user_id: &str, stored: &str, phc: &str) 
     if updated != 1 {
         return Err(Box::new(error(StatusCode::UNAUTHORIZED, MSG_BAD_PASSWORD)));
     }
-    audit(&mut *tx, Event::PasswordChange, Some(user_id), None)
-        .await
-        .map_err(|_| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")))?;
-    tx.commit().await.map_err(db_response)?;
-    Ok(())
+    let commits = auth_session::revoke_others_in(&mut tx, user_id, sid).await.map_err(session_response)?;
+    finish_password_change(engine, tx, user_id, &commits).await
 }
 
 async fn enqueue_email(
@@ -691,18 +704,7 @@ async fn enqueue_email(
     if crate::quota::job_check(&usage, &tenant, 0).is_err() {
         return Err(Box::new(too_many(1)));
     }
-    let key = format!("auth:{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(
-        "INSERT INTO jobs (id, name, args, idempotency_key, run_at, status, attempts) \
-         VALUES ($1, $2, $3, $4, now(), 'pending', 0)",
-    )
-    .bind(uuid::Uuid::new_v4())
-    .bind(&send_email.0)
-    .bind(sqlx::types::Json(&args))
-    .bind(key)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_response)?;
+    crate::auth_email::insert_email_job(tx, &send_email.0, &args).await.map_err(db_response)?;
     Ok(tenant)
 }
 

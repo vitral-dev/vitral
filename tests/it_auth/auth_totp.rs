@@ -944,6 +944,60 @@ async fn disabled_user_cannot_sign_in_and_origin_is_enforced() {
     assert_eq!(open_sessions(pool, &user).await, sessions);
 }
 
+async fn age_sessions(pool: &sqlx::PgPool, user: &str) {
+    sqlx::query("UPDATE auth_sessions SET created_at = now() - interval '15 minutes' WHERE user_id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn enrolling_needs_a_recent_sign_in_and_removing_does_not() {
+    let _env = env_lock().lock().await;
+    let (_scene, server) = start_with(&["password", "totp"]).await;
+    let base = http_base(&server.url);
+    let pool = server.pool();
+    let (user, old) = open_account(&base, pool, "rita@x.test").await;
+
+    age_sessions(pool, &user).await;
+    let refused = enroll(&base, &old, None).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(error_text(&refused.body), "reauthentication required");
+    assert!(totp_status(pool, &user).await.is_none(), "a refused enroll stored a factor");
+
+    let (recent, _) = tokens_of(&sign_in(&base, "rita@x.test").await.body);
+    let started = enroll(&base, &recent, None).await;
+    expect_ok(&started);
+    let secret = secret_of(&started.body);
+
+    // A valid code from an old session does not activate the factor or spend an attempt.
+    let refused = enroll_complete(&base, &old, &code_after(&secret, None)).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(error_text(&refused.body), "reauthentication required");
+    assert_eq!(totp_status(pool, &user).await.as_deref(), Some("pending"));
+    assert_eq!(totp_bucket(pool, "account", &user).await, 0);
+    assert_eq!(audit_count(pool, &user, "factor_add").await, 0);
+
+    let done = enroll_complete(&base, &recent, &code_after(&secret, None)).await;
+    expect_ok(&done);
+    assert_eq!(totp_status(pool, &user).await.as_deref(), Some("active"));
+    let codes = backup_codes(&done.body);
+
+    // Removing asks for a code of the factor instead.
+    age_sessions(pool, &user).await;
+    let removed = post_json(
+        &format!("{base}/auth/totp/remove"),
+        None,
+        Some(&old),
+        Some(json!({"backupCode": codes[0]})),
+    )
+    .await;
+    expect_ok(&removed);
+    assert!(totp_status(pool, &user).await.is_none());
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn sixth_failure_is_429_and_success_refunds_attempt() {
     let _env = env_lock().lock().await;

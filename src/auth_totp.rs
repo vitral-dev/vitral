@@ -8,6 +8,10 @@
 //! `POST /auth/totp/verify` opens it. Enabling, disabling, and regenerating backup codes
 //! require `totp` in `methods`. Verify does not: if the factor is already active, it is required
 //! even if `totp` has been removed from `methods`.
+//!
+//! Enroll and enroll complete also need a recent sign-in (`auth_http::require_recent`), or a
+//! stolen access token could lock the owner out behind a factor they do not have. Removing and
+//! regenerating do not: they already ask for a code of the active factor.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,8 +28,9 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
 use crate::auth_audit::{self, Event};
-use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok, subject, user_identity};
+use crate::auth_http::{account_ok, allowed_origin, error, finish, json_body, json_ok, open_native, require_recent};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
+use crate::auth_notice::{self, Notice};
 use crate::auth_session::{self, SessionErr};
 use crate::subscribe::Engine;
 
@@ -218,7 +223,7 @@ pub async fn enroll(State(engine): State<Arc<Engine>>, request: Request) -> Resp
     if let Err(response) = require_totp(&engine) {
         return finish(origin.as_deref(), *response);
     }
-    let user = match native_user(&engine, &headers).await {
+    let user = match recent_user(&engine, &headers).await {
         Ok(user) => user,
         Err(response) => return finish(origin.as_deref(), *response),
     };
@@ -244,7 +249,7 @@ pub async fn enroll_complete(
     if let Err(response) = require_totp(&engine) {
         return finish(origin.as_deref(), *response);
     }
-    let user = match native_user(&engine, &headers).await {
+    let user = match recent_user(&engine, &headers).await {
         Ok(user) => user,
         Err(response) => return finish(origin.as_deref(), *response),
     };
@@ -408,7 +413,9 @@ async fn confirm_enroll(engine: &Engine, user: &str, code: &str) -> Result<Value
     }
     let codes = write_backup_codes(&mut tx, user).await?;
     audit_factor(&mut tx, Event::FactorAdd, user, None).await?;
+    let notice = auth_notice::queue(engine, &mut tx, user, Notice::TotpEnabled).await;
     tx.commit().await.map_err(db_response)?;
+    notice.committed();
     Ok(json!({ "backupCodes": codes }))
 }
 
@@ -621,7 +628,9 @@ async fn remove_tx(engine: &Engine, user: &str, proof: &Proof) -> Result<Value, 
         .await
         .map_err(db_response)?;
     audit_factor(&mut tx, Event::FactorRemove, user, None).await?;
+    let notice = auth_notice::queue(engine, &mut tx, user, Notice::TotpDisabled).await;
     tx.commit().await.map_err(db_response)?;
+    notice.committed();
     Ok(json!({ "ok": true }))
 }
 
@@ -985,12 +994,6 @@ async fn mfa_account(pool: &sqlx::PgPool, id: &str) -> Result<String, Box<Respon
     })
 }
 
-fn account_ok(subject: &str) -> bool {
-    !subject.is_empty()
-        && subject.len() <= 256
-        && !subject.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
-}
-
 fn first_factor_ok(factor: &str) -> bool {
     matches!(factor, "password" | "google" | "github" | "magic" | "otp" | "passkey")
 }
@@ -1042,14 +1045,16 @@ async fn native_user(engine: &Engine, headers: &HeaderMap) -> Result<String, Box
 }
 
 async fn native_session(engine: &Engine, headers: &HeaderMap) -> Result<(String, String), Box<Response>> {
-    let identity = user_identity(engine, headers).await?;
-    let Some(user) = subject(&identity).filter(|user| account_ok(user)) else {
-        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
-    };
-    let Some(sid) = identity.sid.as_deref().filter(|sid| !sid.is_empty()) else {
-        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
-    };
-    Ok((user.to_string(), sid.to_string()))
+    let opened = open_native(engine, headers).await?;
+    Ok((opened.user, opened.sid))
+}
+
+/// The caller of enroll and enroll complete: a native session with a recent sign-in, the same
+/// check that adding a passkey makes.
+async fn recent_user(engine: &Engine, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    let opened = open_native(engine, headers).await?;
+    require_recent(engine, &opened).await?;
+    Ok(opened.user)
 }
 
 async fn read_json(engine: &Engine, request: Request) -> Result<(Option<String>, HeaderMap, Value), Box<Response>> {

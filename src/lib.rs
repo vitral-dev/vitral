@@ -16,6 +16,7 @@ pub mod auth_flow;
 pub mod auth_http;
 pub mod auth_import;
 pub mod auth_limits;
+mod auth_notice;
 pub mod auth_oauth;
 pub mod auth_passkey;
 pub mod auth_password;

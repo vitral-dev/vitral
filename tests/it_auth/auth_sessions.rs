@@ -1056,3 +1056,46 @@ async fn refresh_keeps_the_verified_email() {
     assert!(me.get("email").is_none() && me.get("emailVerified").is_none(), "{me}");
     server.shutdown().await;
 }
+
+/// A token whose subject does not own its session is not logged in, wherever liveness is read.
+#[tokio::test]
+async fn token_of_another_users_session_is_not_logged_in() {
+    let _env = env_lock().lock().await;
+    let (_scene, server) = start().await;
+    let base = http_base(&server.url);
+    let pool = server.pool();
+    let theirs = auth_session::create_session(pool, "beto").await.unwrap();
+    let forged = server.engine.issue_access_token("ana", &theirs.session_id, &Default::default()).await.unwrap();
+    let valid = server.engine.issue_access_token("beto", &theirs.session_id, &Default::default()).await.unwrap();
+
+    assert_eq!(server.engine.auth().verify(&forged).await, Err(AuthFail::NotLoggedIn));
+    let query = Some(json!({"path": "whoami"}));
+    let (status, body) = post_json(&format!("{base}/api/query"), None, Some(&forged), query).await;
+    assert_eq!(status, 401);
+    assert_eq!(error_text(&body), "NOT_LOGGED_IN");
+    let (status, body) = post_json(&format!("{base}/auth/sign-out"), None, Some(&forged), None).await;
+    assert_eq!(status, 401);
+    assert_eq!(error_text(&body), "NOT_LOGGED_IN");
+    let socket = WsClient::connect_anonymous(&server.url).await.unwrap();
+    assert_eq!(socket.authenticate(Some(&forged)).await.unwrap_err(), "NOT_LOGGED_IN");
+    assert!(server.engine.auth().verify(&valid).await.is_ok(), "the owner's session closed");
+
+    // A socket that already authenticated reads the owner again on every call and every push.
+    let live = WsClient::connect_anonymous(&server.url).await.unwrap();
+    live.authenticate(Some(&valid)).await.unwrap();
+    assert_eq!(live.subscribe("n", "countNotes", json!({})).await.unwrap()["result"], 0);
+    harness::settle_fanout(&server.engine, &live).await;
+    sqlx::query("UPDATE auth_sessions SET user_id = 'ana' WHERE id = $1")
+        .bind(&theirs.session_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mutated = live.mutate("m", "ping", json!({})).await.unwrap();
+    assert_eq!(mutated["message"], "NOT_LOGGED_IN");
+    let key = WsClient::connect(&server.url).await.unwrap();
+    assert_eq!(key.mutate("a", "addNote", json!({})).await.unwrap()["type"], "mutation_ok");
+    harness::settle_fanout(&server.engine, &live).await;
+    let last = live.messages("n").last().cloned().unwrap_or(Value::Null);
+    assert_eq!(last["message"], "NOT_LOGGED_IN", "{last}");
+    server.shutdown().await;
+}

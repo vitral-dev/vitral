@@ -17,6 +17,10 @@ use crate::http_api::bearer;
 use crate::subscribe::Engine;
 
 const MAX_BODY: usize = 16 * 1024;
+const MSG_REAUTH: &str = "reauthentication required";
+/// Window for adding a factor or removing a passkey. The same value applies to `auth_time` and
+/// to the session's `created_at`.
+const RECENT_AUTH_SECS: i64 = 10 * 60;
 
 pub async fn preflight(State(engine): State<Arc<Engine>>, request: Request) -> Response {
     let Some(origin) = origin_of(request.headers()) else {
@@ -172,6 +176,78 @@ pub(crate) async fn user_identity(engine: &Engine, headers: &HeaderMap) -> Resul
             Err(Box::new(error(StatusCode::UNAUTHORIZED, "invalid token")))
         }
     }
+}
+
+pub(crate) fn account_ok(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= 256
+        && !subject.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
+}
+
+/// A native access token whose session is open.
+pub(crate) struct Bearer {
+    pub(crate) user: String,
+    pub(crate) sid: String,
+    auth_time: Option<u64>,
+}
+
+pub(crate) async fn open_native(engine: &Engine, headers: &HeaderMap) -> Result<Bearer, Box<Response>> {
+    let identity = user_identity(engine, headers).await?;
+    let Some(user) = subject(&identity).filter(|user| account_ok(user)) else {
+        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
+    };
+    let Some(sid) = identity.sid.as_deref().filter(|sid| !sid.is_empty()) else {
+        return Err(bad(StatusCode::UNAUTHORIZED, "invalid token"));
+    };
+    Ok(Bearer {
+        user: user.to_string(),
+        sid: sid.to_string(),
+        auth_time: identity.value.get("auth_time").and_then(Value::as_u64),
+    })
+}
+
+/// `auth_time` is compared with `now_secs` (the clock that signed the access token). The session
+/// is compared with the database `now()` (the clock behind `created_at`). Either one is enough.
+fn auth_time_recent(stamp: Option<u64>) -> bool {
+    let Some(stamp) = stamp else {
+        return false;
+    };
+    match crate::auth::now_secs().checked_sub(stamp) {
+        Some(age) => i64::try_from(age).is_ok_and(|age| age <= RECENT_AUTH_SECS),
+        // An `auth_time` in the future was just issued.
+        None => true,
+    }
+}
+
+/// A recent sign-in or step-up: `auth_time`, or the session's `created_at`, within
+/// [`RECENT_AUTH_SECS`]. Otherwise 401 `reauthentication required`.
+pub(crate) async fn require_recent(engine: &Engine, opened: &Bearer) -> Result<(), Box<Response>> {
+    if auth_time_recent(opened.auth_time) {
+        return Ok(());
+    }
+    let fresh: Option<bool> = sqlx::query_scalar(
+        "SELECT created_at >= now() - ($3::bigint * interval '1 second') \
+         FROM auth_sessions \
+         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(&opened.sid)
+    .bind(&opened.user)
+    .bind(RECENT_AUTH_SECS)
+    .fetch_optional(engine.pool())
+    .await
+    .map_err(|_| {
+        eprintln!("vitral: auth session: database error");
+        bad(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })?;
+    match fresh {
+        Some(true) => Ok(()),
+        Some(false) => Err(bad(StatusCode::UNAUTHORIZED, MSG_REAUTH)),
+        None => Err(bad(StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN")),
+    }
+}
+
+fn bad(status: StatusCode, message: &str) -> Box<Response> {
+    Box::new(error(status, message))
 }
 
 pub(crate) fn allowed_origin(engine: &Engine, headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {

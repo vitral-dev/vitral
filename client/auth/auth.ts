@@ -93,6 +93,7 @@ export interface AuthClient {
     start(i: { provider: OAuthProvider }): Promise<OAuthStart>;
     callback(i: OAuthCallbackInput): Promise<SignInResult>;
   };
+  /** Closes the user's other sessions. The current one stays signed in. */
   changePassword(i: { currentPassword: string; newPassword: string }): Promise<void>;
   listSessions(): Promise<SessionInfo[]>;
   /** Revoking the current session is the same as `signOut()`. */
