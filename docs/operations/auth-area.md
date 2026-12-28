@@ -5,8 +5,8 @@ read them. The schema creates the tables and the guards. Native auth adds the is
 signing key encrypted at rest, and `GET /auth/.well-known/jwks.json`. Sessions add
 refresh tokens, the caller's own session routes, and session liveness. Rate limits add persisted
 limits, the audit append helper, and the argon2id pool. Email and password add
-sign-up with verification, sign-in, recovery, and password change. OAuth adds Google and
-GitHub. Magic-link and email OTP sign in an email that is already
+sign-up with verification, sign-in, recovery, and password change. OAuth adds Google,
+GitHub and Claude. Magic-link and email OTP sign in an email that is already
 verified. TOTP and backup codes put `amr` and `auth_time` on the
 access token after that second factor. Passkeys add register, authenticate,
 list, rename, and remove, with a configurable RP ID and a checked signature counter.
@@ -74,11 +74,11 @@ ciphertext, a token, a code, or a passkey public key. See
 | `auth_rate_limits` | one row per `(scope, subject_kind, subject)`. `subject_kind` is `ip` or `account`. The subject is an id or an IP, never a code, a password, a token, or an email. `count` and `window_start` move under advisory lock class `7243007`. Index on `window_start` for the cleanup sweep. |
 | `auth_audit` | `id`, `at`, `event`, `user_id`, `session_id`, `meta`. Append-only by convention, except the retention sweep. `meta` carries no secrets. Rows are written only through the audit helper. |
 | `auth_users` | `user_id` (primary key), `disabled_at` (nullable), `imported_at` (nullable; added with `ADD COLUMN IF NOT EXISTS` for user import). No row means the user is enabled. A row with `disabled_at` null is also enabled. Password sign-up does not insert a row at user creation. `POST /admin/auth/users/{id}/disable` upserts the row (`ON CONFLICT (user_id) DO UPDATE SET disabled_at = coalesce(…)`, so a second disable keeps the first time) and `/enable` sets `disabled_at` back to null. The import inserts the row with `imported_at = now()`. |
-| `auth_accounts` | `provider` (`google` or `github`), `provider_account_id`, `user_id`, `created_at`. Primary key `(provider, provider_account_id)`. No access token and no refresh token. |
-| `auth_oauth_requests` | `state_hash` (SHA-256 hex, primary key), `provider`, `verifier_hash`, `nonce_hash`, `created_at`, `expires_at`. The clear state, PKCE verifier, and nonce are not stored. Several rows may be pending at once. `expires_at` is 10 minutes after insert. Index on `expires_at` for the sweep. |
+| `auth_accounts` | `provider` (`google`, `github`, or `claude`), `provider_account_id`, `user_id`, `created_at`. Primary key `(provider, provider_account_id)`. No access token and no refresh token. An existing database widens `auth_accounts_provider_ok` by dropping and re-adding that named check when its definition does not mention `claude`. |
+| `auth_oauth_requests` | `state_hash` (SHA-256 hex, primary key), `provider`, `verifier_hash`, `nonce_hash`, `created_at`, `expires_at`. The clear state, PKCE verifier, and nonce are not stored. Several rows may be pending at once. `expires_at` is 10 minutes after insert. Index on `expires_at` for the sweep. An existing database widens `auth_oauth_requests_provider_ok` the same way as `auth_accounts`. |
 | `auth_totp` | One row per `user_id`. `status` is `pending` or `active`. `secret_ciphertext` and `secret_nonce` (12 bytes) are ChaCha20-Poly1305 under `VITRAL_MASTER_KEY`, AAD `totp:{user_id}`. `last_used_counter` is null until the first accepted time step. `created_at`, `confirmed_at`, `expires_at` (10 minutes, and only while `pending`). A new enroll replaces a pending row. It does not replace an active row. Partial index `auth_totp_pending_expires`. |
 | `auth_backup_codes` | `user_id`, `code_hash` (SHA-256 hex, primary key with `user_id`), `used_at` (null until used), `created_at`. The clear code is not stored. Ten codes. A second present of the same code does not sign in. |
-| `auth_mfa_challenges` | `id`, `user_id`, `token_hash` (SHA-256 hex), `factor` (`password`, `google`, `github`, `magic`, `otp`, or `passkey`), `profile` (jsonb, whitelisted claims only), `created_at`, `expires_at` (5 minutes), `consumed_at`. The clear `mfaToken` is not stored. Index on `expires_at`. An existing database widens `auth_mfa_challenges_factor_ok` by dropping and re-adding that named check when its definition does not mention `passkey`. |
+| `auth_mfa_challenges` | `id`, `user_id`, `token_hash` (SHA-256 hex), `factor` (`password`, `google`, `github`, `claude`, `magic`, `otp`, or `passkey`), `profile` (jsonb, whitelisted claims only), `created_at`, `expires_at` (5 minutes), `consumed_at`. The clear `mfaToken` is not stored. Index on `expires_at`. An existing database widens `auth_mfa_challenges_factor_ok` by dropping and re-adding that named check when its definition does not mention `claude`. |
 | `auth_passkeys` | `id`, `user_id`, `credential_id` (`bytea`, unique for the whole table), `public_key` (jsonb of the passkey, attestation stripped), `counter` (bigint, `>= 0`), `transports` (`text[]`), `name` (1–64), `rp_id` (the RP ID at registration), `created_at`. At most 10 rows per user. The public key is not a secret. The credential id is an identifier; routes do not log it. No attestation statement. |
 | `auth_passkey_challenges` | `id`, `user_id` (null on a passwordless start), `kind` (`register`, `authenticate`, or `step_up`), `state` (jsonb, the server-side ceremony; the client only receives `id`), `expires_at` (5 minutes), `consumed_at`. No `ON CONFLICT DO NOTHING`. The hourly sweep deletes every row with `expires_at` in the past, consumed or not, 8 batches of 5000. The index `auth_passkey_challenges_expires` is on `expires_at`. An existing partial index (`pg_index.indpred` still set) is dropped, then the plain index is created. |
 
@@ -341,7 +341,7 @@ revoked session or a disabled user is 401 `NOT_LOGGED_IN`.
   verified (a tie goes to the first by name). Without one it is `null` and `emailVerified` is
   `false`.
 - `totpEnabled` is `true` only for an `active` factor. A pending enrollment does not count.
-- `providers` are the linked OAuth providers (`github`, `google`), sorted, each one once. Their
+- `providers` are the linked OAuth providers (`claude`, `github`, `google`), sorted, each one once. Their
   account ids are not returned.
 
 There is no display name, because the engine stores none. There are no hashes, secrets or
@@ -836,7 +836,7 @@ same `sendEmail` callback as the password routes, with these `template` values:
 | `password_changed` | password change, or recovery complete |
 | `totp_enabled`, `totp_disabled` | TOTP enroll complete, TOTP remove |
 | `passkey_added`, `passkey_removed` | passkey register complete, passkey remove |
-| `google_linked`, `github_linked` | an OAuth sign-in that links the provider to an existing account |
+| `google_linked`, `github_linked`, `claude_linked` | an OAuth sign-in that links the provider to an existing account |
 | `new_device` | a sign-in from a new device, with any method |
 
 The arguments are `{ email, template }`, and `new_device` adds `device`, the
@@ -893,11 +893,12 @@ internalAction("email:sendAuthEmail", {
 Until it does, `new_device` is skipped with that log line and the sign-in goes ahead. The other
 templates are not affected.
 
-## OAuth (Google and GitHub)
+## OAuth (Google, GitHub and Claude)
 
-`POST /auth/oauth/google/start`, `POST /auth/oauth/google/callback`,
-`POST /auth/oauth/github/start`, and `POST /auth/oauth/github/callback`. A request that
-carries `Origin` uses the same rule as the password routes. `OPTIONS` is the same preflight.
+`POST /auth/oauth/{google,github,claude}/start` and
+`POST /auth/oauth/{google,github,claude}/callback`. How to set up Claude, and what Anthropic asks
+of the app, is in [sign-in-with-claude.md](sign-in-with-claude.md). A request that carries `Origin`
+uses the same rule as the password routes. `OPTIONS` is the same preflight.
 
 The route runs only when native auth is on (application id and signing key) and
 `native.methods` includes that provider. Otherwise the body is `native auth is off` or
@@ -926,11 +927,17 @@ deleted before the hash compare and the body is `request expired`, even when the
 is also wrong. A match deletes the row and commits before any provider HTTP, so the code
 cannot be replayed. A provider failure does not put the row back.
 
-The code is exchanged with `grant_type=authorization_code`, the redirect URI, the client
-id, the client secret, and the verifier. Redirects are not followed. Google's `id_token` is
-verified locally (issuer `https://accounts.google.com`, audience the client id, 60 s
-leeway, `nonce` equal to the value the browser sent). `email_verified` counts only as JSON
-boolean `true`. GitHub has no id token: the nonce is the browser value checked against the
+The Claude callback also requires `iss`, the value of that name in the redirect (RFC 9207). It must
+be `https://identity.anthropic.com/users`. When it is absent or different the body is
+`invalid issuer` (400), and the code is not sent to the provider. The check runs after the row
+is deleted, so the sign-in has to start again. Google and GitHub ignore the field.
+
+The code is exchanged with `grant_type=authorization_code`, the redirect URI, the client id,
+the client secret, and the verifier. Redirects are not followed. Google's `id_token` is
+verified locally (issuer `https://accounts.google.com`, audience the client id, 60 s leeway,
+`nonce` equal to the value the browser sent). Claude's is verified the same way, with issuer
+`https://identity.anthropic.com/users` and ES256 or RS256 only. `email_verified` counts only as
+JSON boolean `true`. GitHub has no id token: the nonce is the browser value checked against the
 stored hash. The GitHub account id is the numeric user id as a string. If a primary email
 exists, its `verified` flag decides, including when that primary is unverified and another
 address is verified. Provider access tokens are not written to `auth_accounts`, to
@@ -945,13 +952,22 @@ account is linked to that `userId`, `createUser` does not run, and the user gets
 `createUser` runs in the same transaction as the verified email, the account, and the
 session, with `{ email }` only. A throw leaves no `_auth` residue and no app user row. The
 request row is already gone. `factor_add` is written only when an `auth_accounts` row is
-inserted (`meta` is `{ "provider": "google" }` or `{ "provider": "github" }`).
+inserted (`meta` is `{ "provider": "google" }`, or the same with `github` or `claude`).
 `sign_in_success` uses an empty `meta`. A disabled user is 401 `NOT_LOGGED_IN` before any
 new link, and does not get a session. An email the provider does not mark verified is 400
 `email not verified`: no lookup that would link, no user, no session. A unique violation
 on `auth_verified_emails` is 409 `this email is already registered`. A unique violation on
 `auth_accounts` is 409 `this account is already linked`. Neither insert uses
 `ON CONFLICT DO NOTHING`.
+
+Claude has one exception to `email not verified`. Its `email_verified` depends on how the person
+signed in to Claude that day, so a user would lose access without having changed anything. When the
+email is not verified and `auth_accounts` already has that Claude account, the user signs in by the
+account alone: the email is not looked up, linked, or stored, and the access token omits `email`.
+The disabled check, TOTP, the audit rows, and the `oauth` rate limit apply as in any other sign-in.
+When the account is not linked, the answer is `email not verified`. A Claude address that changes
+under Unicode lowercasing beyond A–Z counts as unverified, because it could match the address of
+someone else. Google and GitHub reject every unverified email, linked or not.
 
 Rate limit scope `oauth_start` is the IP on start. The attempt stays when the row is
 inserted, so every start counts. Start does not take an account subject. Scope `oauth` is
@@ -974,7 +990,7 @@ not spend the code. There is no GET that consumes a challenge.
 The route runs only when native auth is on and `native.methods` includes `magic` or `otp`
 for that path. Otherwise the body is `native auth is off` or `method unavailable` (400).
 Password routes still require `password`. `magic` and `otp` are stored the same way as
-`password`, `google`, and `github`: the string is kept, and each route checks its own name.
+`password`, `google`, `github`, and `claude`: the string is kept, and each route checks its own name.
 `createUser` is not called. Start of an address that is already verified does not need it.
 Start needs `sendEmail` as an `internalAction`. A missing callback is `sendEmail is required`.
 The wrong kind is `sendEmail must be an internalAction`. Those checks run before

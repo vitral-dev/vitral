@@ -120,8 +120,8 @@ start need `sendEmail` as an `internalAction` and do not call `createUser`. Secu
 `sendEmail` too, but a change or a sign-in goes ahead without one, and `new_device` needs a
 `device` argument
 ([auth area](operations/auth-area.md#security-notices)). `native.methods`
-stores `password`, `google`, `github`, `magic`, `otp`, `totp`, and `passkey` the same way: the string
-is kept and each route checks its own name. Password routes need `password`. Email routes
+stores `password`, `google`, `github`, `claude`, `magic`, `otp`, `totp`, and `passkey` the same way: the
+string is kept and each route checks its own name. Password routes need `password`. Email routes
 need `magic` or `otp`. Enroll, removal, and backup regeneration need `totp`. Passkey
 register, list, rename, remove, and passwordless authenticate need `passkey`. Optional
 `native.rpID` is a WebAuthn RP ID: a hostname, with no scheme, port, or path. The JSON
@@ -133,7 +133,7 @@ already has an active TOTP factor must still verify it on sign-in if `totp` is l
 removed from the list. See
 [docs/operations/auth-area.md](operations/auth-area.md).
 
-### OAuth (Google and GitHub)
+### OAuth (Google, GitHub and Claude)
 
 Client id, client secret, and redirect URI are environment variables. They are not fields
 of `auth.config.json`. `deny_unknown_fields` still applies there. The values are read once
@@ -161,11 +161,17 @@ still starts. The route then answers `oauth is not configured`.
 | `VITRAL_OAUTH_GITHUB_TOKEN_URL` | `https://github.com/login/oauth/access_token` | Optional override. |
 | `VITRAL_OAUTH_GITHUB_USER_URL` | `https://api.github.com/user` | Optional override. |
 | `VITRAL_OAUTH_GITHUB_EMAILS_URL` | `https://api.github.com/user/emails` | Optional override. |
+| `VITRAL_OAUTH_CLAUDE_CLIENT_ID` | unset | Claude client id. Required together with the secret and the redirect URI. Setup is in [sign-in-with-claude.md](operations/sign-in-with-claude.md). |
+| `VITRAL_OAUTH_CLAUDE_CLIENT_SECRET` | unset | Claude client secret. Not stored in the repo and not written to logs. |
+| `VITRAL_OAUTH_CLAUDE_REDIRECT_URI` | unset | Redirect URI sent on the authorize URL and on the token request. |
+| `VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL` | `https://auth.claude.com/oauth/authorize` | Optional override. |
+| `VITRAL_OAUTH_CLAUDE_TOKEN_URL` | `https://auth.claude.com/v1/oauth/token` | Optional override. |
+| `VITRAL_OAUTH_CLAUDE_JWKS_URL` | `https://identity.anthropic.com/users/jwks.json` | Optional override. The `id_token` is verified locally against this set. The issuer is fixed: `https://identity.anthropic.com/users`. |
 | `VITRAL_BOT_PROTECTION_SECRET` | unset | Secret of the bot verifier (Turnstile or the one in `verifyUrl`). Read only when `auth.config.json` has `native.botProtection`; then, without it, sign-up and recovery are rejected ([auth-area.md](operations/auth-area.md#bot-protection)). Not written to logs. |
 
 A credential is 1–512 bytes with no whitespace and no controls. A URL is at most 2048
-bytes, `https`, or `http` only to loopback, with no userinfo and no fragment. Google's
-scope is `openid email profile`. GitHub's scope is `read:user user:email`. The routes and
+bytes, `https`, or `http` only to loopback, with no userinfo and no fragment. The scope of
+Google and of Claude is `openid email profile`. GitHub's scope is `read:user user:email`. The routes and
 the link rules are in [docs/operations/auth-area.md](operations/auth-area.md).
 
 ### Files in a bucket (R2)

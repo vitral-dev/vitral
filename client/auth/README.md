@@ -297,7 +297,8 @@ another user or another session is rejected with `session_inactive` and changes 
 `auth.acceptStepUpResponse(body)` does the same for an answer you requested yourself.
 
 Sign-up, recovery and email sign-in return `{ id, browserSecret }`; OAuth start returns `{ state,
-nonce, codeVerifier }` with the URL. The package does not persist them: keep them in the app (never
+nonce, codeVerifier }` with the URL. The callback of Claude also needs `iss`, from the redirect
+([Sign in with Claude](../../docs/operations/sign-in-with-claude.md)). The package does not persist them: keep them in the app (never
 in a URL). `@vitral-dev/auth-ui` (`ui/auth-ui/`) does that for its forms.
 
 ## React
