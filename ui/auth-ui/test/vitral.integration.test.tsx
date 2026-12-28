@@ -10,7 +10,7 @@ import { SignInFlow, SignOutButton, SignUpFlow } from "../src/react";
 import { createVitralAuth, type VitralAuthClient } from "../src/vitral/auth-client";
 import { nativeFetch } from "./happy-dom";
 import { cleanup, fireEvent, formOf, renderWith, screen, spy, submit, type, until, within } from "./dom";
-import { totpNow } from "./totp";
+import { totpNow } from "../../../client/auth/test/totp";
 
 const PASSWORD = "test-secure-password-c3";
 

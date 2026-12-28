@@ -246,9 +246,25 @@ the cookie (see [Races](#races)).
 | `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
 | `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
 | `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
+| `GET /auth/account` | bearer | `{ userId, email, emailVerified, hasPassword, totpEnabled, passkeyCount, providers }` |
 | `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt, lastSeenAt, device, current }] }` |
 | `POST /auth/sessions/revoke` | bearer + `{ sessionId }` | `{ ok }`; another user's id is 404 |
 | `POST /auth/sessions/revoke-others` | bearer | `{ ok, revoked }`; closes the user's other sessions, this one stays |
+| `POST /auth/totp/enroll` | bearer (recent) + `{}` | `{ secret, otpauthUri }` |
+| `POST /auth/totp/enroll/complete` | bearer (recent) + `{ code }` | `{ backupCodes }` |
+| `POST /auth/totp/verify` | bearer + `{ code }` or `{ backupCode }` | `{ accessToken }`; step-up of this session |
+| `POST /auth/totp/backup/regenerate` | bearer + `{ code }` | `{ backupCodes }` |
+| `POST /auth/totp/remove` | bearer + `{ code }` or `{ backupCode }` | `{ ok }` |
+| `POST /auth/passkey/register/start` | bearer (recent) + `{}` | `{ id, publicKey }` |
+| `POST /auth/passkey/register/complete` | bearer (recent) + `{ id, credential, name? }` | `{ id, name }` |
+| `POST /auth/passkey/authenticate/start` | bearer + `{ stepUp: true }` | `{ id, publicKey }` |
+| `POST /auth/passkey/authenticate/complete` | bearer + `{ id, credential }` | `{ accessToken }`; step-up of this session |
+| `POST /auth/passkey/list` | bearer + `{}` | `{ passkeys: [{ id, name, transports, createdAt, credentialId }] }` |
+| `POST /auth/passkey/rename` | bearer + `{ id, name }` | `{ id, name }` |
+| `POST /auth/passkey/remove` | bearer (recent) + `{ id }` | `{ ok }` |
+
+"Recent" is a sign-in or a step-up from the last 10 minutes. Otherwise the answer is 401
+`reauthentication required` (`reauth_required`).
 
 Requests go with `content-type: application/json`, `credentials: "omit"` (`"same-origin"` in proxy
 mode), `cache: "no-store"`, `redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the
@@ -339,16 +355,28 @@ cap of 100 per user. An MFA challenge writes nothing.
   expired`), `method_unavailable` (`oauth is not configured`, `passkey is not configured`),
   `factor_active`, `reauth_required`, `too_many_passkeys`, and `bad_request` (`invalid data`).
 
-## Not in the client yet
+## Account, TOTP and passkeys
 
-TOTP enroll, backup-code regeneration, removal and step-up, and passkeys have no wrappers. They use
-`auth.request(...)` (with `{ bearer: true }` where the route needs it) plus
-`auth.acceptSignInResponse(...)` for a route that signs in. In proxy mode they go through the proxy
-the same way.
+`auth.getAccount()`, `auth.totp.*` and `auth.passkeys.*` are the same in both modes. The client checks the
+shape of each answer (`internal` when it does not match) and never stores the TOTP secret, the backup codes
+or a credential. It does not run the WebAuthn ceremony: `publicKey` is handed over as the engine sent it.
 
-TOTP enroll and enroll complete, like passkey register and remove, need a sign-in from the last 10
-minutes. An older session gets `reauth_required`: ask the user to sign in again, or to step up with
-a passkey, and repeat the request.
+A step-up (`totp.stepUp`, `passkeys.stepUpComplete`) returns only `{ accessToken }`: a token of the same
+session with `amr` and `auth_time`. `acceptSignInResponse` does not take it, because it opens sessions.
+`acceptStepUpResponse` does, under the refresh lock:
+
+1. It reads the stored record again. No record (a sign-out while the request was in flight) is `not_logged_in`.
+2. The token's `sub`, `sid` and `iss` must be the record's. Otherwise it is `session_inactive` and nothing
+   is written, so a step-up cannot switch the user or the session.
+3. It replaces the access token and its expiry, keeps the refresh token, and tells the other tabs. A
+   `refreshToken` in the answer is ignored.
+
+In proxy mode the proxy has already swapped the access cookie for the same session, and the browser's
+in-memory token is the same one. In direct mode the other tabs read the new token from storage. A refresh
+does not carry `amr` or `auth_time`, so the proof lasts until the next one, about 4 minutes at most.
+
+Not in the client: signing in with a passkey and no password. Use `auth.request(...)` with
+`auth.acceptSignInResponse(...)`. It goes through the proxy the same way.
 
 ## UI forms (`@vitral-dev/auth-ui`)
 

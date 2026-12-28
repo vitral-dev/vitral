@@ -1,4 +1,4 @@
-// RFC 6238 (SHA-1, 6 digits, 30 s) for the real-engine test. Not a test file.
+// RFC 6238 (SHA-1, 6 digits, 30 s) for the real-engine tests. Not a test file.
 
 function base32Decode(text: string): Uint8Array {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";

@@ -413,6 +413,10 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
       return (JSON.parse(atob(accessToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))) as { sid: string }).sid;
     },
     accountOf,
+    /** The access token a step-up of that session would return, without going through the network. */
+    stepUpToken(sid: string, amr: string): string {
+      return access(sessions.get(sid)!.userId, sid, { amr: [amr], auth_time: Math.floor(o.now() / 1000) });
+    },
     setOffline(value: boolean) {
       offline = value;
     },

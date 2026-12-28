@@ -8,6 +8,7 @@ import { parseRecord, type TokenStorage } from "./storage";
 import { cookieJar } from "./test/cookies";
 import { channelHub, fakeLockManager, until } from "./test/fakes";
 import { psql, startServer, type TestServer } from "./test/server";
+import { totpNow } from "./test/totp";
 
 const APP = "https://app.test";
 const BASE = "/api/vitral-auth";
@@ -235,6 +236,35 @@ test("3b. the engine sees the browser behind the proxy; closing the other sessio
   expect(b.jar.get(ACCESS)).toBeDefined();
   expect(a.getState().status).toBe("signedIn");
   await expect(other.listSessions()).rejects.toMatchObject({ code: "not_logged_in" });
+}, 30_000);
+
+test("3c. account summary and TOTP through the proxy: an old session steps up and only the access cookie changes", async () => {
+  const b = shared.b!;
+  const a = shared.a!;
+  const summary = { userId: shared.userId, email, emailVerified: true, hasPassword: true, passkeyCount: 0, providers: [] };
+  expect(await a.getAccount()).toEqual({ ...summary, totpEnabled: false });
+
+  await psql(engine!.dbUrl, ["-qc", `UPDATE auth_sessions SET created_at = now() - interval '1 hour' WHERE id = '${shared.sid}'`]);
+  await expect(a.totp.enroll()).rejects.toMatchObject({ code: "reauth_required" });
+  // Nothing to step up with yet: enroll while the session is recent.
+  await psql(engine!.dbUrl, ["-qc", `UPDATE auth_sessions SET created_at = now() WHERE id = '${shared.sid}'`]);
+  const { secret, otpauthUri } = await a.totp.enroll();
+  expect(otpauthUri.startsWith("otpauth://totp/")).toBe(true);
+  const { backupCodes } = await a.totp.completeEnrollment({ code: await totpNow(secret) });
+  expect(backupCodes.length).toBeGreaterThan(2);
+  expect(await a.getAccount()).toEqual({ ...summary, totpEnabled: true });
+
+  await psql(engine!.dbUrl, ["-qc", `UPDATE auth_sessions SET created_at = now() - interval '1 hour' WHERE id = '${shared.sid}'`]);
+  await expect(a.totp.enroll()).rejects.toMatchObject({ code: "reauth_required" });
+  const refresh = b.jar.get(REFRESH);
+  await a.totp.stepUp({ backupCode: backupCodes[0] });
+  expect(a.getState()).toMatchObject({ status: "signedIn", sessionId: shared.sid, amr: ["totp"] });
+  expect(b.jar.get(REFRESH)).toBe(refresh);
+  expect(b.jar.get(ACCESS)).toBe((await a.fetchAccessToken())!);
+  // Past the 10-minute check now: the answer is about the factor.
+  await expect(a.totp.enroll()).rejects.toMatchObject({ code: "factor_active" });
+  await a.totp.remove({ backupCode: backupCodes[1] });
+  expect((await a.getAccount()).totpEnabled).toBe(false);
 }, 30_000);
 
 test("4. five raw refreshes at once with the same cookie (no lock): all 200 with the same successor", async () => {

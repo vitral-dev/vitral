@@ -225,13 +225,14 @@ the access token **without verifying it**. They are UI hints. Authorization stay
 
 Wrapped routes: password sign-up, verify, sign-in, recovery start and complete, password change,
 MFA verify (login mode), sign-out, list and revoke sessions (one, or all the others), magic link and email OTP
-(`auth.email.start` / `complete`), and OAuth (`auth.oauth.start` / `callback`). Everything else (TOTP
-enroll and step-up, passkeys) goes through the seam:
+(`auth.email.start` / `complete`), OAuth (`auth.oauth.start` / `callback`), the account summary, and the TOTP
+and passkey management of a signed-in user (see [Account and security](#account-and-security)). Signing in
+with a passkey, without a password, is not wrapped. It goes through the seam:
 
 ```ts
-// TOTP enroll needs a sign-in from the last 10 minutes; otherwise it throws `reauth_required`.
-const body = await auth.request("POST", "/auth/totp/enroll", {}, { bearer: true });
-await auth.acceptSignInResponse(body); // for a route that signs in: tokens → signed in; { mfaRequired } → the challenge
+const { id, publicKey } = await auth.request("POST", "/auth/passkey/authenticate/start", {});
+const body = await auth.request("POST", "/auth/passkey/authenticate/complete", { id, credential });
+await auth.acceptSignInResponse(body); // tokens → signed in; { mfaRequired } → the challenge
 ```
 
 If the engine has [bot protection](../../docs/operations/auth-area.md#bot-protection) on, sign-up and
@@ -255,6 +256,45 @@ const { revoked } = await auth.revokeOtherSessions(); // this session stays; the
 
 The engine can also email the user about a sign-in from a new device: see
 [security notices](../../docs/operations/auth-area.md#security-notices).
+
+### Account and security
+
+The same in proxy and direct mode. Every call needs a signed-in user:
+
+```ts
+const account = await auth.getAccount();
+// { userId, email, emailVerified, hasPassword, totpEnabled, passkeyCount, providers }
+
+const { secret, otpauthUri } = await auth.totp.enroll();       // show it once, as text or as a QR code
+const { backupCodes } = await auth.totp.completeEnrollment({ code });
+await auth.totp.regenerateBackupCodes({ code });               // the old codes stop working
+await auth.totp.remove({ code });                              // or { backupCode }
+
+const { id, publicKey } = await auth.passkeys.registerStart();
+await auth.passkeys.registerComplete({ id, credential, name: "Laptop" });
+await auth.passkeys.list();                                    // and rename({ id, name }), remove({ id })
+```
+
+`publicKey` is the engine's JSON, with its binary fields in base64url, and `credential` goes back in the
+same form. The client does not call `navigator.credentials`: `@vitral-dev/auth-ui` does, or use
+`PublicKeyCredential.parseCreationOptionsFromJSON` and `credential.toJSON()` where the browser has them.
+
+`totp.enroll`, `totp.completeEnrollment`, `passkeys.registerStart`, `passkeys.registerComplete` and
+`passkeys.remove` need a sign-in from the last 10 minutes. Otherwise they throw `reauth_required`. A user
+who has a factor can step up instead of signing in again. Then repeat the call:
+
+```ts
+await auth.totp.stepUp({ code });                              // or { backupCode }
+
+const step = await auth.passkeys.stepUpStart();
+await auth.passkeys.stepUpComplete({ id: step.id, credential });
+```
+
+A step-up answers with a new access token for the session that is already open. The client replaces its
+access token, keeps the refresh token (or the cookie), and updates `amr` and `authTime`, so the next call
+uses it. The next refresh drops both, so step up right before the call that needs it. A token of
+another user or another session is rejected with `session_inactive` and changes nothing.
+`auth.acceptStepUpResponse(body)` does the same for an answer you requested yourself.
 
 Sign-up, recovery and email sign-in return `{ id, browserSecret }`; OAuth start returns `{ state,
 nonce, codeVerifier }` with the URL. The package does not persist them: keep them in the app (never
@@ -338,6 +378,8 @@ Failures are `VitralAuthError` with `code`, `status`, `retryAfterSeconds` (429) 
 | `origin_not_allowed` | `origin not allowed` |
 | `native_off` / `method_unavailable` | `native auth is off` / `method unavailable` |
 | `misconfigured` | `createUser is required`, `sendEmail is required`, `… must be an internal…`, `sendEmail does not accept the arguments` |
+| `factor_active` / `too_many_passkeys` | `a factor is already active` / `too many passkeys` |
+| `reauth_required` | `reauthentication required` |
 | `bot_check_required` / `bot_check_failed` / `bot_check_unavailable` | `bot check required` / `bot check failed` / `bot check unavailable` |
 | `bad_request` | `invalid json`, `the body exceeds the limit` |
 | `internal` | `internal error`, any 5xx, an unreadable success body |
@@ -354,7 +396,8 @@ Failures are `VitralAuthError` with `code`, `status`, `retryAfterSeconds` (429) 
   (the cookie may exist) and retries with backoff after a transient failure. `signOut()` with no
   bearer still posts `/auth/sign-out` so the proxy can clear the cookie. Locks and sync are
   unchanged.
-- `request()` and `acceptSignInResponse()` for the routes not wrapped here (TOTP enroll and step-up, passkeys).
+- `request()` for the routes not wrapped here (signing in with a passkey), with `acceptSignInResponse()` for an
+  answer that signs in and `acceptStepUpResponse()` for one that renews the proof of the open session.
 - Every browser global (`navigator.locks`, `localStorage`, `BroadcastChannel`, `fetch`, timers,
   `Date.now`) is read once in the defaults and can be injected (`storage`, `locks`, `lock`, `sync`,
   `fetch`, `transport`, `env`).
