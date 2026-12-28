@@ -5,7 +5,7 @@ import { LoadState, Section, formatDate, useAccount, useResource, useScreenTitle
 import { readField, useActionKit, type ActionKit, type FieldName } from "./kit";
 import { NewPasswordField, SubmitButton, Title } from "./password";
 
-const PROVIDER_NAMES: Readonly<Record<string, string>> = Object.freeze({ google: "Google", github: "GitHub" });
+const PROVIDER_NAMES: Readonly<Record<string, string>> = Object.freeze({ google: "Google", github: "GitHub", claude: "Claude" });
 
 function Row(p: { kit: ActionKit; term: string; children: ReactNode }) {
   return (

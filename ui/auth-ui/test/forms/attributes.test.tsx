@@ -1,10 +1,11 @@
 // Labels, autocomplete, inputMode, pattern and minLength of every form.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   EmailSignInForm,
   OAuthButtons,
   PasswordResetForm,
   PasswordResetRequestForm,
+  SignInFlow,
   SignInForm,
   SignUpForm,
   TwoFactorForm,
@@ -122,4 +123,48 @@ test("OAuth buttons: providers prop narrows capabilities", () => {
   cleanup();
   renderWith(client, <OAuthButtons />);
   expect(within(formOf("oauth")).getAllByRole("button").map((b) => b.textContent)).toEqual(["Continue with GitHub"]);
+});
+
+describe("the Claude button", () => {
+  const { client } = stubClient({ caps: { oauth: ["google", "claude"] } });
+  const claude = () => screen.getByRole("button", { name: "Continue with Claude" });
+
+  test("is Anthropic's markup: the class, the hidden logo and an approved phrase, also in Spanish", () => {
+    for (const locale of ["en", "es"]) {
+      renderWith(client, <OAuthButtons />, { locale });
+      const button = claude();
+      expect(button.tagName).toBe("BUTTON");
+      expect(button.getAttribute("type")).toBe("button");
+      expect(button.className).toBe("claude-button");
+      const logo = button.querySelector("svg")!;
+      expect(logo.getAttribute("aria-hidden")).toBe("true");
+      expect(logo.getAttribute("viewBox")).toBe("0 0 24 24");
+      expect(logo.querySelector("path")!.getAttribute("fill")).toBe("#D97757");
+      cleanup();
+    }
+  });
+
+  test("is light unless the provider or the prop says dark", () => {
+    renderWith(client, <OAuthButtons />, { claudeButtonTheme: "dark" });
+    expect(claude().className).toBe("claude-button claude-button-dark");
+    cleanup();
+    renderWith(client, <OAuthButtons claudeButtonTheme="light" />, { claudeButtonTheme: "dark" });
+    expect(claude().className).toBe("claude-button");
+    cleanup();
+    renderWith(client, <SignInFlow onSignedIn={noop} />, { claudeButtonTheme: "dark" });
+    expect(claude().className).toBe("claude-button claude-button-dark");
+  });
+
+  test("the app's Button slot, classNames and part selectors do not reach it", () => {
+    renderWith(client, <OAuthButtons />, {
+      components: { Button: ({ variant: _variant, ...rest }) => <button data-app-button {...rest} /> },
+      classNames: { button: "app", "oauth.button": "app-oauth" },
+    });
+    const google = screen.getByRole("button", { name: "Continue with Google" });
+    expect(google.hasAttribute("data-app-button")).toBe(true);
+    expect(google.className).toBe("app app-oauth");
+    expect(claude().hasAttribute("data-app-button")).toBe(false);
+    expect(claude().className).toBe("claude-button");
+    expect(claude().getAttribute("data-vitral-auth-part")).toBe("oauth.claude");
+  });
 });

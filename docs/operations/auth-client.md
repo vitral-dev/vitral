@@ -59,7 +59,7 @@ added or excluded.
 |---|---|
 | `refresh` | `POST /auth/token/refresh` |
 | `signout` | `POST /auth/sign-out` |
-| `plain` | `GET /auth/account`, `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
+| `plain` | `GET /auth/account`, `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github,claude}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
 | not forwarded | `GET /auth/.well-known/jwks.json` (`getSession` reads it from the engine), the `GET`s of the email routes |
 
 An unknown path, `//`, `.`/`..` segments, or an encoded `/` or `\` is 404 `route not found`. A
@@ -242,8 +242,8 @@ the cookie (see [Races](#races)).
 | `POST /auth/totp/verify` | `{ id, mfaToken, code }` or `{ …, backupCode }` | tokens |
 | `POST /auth/email/{magic,otp}` | `{ email }` | `{ id, browserSecret }` (and `message`), known address or not |
 | `POST /auth/email/{magic,otp}/complete` | `{ id, browserSecret, code }` | tokens or the MFA challenge |
-| `POST /auth/oauth/{google,github}/start` | `{}` | `{ authorizationUrl, state, nonce, codeVerifier }` |
-| `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
+| `POST /auth/oauth/{google,github,claude}/start` | `{}` | `{ authorizationUrl, state, nonce, codeVerifier }` |
+| `POST /auth/oauth/{google,github,claude}/callback` | `{ code, state, codeVerifier, nonce }`, and `iss` for Claude | tokens or the MFA challenge |
 | `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
 | `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
 | `GET /auth/account` | bearer | `{ userId, email, emailVerified, hasPassword, totpEnabled, passkeyCount, providers }` |
@@ -340,9 +340,11 @@ cap of 100 per user. An MFA challenge writes nothing.
 - `auth.email.start({ email, kind: "magic" | "otp" })` returns `{ id, browserSecret }`, whether or
   not the address exists. `auth.email.complete({ id, browserSecret, code, kind })` returns
   `signedIn` (tokens accepted under the lock, like a password sign-in) or `mfaRequired`.
-- `auth.oauth.start({ provider: "google" | "github" })` returns `{ authorizationUrl, state, nonce,
-  codeVerifier }`. `auth.oauth.callback({ provider, code, state, codeVerifier, nonce })` returns
-  `signedIn` or `mfaRequired`.
+- `auth.oauth.start({ provider: "google" | "github" | "claude" })` returns `{ authorizationUrl, state, nonce,
+  codeVerifier }`. `auth.oauth.callback({ provider, code, state, codeVerifier, nonce, iss? })` returns
+  `signedIn` or `mfaRequired`. `iss` is the parameter of that name in the redirect. Claude needs it, and
+  without it the engine answers `invalid issuer` ([sign-in-with-claude.md](sign-in-with-claude.md)). It is
+  sent only when you pass it.
 - The kind and the provider are part of the path: any other value is a `bad_request` error and
   nothing is sent.
 - The client keeps none of these values. Where the browser holds `browserSecret`, `state`, `nonce`
@@ -351,7 +353,7 @@ cap of 100 per user. An MFA challenge writes nothing.
   other secrets.
 - New error codes for texts that used to be `rejected`: `email_not_verified` (`email no
   verificado`), `account_linked` (`this account is already linked`, `could not link the account`),
-  `oauth_invalid` (`state`, `pkce`, `invalid nonce`), `provider_unavailable`, `expired` (`solicitud
+  `oauth_invalid` (`state`, `pkce`, `invalid nonce`, `invalid issuer`), `provider_unavailable`, `expired` (`solicitud
   expired`), `method_unavailable` (`oauth is not configured`, `passkey is not configured`),
   `factor_active`, `reauth_required`, `too_many_passkeys`, and `bad_request` (`invalid data`).
 

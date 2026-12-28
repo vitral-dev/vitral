@@ -15,6 +15,7 @@ Licensed under MIT. Build and tarball check: `scripts/sdk/`.
 | `@vitral-dev/auth-ui/better-auth` | `createBetterAuthAdapter`. Structural: it does not import `better-auth`. |
 | `@vitral-dev/auth-ui/orgs` | Org provider, hooks, forms and member management over `@vitral-dev/orgs` (`client/orgs`) (`"use client"`). |
 | `@vitral-dev/auth-ui/messages/{en,es}.json` | The catalogs. |
+| `@vitral-dev/auth-ui/styles/claude-button.css` | The look of the Claude button. Only for apps that offer Claude ([Styling](#styling)). |
 
 No runtime dependencies. Peers: `react` and `react-dom` ^19.2; `@vitral-dev/auth` (for `./vitral`)
 and `@vitral-dev/orgs` (for `./orgs`) are optional peers, so a Better Auth app installs neither.
@@ -67,8 +68,8 @@ value. To show it, pass `renderError`.
 | `EmailSignInForm` | `kind: "magic" \| "otp"`, `onSignedIn`, `onMfaRequired` |
 | `MagicLinkCallback` | `params` (the app parses `?id&code`), `onSignedIn`, `onMfaRequired` |
 | `TwoFactorForm` | `challenge`, `onSignedIn`, `defaultMethod?` |
-| `OAuthButtons` | `providers?`, `onRedirect?` (default `location.assign`) |
-| `OAuthCallback` | `provider`, `params` (the redirect URI query), `onSignedIn`, `onMfaRequired` |
+| `OAuthButtons` | `providers?`, `onRedirect?` (default `location.assign`), `claudeButtonTheme?` (`light` or `dark`) |
+| `OAuthCallback` | `provider`, `params` (the whole redirect URI query), `onSignedIn`, `onMfaRequired` |
 | `SignOutButton` | `onSignedOut` (always called: the local session is gone either way) |
 | `SignInFlow` / `SignUpFlow` | `onSignedIn`, `show?` — sign-in → 2FA, sign-up → verify → 2FA, in place |
 
@@ -143,7 +144,7 @@ key the provider on the user, so that nothing of one user is on screen for the n
 
 ## Styling
 
-No CSS and no Tailwind. Two hooks:
+No CSS and no Tailwind, with [one exception](#the-claude-button). Two hooks:
 
 - **Slots**: `<AuthUIProvider components={{ Button, Input }}>`. Slots are `Form`, `Button`, `Input`,
   `Select` (only the org forms use it), `Field`, `Alert`, `Notice`, `Divider`; the default is
@@ -157,11 +158,31 @@ No CSS and no Tailwind. Two hooks:
   hold a `form`. Their names: `account`, `change-password` (a form itself), `sessions`, `totp`,
   `passkeys`, `step-up` (a form itself), `orgs-members`, `orgs-invitations`, `orgs-leave`.
 
+### The Claude button
+
+Anthropic fixes how its button looks: only the size and the light or dark version may change. So
+`OAuthButtons` draws it as a component of its own. It does not use the `Button` slot, `classNames` do
+not reach it, and its part is `oauth.claude`, not `oauth.button`. Its CSS is Anthropic's, in a file
+that you load if you offer Claude:
+
+```ts
+import "@vitral-dev/auth-ui/styles/claude-button.css";
+```
+
+- `<AuthUIProvider claudeButtonTheme="dark">`, or the prop on `OAuthButtons`, gives the dark button.
+  The default is `light`: pass the theme of your page.
+- To resize it, set only `font-size` on `.claude-button`.
+- A rule of yours for every `button` can still change it. Make it skip `.claude-button`.
+
 ## i18n
 
 `<AuthUIProvider locale="es-MX" messages={{ es: { signIn: { title: "Entrar" } } }}>`. Lookup:
 overrides for the exact locale, overrides for its language, the bundled catalog for the language,
 bundled `en`, then the key. Overrides merge key by key. Interpolation is `{name}`, no ICU.
+
+`oauth.claude` is "Continue with Claude" in both catalogs: Anthropic approves a list of phrases, and
+it has no translations. An override must be one of
+[them](../../docs/operations/sign-in-with-claude.md#4-the-button).
 
 ## Vitral
 
@@ -195,8 +216,10 @@ refresh token is then in `localStorage`, where an XSS can read it
   `browserSecret` in `localStorage` (1 hour, deleted on success); another browser gets
   `wrong_browser`.
 - **OAuth**: set the provider's redirect URI (`VITRAL_OAUTH_*_REDIRECT_URI`) to an app page that
-  renders `<OAuthCallback provider params={{ code, state }}>` (or `{ error }`). `state`, `nonce` and
-  `codeVerifier` stay in `sessionStorage` for 10 minutes and are read once.
+  renders `<OAuthCallback provider params={…}>`. Pass the whole query of the redirect as `params`: it has
+  `code` and `state`, or `error`, and Claude also needs its `iss`. `state`, `nonce` and `codeVerifier`
+  stay in `sessionStorage` for 10 minutes and are read once. Claude has a
+  [setup page](../../docs/operations/sign-in-with-claude.md).
 - **MFA**: the challenge (`id`, `mfaToken`, 5 minutes in the engine) lives in React memory only.
   Use `SignInFlow`/`SignUpFlow`, which swap to `TwoFactorForm` in place. An app that routes to its
   own two-factor page must keep the challenge in its own state: it survives a client-side
@@ -222,6 +245,8 @@ const client = createBetterAuthAdapter(authClient, {
 - Verification, magic links, password reset and the OAuth callback are links handled by the Better
   Auth server (`emailVerification: "link"`, `magicLink: "server"`, `oauthCallback: "server"`).
   Email OTP uses `emailOtp.sendVerificationOtp` and `signIn.emailOtp`.
+- `claude` in `providers` needs a Claude provider with the id `claude` on your Better Auth server. This
+  package does not configure one.
 - `requestPasswordReset` is used when present, else the older `forgetPassword`.
 - Error codes are a table (`BETTER_AUTH_ERRORS`); an unknown code is `unknown` with the code as
   `detail`. `RATE_LIMITED` reads `error.retryAfter`.

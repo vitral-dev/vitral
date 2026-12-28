@@ -36,8 +36,8 @@ Nothing runs without a credential. There are two kinds:
   (`--tenant T`); then `ctx.auth.requireMember` only lets it through for that tenant.
 - **User JWTs**, configured in `auth.config.json` next to the scenes. Without that file there is no
   user auth, only server keys. They come from an OIDC provider (`providers`, below), or from the
-  engine's built-in auth (`native`): email and password, Google and GitHub, magic link and email
-  OTP, TOTP with backup codes, and passkeys, with sessions and refresh tokens. The built-in auth
+  engine's built-in auth (`native`): email and password, Google, GitHub and Claude, magic link and
+  email OTP, TOTP with backup codes, and passkeys, with sessions and refresh tokens. The built-in auth
   is described in [operations/auth-area.md](operations/auth-area.md). Its client is `@vitral-dev/auth`:
   an app with a server should use its HttpOnly cookie proxy, so the refresh token never reaches
   JavaScript ([client/auth/README.md](../client/auth/README.md)).

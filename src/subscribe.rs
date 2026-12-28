@@ -163,7 +163,7 @@ pub struct Engine {
     auth: AuthConfig,
     /// Trusted proxies read at startup. Each `TestServer` sees the environment from its own boot.
     auth_proxy: crate::auth_limits::TrustedProxy,
-    /// Client id, secret and redirect for Google and GitHub. Read at startup.
+    /// Client id, secret and redirect for Google, GitHub and Claude. Read at startup.
     oauth: crate::auth_oauth::Settings,
     pool: PgPool,
     /// Separate pool for the fanout (see `limits::fanout_limits`).
@@ -425,7 +425,7 @@ impl Engine {
         let deploys = crate::deploy::Tracker::new(source, &units, applied_at, boot_error);
         let auth_proxy = crate::auth_limits::TrustedProxy::from_env();
         let oauth = crate::auth_oauth::Settings::from_env();
-        oauth.note_closed(auth.has_method("google"), auth.has_method("github"));
+        oauth.note_closed(auth.has_method("google"), auth.has_method("github"), auth.has_method("claude"));
         let engine = Arc::new(Self {
             auth,
             auth_proxy,

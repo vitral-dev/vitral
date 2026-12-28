@@ -13,7 +13,7 @@ publish a private package).
 | `@vitral-dev/client` | `client/` | `.`, `./react`, `./http` |
 | `@vitral-dev/orgs` | `client/orgs/` | `.`, `./component` (the orgs component, installed through `vitral.config.ts`) |
 | `@vitral-dev/auth` | `client/auth/` | `.`, `./react`, `./server` |
-| `@vitral-dev/auth-ui` | `ui/auth-ui/` | `./core`, `./react`, `./vitral`, `./better-auth`, `./orgs`, `./messages/*` |
+| `@vitral-dev/auth-ui` | `ui/auth-ui/` | `./core`, `./react`, `./vitral`, `./better-auth`, `./orgs`, `./messages/*`, `./styles/*` |
 | `@vitral-dev/cli` | `cli/` | the `vitral` bin (`dev`, `deploy`, `codegen`; see [cli/README.md](../../cli/README.md)) |
 | `@vitral-dev/members` | `components/members/` | `./component` (installed through `vitral.config.ts`) |
 

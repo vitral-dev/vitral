@@ -30,6 +30,8 @@ export const PROXY_ROUTES: ReadonlyMap<string, ProxyRoute> = new Map<string, Pro
   ["/auth/oauth/google/callback", post()],
   ["/auth/oauth/github/start", post()],
   ["/auth/oauth/github/callback", post()],
+  ["/auth/oauth/claude/start", post()],
+  ["/auth/oauth/claude/callback", post()],
   ["/auth/email/magic", post()],
   ["/auth/email/magic/complete", post()],
   ["/auth/email/otp", post()],

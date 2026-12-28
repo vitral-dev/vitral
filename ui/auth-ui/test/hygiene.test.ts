@@ -119,7 +119,15 @@ test("package.json: private 0.0.0 MIT, no dependencies, optional sibling peers, 
     const found = [".ts", ".tsx"].some((ext) => existsSync(source + ext));
     if (!found) throw new Error(`${key}: no source for ${target.default}`);
   }
-  expect(pkg.files).toEqual(["dist", "messages", "LICENSE", "README.md"]);
+  expect(pkg.files).toEqual(["dist", "messages", "styles", "LICENSE", "README.md"]);
+});
+
+test("the Claude stylesheet has the classes and the colors of the button, and loads nothing", () => {
+  const css = readFileSync(join(root, "styles/claude-button.css"), "utf8");
+  for (const part of [".claude-button {", ".claude-button-dark {", "#D97757", "#87867F", "#73726C"]) expect(css).toContain(part);
+  expect(css).not.toMatch(/@import|url\(|!important/);
+  // The components never import it: the app does, once.
+  for (const file of files) expect(importsOf(readFileSync(file, "utf8")).filter((spec) => spec.endsWith(".css"))).toEqual([]);
 });
 
 test("no source logs anything", () => {

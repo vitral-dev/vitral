@@ -27,7 +27,7 @@ export type { CredentialsLike } from "./webauthn";
  * Same names as `native.methods` in `auth.config.json`. `passkey` only matters to the account adapter:
  * there is no form that signs in with a passkey.
  */
-export type VitralMethod = "password" | "magic" | "otp" | "google" | "github" | "totp" | "passkey";
+export type VitralMethod = "password" | "magic" | "otp" | "google" | "github" | "claude" | "totp" | "passkey";
 
 export interface VitralAdapterOptions {
   /** `createVitralProxyAuth(...)` (recommended: apps with a server) or `createVitralAuth(...)` (static SPAs). */
@@ -205,8 +205,10 @@ export function createVitralAdapter(o: VitralAdapterOptions): AuthClient {
         const code = typeof params.code === "string" ? params.code : "";
         if (!entry || code === "") return fail("oauth_failed", { detail: "unknown state" });
         if (entry.provider !== i.provider) return fail("oauth_failed", { detail: "provider mismatch" });
+        // Claude's redirect names its issuer and the engine requires it. The others get the body they always got.
+        const iss = i.provider === "claude" && typeof params.iss === "string" ? { iss: params.iss } : {};
         return ok(
-          outcome(await auth.oauth.callback({ provider: i.provider, code, state, codeVerifier: entry.codeVerifier, nonce: entry.nonce })),
+          outcome(await auth.oauth.callback({ provider: i.provider, code, state, codeVerifier: entry.codeVerifier, nonce: entry.nonce, ...iss })),
         );
       }),
 

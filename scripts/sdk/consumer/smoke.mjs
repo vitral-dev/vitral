@@ -1,6 +1,7 @@
 // Runtime smoke of the installed tarballs under plain Node ESM (not bundler): every entry loads and
 // exports what it should. scripts/sdk/pack.sh copies this file outside the repo.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 const expect = {
   "@vitral-dev/client": ["VitralClient", "VitralMutationError", "makeApi"],
@@ -29,6 +30,9 @@ assert.equal(uiOrgs.ORGS_ERROR_CODES, orgs.ORGS_ERROR_CODES);
 
 const en = await import("@vitral-dev/auth-ui/messages/en.json", { with: { type: "json" } });
 assert.equal(typeof en.default, "object");
+
+const css = readFileSync(new URL(import.meta.resolve("@vitral-dev/auth-ui/styles/claude-button.css")), "utf8");
+assert.match(css, /\.claude-button \{/);
 
 const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.version}`;
 console.log(`smoke: ${Object.keys(expect).length} entries load under ${runtime}`);

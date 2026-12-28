@@ -157,6 +157,40 @@ test("oauth.callback: path and body; with tokens it ends up signedIn", async () 
   expect(posted.map((m) => m.kind)).toEqual(["signedIn"]);
 });
 
+test("oauth with claude: iss goes in the body only when given", async () => {
+  const s = setup({});
+  const body = s.tokens("s-cl");
+  s.auth.dispose();
+  const start = { authorizationUrl: "https://auth.claude.com/oauth/authorize?x=1", state: "st", nonce: "no", codeVerifier: "ver" };
+  const { auth, sent } = setup({
+    "/auth/oauth/claude/start": { status: 200, body: start },
+    "/auth/oauth/claude/callback": { status: 200, body },
+    "/auth/oauth/google/callback": { status: 200, body },
+  });
+  expect(await auth.oauth.start({ provider: "claude" })).toEqual(start);
+  const fields = { code: "c", state: "st", codeVerifier: "ver", nonce: "no" };
+  const iss = "https://identity.anthropic.com/users";
+  expect((await auth.oauth.callback({ provider: "claude", ...fields, iss })).status).toBe("signedIn");
+  await auth.oauth.callback({ provider: "google", ...fields });
+  await auth.oauth.callback({ provider: "google", ...fields, iss: undefined });
+  const calls = sent.filter((r) => r.path.startsWith("/auth/oauth/"));
+  expect(calls.map((r) => [r.path, r.body])).toEqual([
+    ["/auth/oauth/claude/start", {}],
+    ["/auth/oauth/claude/callback", { ...fields, iss }],
+    ["/auth/oauth/google/callback", fields],
+    ["/auth/oauth/google/callback", fields],
+  ]);
+  for (const r of calls.slice(2)) expect(Object.keys(r.body as object)).not.toContain("iss");
+});
+
+test("oauth.callback: a wrong issuer is oauth_invalid", async () => {
+  const { auth } = setup({ "/auth/oauth/claude/callback": { status: 400, body: { error: "invalid issuer" } } });
+  const err = (await auth.oauth
+    .callback({ provider: "claude", code: "c", state: "s", codeVerifier: "v", nonce: "n" })
+    .catch((e: unknown) => e)) as VitralAuthError;
+  expect(err.code).toBe("oauth_invalid");
+});
+
 test("a kind or provider outside the list never reaches the network", async () => {
   const { auth, sent } = setup({});
   const bad1 = await auth.email.start({ email: "a@x.test", kind: "../password/sign-in" as "magic" }).catch((e: unknown) => e);

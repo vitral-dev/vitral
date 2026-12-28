@@ -69,6 +69,7 @@
   "oauth": {
     "google": "Continuar con Google",
     "github": "Continuar con GitHub",
+    "claude": "Continue with Claude",
     "completing": "Terminando el inicio de sesión…"
   },
   "signOut": {

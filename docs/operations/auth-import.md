@@ -79,7 +79,7 @@ and nothing is processed. Every other line is one record:
 | `userId` | Required string. 1–256 characters, no whitespace or control characters. Stored as given. This is the id the app already uses. |
 | `verifiedEmails` | Optional array of 0–5 strings. Each is trimmed and lowercased with the sign-up rule (3–254 bytes, one `@`, a dot in the domain). Only verified addresses belong here: sign-in looks users up by verified email. |
 | `password` | Optional object `{format, hash}`. `format` is `phc` or `better-auth-scrypt`. |
-| `accounts` | Optional array of 0–4 `{provider, providerAccountId}`. `provider` is `google` or `github`. `providerAccountId` is 1–256 characters, no whitespace or control characters. Google is the `sub`. GitHub is the numeric `id` in decimal digits. No provider tokens. |
+| `accounts` | Optional array of 0–4 `{provider, providerAccountId}`. `provider` is `google`, `github` or `claude`. `providerAccountId` is 1–256 characters, no whitespace or control characters. Google is the `sub`. GitHub is the numeric `id` in decimal digits. Claude is the `sub`, and it is valid only if the engine uses the same OAuth app that issued it: each Claude app gets a different `sub` for the same person. No provider tokens. |
 | `totp` | Optional object. `secretBase32` is RFC 4648 base32 of the HMAC key bytes (the value an authenticator app holds), case-insensitive, trailing `=` allowed, decoding to 10–64 bytes. `digits`, `period`, and `algorithm` are optional; when present they must be `6`, `30`, and `"SHA1"`. |
 | `disabled` | Optional boolean. `true` stores `disabled_at = now()`. |
 
@@ -189,7 +189,8 @@ tables do not change.
 - `totals.records` counts record lines (not the header, not blank lines).
 - `factors` counts the `created` records (in a dry-run, the ones that would be created):
   with a password, with a scrypt password, with at least one verified email, with a Google
-  account, with a GitHub account, with TOTP, and disabled.
+  account, with a GitHub account, with a Claude account, with TOTP, and disabled. `claude` appears
+  only when it is not 0.
 - `problems` lists every `conflict` and `invalid`, at most 1000 entries
   (`problemsTruncated: true` past that; the totals still count all). `line` is the 1-based
   line number in the file (the header is line 1).
@@ -210,7 +211,7 @@ Reason codes (stable, snake_case):
 | `bad_email` | invalid | `verifiedEmails` not an array of at most 5 valid addresses |
 | `bad_hash` | invalid | `password` malformed, unknown `format`, or a hash with the wrong shape |
 | `hash_over_cap` | invalid | A PHC with parameters over the verify caps (memory, work, version) |
-| `bad_provider` | invalid | `accounts` not an array of at most 4 objects, or a provider other than `google` / `github` |
+| `bad_provider` | invalid | `accounts` not an array of at most 4 objects, or a provider other than `google` / `github` / `claude` |
 | `bad_account_id` | invalid | `providerAccountId` missing or invalid; a GitHub id that is not decimal digits |
 | `totp_params` | invalid | `digits`, `period`, or `algorithm` other than 6, 30, `SHA1`; `totp` not an object |
 | `bad_totp_secret` | invalid | `secretBase32` missing, not base32, or not 10–64 bytes |
@@ -246,6 +247,7 @@ the app pins.
 | `user.email` when `user.emailVerified` is true | `verifiedEmails: [email]` |
 | `account` with `providerId: "credential"`: `account.password` (`salt:key`) | `password: {format: "better-auth-scrypt", hash}` |
 | `account` with `providerId: "google"` / `"github"`: `account.accountId` | `accounts: [{provider, providerAccountId}]` |
+| `account` of a Claude provider you configured, under the id you gave it: `account.accountId` | `accounts: [{provider: "claude", providerAccountId}]`, only if the engine keeps that OAuth app |
 | `twoFactor.secret` (plugin enabled for the user) | Decrypt it with `BETTER_AUTH_SECRET`, then base32 of its UTF-8 bytes → `totp.secretBase32` |
 | `user.banned` | `disabled` |
 

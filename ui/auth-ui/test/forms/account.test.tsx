@@ -12,7 +12,7 @@ const mount = (ui: React.ReactElement, o: Parameters<typeof renderWith>[2] = {})
 const status = async (text: string) => until(() => screen.queryAllByRole("status").some((n) => n.textContent === text), text);
 
 test("profile: id, email with its state, password and providers; no inputs", async () => {
-  const s = stubAccount({ account: { providers: ["google", "github", "acme"] } });
+  const s = stubAccount({ account: { providers: ["google", "github", "claude", "acme"] } });
   mount(<AccountProfile client={s.client} />);
   expect(screen.getByRole("status").textContent).toBe("Loading…");
   await screen.findByText("user-1");
@@ -22,7 +22,7 @@ test("profile: id, email with its state, password and providers; no inputs", asy
   const text = region.textContent!;
   expect(text).toContain("ana@example.test (verified)");
   expect(text).toContain("PasswordSet");
-  expect(text).toContain("Google, GitHub, acme");
+  expect(text).toContain("Google, GitHub, Claude, acme");
   expect(region.querySelectorAll("input, button")).toHaveLength(0);
 });
 

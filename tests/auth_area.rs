@@ -1034,6 +1034,95 @@ async fn uniqueness_checks_and_apply_schema_twice() {
     server.shutdown().await;
 }
 
+/// The checks that list the OAuth providers, with the definition from before Claude.
+const PROVIDER_CHECKS: [(&str, &str, &str); 3] = [
+    ("auth_accounts", "auth_accounts_provider_ok", "provider in ('google', 'github')"),
+    ("auth_oauth_requests", "auth_oauth_requests_provider_ok", "provider in ('google', 'github')"),
+    (
+        "auth_mfa_challenges",
+        "auth_mfa_challenges_factor_ok",
+        "factor in ('password', 'google', 'github', 'magic', 'otp', 'passkey')",
+    ),
+];
+
+/// `oid` and definition: a check that was dropped and added again has another `oid`.
+async fn provider_checks(pool: &PgPool) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for (table, name, _) in PROVIDER_CHECKS {
+        let row = sqlx::query_as(
+            "SELECT oid::bigint, pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conname = $1 AND conrelid = to_regclass($2)",
+        )
+        .bind(name)
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        out.push(row);
+    }
+    out
+}
+
+async fn apply_from_old_hash(pool: &PgPool) {
+    sqlx::query("UPDATE schema_state SET hash = 'before-claude' WHERE name = 'schema'")
+        .execute(pool)
+        .await
+        .unwrap();
+    vitral::db::apply_schema(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_existing_database_gets_the_claude_provider() {
+    let server = TestServer::start(&dir(), false).await.unwrap();
+    let pool = server.pool();
+    let fresh: Vec<String> = provider_checks(pool).await.into_iter().map(|(_, def)| def).collect();
+    for (table, name, old) in PROVIDER_CHECKS {
+        sqlx::query(&format!("ALTER TABLE {table} DROP CONSTRAINT {name}, ADD CONSTRAINT {name} CHECK ({old})"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO auth_accounts (provider, provider_account_id, user_id) VALUES ('google', 'g-1', 'u'), ('github', '1', 'u')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let rows = [
+        "INSERT INTO auth_accounts (provider, provider_account_id, user_id) VALUES ('claude', 'c-1', 'u')",
+        "INSERT INTO auth_oauth_requests (state_hash, provider, verifier_hash, nonce_hash, expires_at) \
+         VALUES ('s', 'claude', 'v', 'n', now())",
+        "INSERT INTO auth_mfa_challenges (id, user_id, token_hash, factor, expires_at) \
+         VALUES ('m', 'u', repeat('a', 64), 'claude', now())",
+    ];
+    for sql in rows {
+        expect_sqlstate(pool, sql, "23514").await;
+    }
+
+    apply_from_old_hash(pool).await;
+    for sql in rows {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_accounts WHERE provider IN ('google', 'github')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2);
+    expect_sqlstate(
+        pool,
+        "INSERT INTO auth_accounts (provider, provider_account_id, user_id) VALUES ('gitlab', '1', 'u')",
+        "23514",
+    )
+    .await;
+
+    // An upgraded database ends up like a new one, and another pass leaves the checks alone.
+    let upgraded = provider_checks(pool).await;
+    assert_eq!(upgraded.iter().map(|(_, def)| def.clone()).collect::<Vec<_>>(), fresh);
+    apply_from_old_hash(pool).await;
+    assert_eq!(provider_checks(pool).await, upgraded);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn startup_sweep_uses_index_and_timeout_does_not_block() {
     let scene = SceneDir::new(

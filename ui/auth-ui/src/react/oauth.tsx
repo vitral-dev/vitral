@@ -1,5 +1,7 @@
 import type { Provider } from "../core/capabilities";
 import { ok, type MfaChallenge } from "../core/client";
+import { ClaudeButton } from "./claude-button";
+import type { ClaudeButtonTheme } from "./context";
 import { useSubmitOnce } from "./email";
 import { useFormKit, type BaseFormProps } from "./kit";
 
@@ -8,13 +10,18 @@ export interface OAuthButtonsProps extends BaseFormProps {
   providers?: readonly Provider[];
   /** Default `window.location.assign(url)`. */
   onRedirect?: (url: string) => void;
+  /** Default: `claudeButtonTheme` of `<AuthUIProvider>`. */
+  claudeButtonTheme?: ClaudeButtonTheme;
 }
 
 function defaultRedirect(url: string): void {
   (globalThis as { location?: { assign(u: string): void } }).location?.assign(url);
 }
 
-/** One button per provider the backend has. Nothing when there is none. */
+/**
+ * One button per provider the backend has. Nothing when there is none. Claude has its own button,
+ * outside the `Button` slot and `classNames`, because its look is fixed by Anthropic.
+ */
 export function OAuthButtons(p: OAuthButtonsProps) {
   const kit = useFormKit("oauth", p);
   const { Button } = kit.ui.components;
@@ -25,18 +32,29 @@ export function OAuthButtons(p: OAuthButtonsProps) {
   return (
     <div aria-busy={kit.pending} {...kit.part("form", p.className)}>
       {kit.alert}
-      {offered.map((provider) => (
-        <Button
-          key={provider}
-          type="button"
-          variant="secondary"
-          disabled={kit.pending}
-          onClick={() => start(provider)}
-          {...kit.part("button")}
-        >
-          {kit.ui.t(`oauth.${provider}`)}
-        </Button>
-      ))}
+      {offered.map((provider) =>
+        provider === "claude" ? (
+          <ClaudeButton
+            key={provider}
+            theme={p.claudeButtonTheme ?? kit.ui.claudeButtonTheme}
+            disabled={kit.pending}
+            onClick={() => start(provider)}
+          >
+            {kit.ui.t("oauth.claude")}
+          </ClaudeButton>
+        ) : (
+          <Button
+            key={provider}
+            type="button"
+            variant="secondary"
+            disabled={kit.pending}
+            onClick={() => start(provider)}
+            {...kit.part("button")}
+          >
+            {kit.ui.t(`oauth.${provider}`)}
+          </Button>
+        ),
+      )}
     </div>
   );
 }

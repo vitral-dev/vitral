@@ -3,6 +3,8 @@
 // error texts follow `src/auth_*.rs`. Not a test file.
 import { unsignedJwt } from "../../../../client/auth/test/fakes";
 
+/** What the redirect of Claude carries in `iss`. */
+export const CLAUDE_ISSUER = "https://identity.anthropic.com/users";
 export const FAKE_TOTP = "123456";
 export const FAKE_BACKUP_CODES = ["ABCDEFGH23", "JKLMNPQR45"];
 
@@ -157,7 +159,8 @@ export function fakeVitralEngine(o: FakeVitralEngineOptions = {}) {
         return json(200, tokens(user, { amr: [row.first, "totp"], auth_time: Math.floor(Date.now() / 1000) }));
       }
       case "/auth/oauth/google/start":
-      case "/auth/oauth/github/start": {
+      case "/auth/oauth/github/start":
+      case "/auth/oauth/claude/start": {
         const provider = path.split("/")[3];
         const state = next("state_");
         const nonce = next("nonce_");
@@ -166,13 +169,15 @@ export function fakeVitralEngine(o: FakeVitralEngineOptions = {}) {
         return json(200, { authorizationUrl: `https://${provider}.example/authorize?state=${state}`, state, nonce, codeVerifier: verifier });
       }
       case "/auth/oauth/google/callback":
-      case "/auth/oauth/github/callback": {
+      case "/auth/oauth/github/callback":
+      case "/auth/oauth/claude/callback": {
         const provider = path.split("/")[3];
         const row = oauth.get(String(body?.state ?? ""));
         if (!row || row.provider !== provider) return json(400, { error: "invalid state" });
         oauth.delete(String(body?.state));
         if (row.verifier !== body?.codeVerifier) return json(400, { error: "invalid pkce" });
         if (row.nonce !== body?.nonce) return json(400, { error: "invalid nonce" });
+        if (provider === "claude" && body?.iss !== CLAUDE_ISSUER) return json(400, { error: "invalid issuer" });
         const providerEmail = `${String(body?.code ?? "")}@${provider}.example`;
         let user = userByEmail(providerEmail);
         if (!user) {

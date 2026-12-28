@@ -11,7 +11,7 @@ export const STUB_CAPS: AuthCapabilities = Object.freeze({
   magicLink: "app",
   emailOtp: true,
   emailCodeLength: 8,
-  oauth: ["google", "github"],
+  oauth: ["google", "github", "claude"],
   oauthCallback: "app",
   mfa: { totp: true, backupCode: true },
   passwordPolicy: { minLength: 10 },

@@ -246,7 +246,7 @@ for (const h of HARNESSES) {
       const caps = x.client.capabilities;
       const redirect = spy<[string]>();
       renderWith(x.client, <OAuthButtons onRedirect={redirect} />);
-      const names = caps.oauth.map((p) => (p === "google" ? "Continue with Google" : "Continue with GitHub"));
+      const names = caps.oauth.map((p) => ({ google: "Continue with Google", github: "Continue with GitHub", claude: "Continue with Claude" })[p]);
       expect(screen.queryAllByRole("button").map((b) => b.textContent)).toEqual(names);
       cleanup();
       renderWith(x.client, <OAuthButtons providers={["github"]} onRedirect={redirect} />);

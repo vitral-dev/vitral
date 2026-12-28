@@ -64,6 +64,9 @@ export type AuthUIPart = `${FormName}.${PartElement}`;
  */
 export type AuthUIClassNames = Partial<Record<AuthUIPart | PartElement, string>>;
 
+/** The two looks Anthropic allows for the Claude button. */
+export type ClaudeButtonTheme = "light" | "dark";
+
 export type RenderError = (error: AuthError, t: Translate) => ReactNode;
 
 export interface AuthUIContextValue {
@@ -72,6 +75,7 @@ export interface AuthUIContextValue {
   locale: string;
   components: AuthUIComponents;
   classNames: AuthUIClassNames;
+  claudeButtonTheme: ClaudeButtonTheme;
   renderError: RenderError;
 }
 
@@ -83,6 +87,7 @@ const DEFAULT_CONTEXT: AuthUIContextValue = {
   locale: "en",
   components: htmlAuthUI,
   classNames: {},
+  claudeButtonTheme: "light",
   renderError: defaultRenderError,
 };
 
@@ -96,6 +101,8 @@ export interface AuthUIProviderProps {
   messages?: Partial<Record<string, Messages>>;
   components?: Partial<AuthUIComponents>;
   classNames?: AuthUIClassNames;
+  /** The Claude button, light or dark. Pass the theme of the page: nothing is detected. Default `light`. */
+  claudeButtonTheme?: ClaudeButtonTheme;
   /** How an error is shown. The default is the catalog text and never shows `detail`. */
   renderError?: RenderError;
   children?: ReactNode;
@@ -103,7 +110,7 @@ export interface AuthUIProviderProps {
 
 export function AuthUIProvider(p: AuthUIProviderProps) {
   const locale = p.locale ?? "en";
-  const { client, messages, components, classNames, renderError } = p;
+  const { client, messages, components, classNames, claudeButtonTheme, renderError } = p;
   const value = useMemo<AuthUIContextValue>(
     () => ({
       client,
@@ -111,9 +118,10 @@ export function AuthUIProvider(p: AuthUIProviderProps) {
       locale,
       components: components ? { ...htmlAuthUI, ...components } : htmlAuthUI,
       classNames: classNames ?? {},
+      claudeButtonTheme: claudeButtonTheme ?? "light",
       renderError: renderError ?? defaultRenderError,
     }),
-    [client, locale, messages, components, classNames, renderError],
+    [client, locale, messages, components, classNames, claudeButtonTheme, renderError],
   );
   return <AuthUIContext.Provider value={value}>{p.children}</AuthUIContext.Provider>;
 }
