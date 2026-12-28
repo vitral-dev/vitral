@@ -503,7 +503,7 @@ create table if not exists auth_users (
 );
 alter table auth_users add column if not exists imported_at timestamptz;
 
--- An account from a provider (Google or GitHub) linked to an app user_id.
+-- An account from a provider (Google, GitHub or Claude) linked to an app user_id.
 -- There are no access-token or refresh-token columns: the exchange is not stored.
 create table if not exists auth_accounts (
   provider text not null,
@@ -511,7 +511,7 @@ create table if not exists auth_accounts (
   user_id text not null,
   created_at timestamptz not null default now(),
   primary key (provider, provider_account_id),
-  constraint auth_accounts_provider_ok check (provider in ('google', 'github')),
+  constraint auth_accounts_provider_ok check (provider in ('google', 'github', 'claude')),
   constraint auth_accounts_account_nonempty check (length(provider_account_id) > 0),
   constraint auth_accounts_user_nonempty check (length(user_id) > 0)
 );
@@ -527,7 +527,7 @@ create table if not exists auth_oauth_requests (
   nonce_hash text not null,
   created_at timestamptz not null default now(),
   expires_at timestamptz not null,
-  constraint auth_oauth_requests_provider_ok check (provider in ('google', 'github'))
+  constraint auth_oauth_requests_provider_ok check (provider in ('google', 'github', 'claude'))
 );
 create index if not exists auth_oauth_requests_expires on auth_oauth_requests (expires_at);
 
@@ -571,7 +571,7 @@ create table if not exists auth_mfa_challenges (
   created_at timestamptz not null default now(),
   expires_at timestamptz not null,
   consumed_at timestamptz,
-  constraint auth_mfa_challenges_factor_ok check (factor in ('password', 'google', 'github', 'magic', 'otp', 'passkey')),
+  constraint auth_mfa_challenges_factor_ok check (factor in ('password', 'google', 'github', 'claude', 'magic', 'otp', 'passkey')),
   constraint auth_mfa_challenges_hash_len check (length(token_hash) = 64),
   constraint auth_mfa_challenges_user_nonempty check (length(user_id) > 0)
 );
@@ -762,13 +762,14 @@ begin
       add constraint auth_issuer_nonempty
       check (length(issuer) > 0);
   end if;
-  -- Passkeys may be the first factor of the MFA challenge. DROP requires ACCESS
-  -- EXCLUSIVE only when the old definition is still in place.
+  -- Passkeys and Claude may be the first factor of the MFA challenge. DROP requires ACCESS
+  -- EXCLUSIVE only when the old definition is still in place. A definition from before
+  -- passkeys does not name `claude` either, so one condition covers both.
   if exists (
     select 1 from pg_constraint
     where conname = 'auth_mfa_challenges_factor_ok'
       and conrelid = 'auth_mfa_challenges'::regclass
-      and pg_get_constraintdef(oid) not like '%passkey%'
+      and pg_get_constraintdef(oid) not like '%claude%'
   ) then
     alter table auth_mfa_challenges drop constraint auth_mfa_challenges_factor_ok;
   end if;
@@ -779,7 +780,42 @@ begin
   ) then
     alter table auth_mfa_challenges
       add constraint auth_mfa_challenges_factor_ok
-      check (factor in ('password', 'google', 'github', 'magic', 'otp', 'passkey'));
+      check (factor in ('password', 'google', 'github', 'claude', 'magic', 'otp', 'passkey'));
+  end if;
+  -- Claude is added to the OAuth providers. Same pattern.
+  if exists (
+    select 1 from pg_constraint
+    where conname = 'auth_accounts_provider_ok'
+      and conrelid = 'auth_accounts'::regclass
+      and pg_get_constraintdef(oid) not like '%claude%'
+  ) then
+    alter table auth_accounts drop constraint auth_accounts_provider_ok;
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'auth_accounts_provider_ok'
+      and conrelid = 'auth_accounts'::regclass
+  ) then
+    alter table auth_accounts
+      add constraint auth_accounts_provider_ok
+      check (provider in ('google', 'github', 'claude'));
+  end if;
+  if exists (
+    select 1 from pg_constraint
+    where conname = 'auth_oauth_requests_provider_ok'
+      and conrelid = 'auth_oauth_requests'::regclass
+      and pg_get_constraintdef(oid) not like '%claude%'
+  ) then
+    alter table auth_oauth_requests drop constraint auth_oauth_requests_provider_ok;
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'auth_oauth_requests_provider_ok'
+      and conrelid = 'auth_oauth_requests'::regclass
+  ) then
+    alter table auth_oauth_requests
+      add constraint auth_oauth_requests_provider_ok
+      check (provider in ('google', 'github', 'claude'));
   end if;
   -- The `auth:admin` scope is added. Same pattern: DROP requires ACCESS EXCLUSIVE
   -- only when the old definition is still in place.
