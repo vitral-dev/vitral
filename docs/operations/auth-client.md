@@ -59,7 +59,7 @@ added or excluded.
 |---|---|
 | `refresh` | `POST /auth/token/refresh` |
 | `signout` | `POST /auth/sign-out` |
-| `plain` | `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
+| `plain` | `GET /auth/sessions`; `POST` `/auth/sessions/revoke`, `/auth/sessions/revoke-others`, `/auth/password/*` (6), `/auth/oauth/{google,github}/{start,callback}`, `/auth/email/{magic,otp}[/complete]`, `/auth/totp/*` (5), `/auth/passkey/*` (7) |
 | not forwarded | `GET /auth/.well-known/jwks.json` (`getSession` reads it from the engine), the `GET`s of the email routes |
 
 An unknown path, `//`, `.`/`..` segments, or an encoded `/` or `\` is 404 `route not found`. A
@@ -85,8 +85,16 @@ same `Origin` and `Sec-Fetch-Site` rules when those headers are present. A cross
 a bearer without a preflight, and the proxy never answers one.
 
 The upstream request is built from scratch: `accept`, `content-type` on `POST`, `authorization` only
-when it is a well-formed bearer, and the client IP header. The browser's `Cookie`, `Origin`,
-`Referer`, `User-Agent`, `X-Forwarded-*` and every other header are not forwarded. Fetch uses
+when it is a well-formed bearer, the client IP header, and `user-agent`. The browser's `Cookie`,
+`Origin`, `Referer`, `X-Forwarded-*` and every other header are not forwarded.
+
+The browser's `User-Agent` goes to the engine so a session gets the device of the browser and not
+of the Next server. Only printable ASCII is kept, and at most 512 characters. Without one, the
+engine sees the default value of the server's `fetch`, and the summary is `Unknown`. The engine stores a summary such as
+`Chrome on macOS`, never the header
+([auth area](auth-area.md#device-and-last-use)).
+
+Fetch uses
 `redirect: "manual"` (a 3xx is an error) and `cache: "no-store"`. Timeouts: 8 s, and 2500 ms for the
 refresh, so the proxy answers 502 before the browser's 3 s timeout.
 
@@ -182,7 +190,7 @@ IP bucket (sign-in is 30 per hour per IP). `clientIp(req)` is required (or `"non
 forwarded only when it is an IPv4 dotted quad or an IPv6 literal, as exactly one line of
 `x-vitral-client-ip` (`clientIpHeader`); the inbound header of that name is never copied.
 `clientIpHeader` cannot be a header the proxy already sends or `fetch` controls (`authorization`,
-`content-type`, `content-length`, `accept`, `host`, `cookie`, `origin`, the hop-by-hop ones):
+`content-type`, `content-length`, `accept`, `host`, `cookie`, `origin`, `user-agent`, the hop-by-hop ones):
 construction throws.
 
 `clientIp` must read a header that your hosting platform sets and overwrites on every request (for
@@ -238,8 +246,9 @@ the cookie (see [Races](#races)).
 | `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
 | `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
 | `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
-| `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt }] }` |
+| `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt, lastSeenAt, device, current }] }` |
 | `POST /auth/sessions/revoke` | bearer + `{ sessionId }` | `{ ok }`; another user's id is 404 |
+| `POST /auth/sessions/revoke-others` | bearer | `{ ok, revoked }`; closes the user's other sessions, this one stays |
 
 Requests go with `content-type: application/json`, `credentials: "omit"` (`"same-origin"` in proxy
 mode), `cache: "no-store"`, `redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the

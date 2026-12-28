@@ -907,6 +907,11 @@ async fn uniqueness_checks_and_apply_schema_twice() {
         .execute(pool)
         .await
         .unwrap();
+    // Dropping a column drops the index that names it.
+    sqlx::query("ALTER TABLE auth_sessions DROP COLUMN device, DROP COLUMN last_seen_at")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("DROP INDEX IF EXISTS auth_challenges_code").execute(pool).await.unwrap();
     sqlx::query("CREATE UNIQUE INDEX auth_challenges_code ON auth_challenges (email_code_hash)")
         .execute(pool)
@@ -954,6 +959,16 @@ async fn uniqueness_checks_and_apply_schema_twice() {
     .await
     .unwrap();
     assert_eq!(cols, 1);
+    // A session from before the columns stays, with both of them null.
+    let blank: bool = sqlx::query_scalar(
+        "SELECT device IS NULL AND last_seen_at IS NULL FROM auth_sessions WHERE id = 'dup-s'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(blank);
+    let sweep = index_def(pool, "auth_sessions_device_expires").await;
+    assert!(sweep.contains("(expires_at) WHERE (last_seen_at IS NOT NULL)"), "{sweep}");
     let state_names = check_names(pool, "auth_refresh_tokens").await;
     assert!(
         state_names.iter().any(|name| name == "auth_refresh_tokens_state_ok"),

@@ -8,7 +8,7 @@ use vitral::harness::TestServer;
 
 use crate::support::{
     EnvGuard, GithubMock, PASSWORD, Scene, client, config, count, env_lock, github_sign_in,
-    http_base, notices, now_step, seed_password_user, sign_in, start_native,
+    http_base, notices, now_step, seed_password_user, sign_in, sign_in_from, start_native,
 };
 
 const EMAIL: &str = "ana@x.test";
@@ -197,6 +197,8 @@ async fn changes_go_ahead_without_notices(server: &TestServer, case: &str) {
     seed_password_user(server, "ana", EMAIL).await;
     let access = access_of(&base, PASSWORD).await;
     let other = access_of(&base, PASSWORD).await;
+    let elsewhere = sign_in_from(&base, EMAIL, "Mozilla/5.0 (X11; Linux x86_64) Firefox/132.0").await;
+    assert_eq!(elsewhere.status, 200, "{case}: a new device could not sign in");
 
     change_password(&base, &access, PASSWORD, NEXT_PASSWORD).await;
     assert!(

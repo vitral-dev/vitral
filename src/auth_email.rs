@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::auth_audit::{self, Event};
+use crate::auth_device::Device;
 use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
 use crate::auth_session;
@@ -198,7 +199,7 @@ async fn complete(kind: &str, engine: Arc<Engine>, peer: SocketAddr, request: Re
         Ok(spent) => spent,
         Err(response) => return finish(origin.as_deref(), *response),
     };
-    match complete_tx(&engine, kind, &id, &secret_hash, &code_hash).await {
+    match complete_tx(&engine, kind, &id, &secret_hash, &code_hash, Device::from_headers(&headers)).await {
         Ok(body) => {
             give_back(&engine, &spent).await;
             finish(origin.as_deref(), json_ok(body))
@@ -247,6 +248,7 @@ async fn complete_tx(
     id: &str,
     secret_hash: &str,
     code_hash: &str,
+    device: Device,
 ) -> Result<Value, Box<Response>> {
     let mut tx = engine.pool().begin().await.map_err(db_response)?;
     let row = match lock_challenge(&mut tx, id, secret_hash).await {
@@ -290,11 +292,11 @@ async fn complete_tx(
     mark_consumed(&mut tx, id).await?;
     let mut profile = Map::new();
     profile.insert("email".into(), Value::String(row.email));
-    let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, kind, &profile)
+    let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, kind, &profile, device)
         .await
         .map_err(gate_response)?;
     tx.commit().await.map_err(db_response)?;
-    Ok(crate::auth_totp::ready_body(&ready))
+    Ok(crate::auth_totp::committed_body(ready))
 }
 
 /// `email`, `template`, `code`, and `id`. Never `browserSecret`: whoever opens the

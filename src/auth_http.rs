@@ -104,15 +104,19 @@ pub async fn list_sessions(State(engine): State<Arc<Engine>>, request: Request) 
     let Some(user_id) = subject(&identity) else {
         return finish(origin.as_deref(), json_ok(json!({"sessions": []})));
     };
+    let current = identity.sid.as_deref();
     match engine.list_user_sessions(user_id).await {
         Ok(rows) => {
             let sessions: Vec<Value> = rows
                 .into_iter()
                 .map(|row| {
                     json!({
+                        "current": current == Some(row.id.as_str()),
                         "id": row.id,
                         "createdAt": row.created_at.to_rfc3339(),
                         "expiresAt": row.expires_at.to_rfc3339(),
+                        "lastSeenAt": row.last_seen_at.to_rfc3339(),
+                        "device": row.device,
                     })
                 })
                 .collect();
@@ -147,6 +151,31 @@ pub async fn revoke_session(State(engine): State<Arc<Engine>>, request: Request)
     };
     match engine.revoke_user_session(user_id, sid).await {
         Ok(()) => finish(origin.as_deref(), json_ok(json!({"ok": true}))),
+        Err(err) => finish(origin.as_deref(), session_error(err)),
+    }
+}
+
+/// Closes the caller's other sessions. The one that asks stays open with its tokens.
+pub async fn revoke_other_sessions(State(engine): State<Arc<Engine>>, request: Request) -> Response {
+    let origin = match allowed_origin(&engine, request.headers()) {
+        Ok(origin) => origin,
+        Err(response) => return *response,
+    };
+    let identity = match user_identity(&engine, request.headers()).await {
+        Ok(identity) => identity,
+        Err(response) => return finish(origin.as_deref(), *response),
+    };
+    let (Some(user_id), Some(sid)) = (subject(&identity), identity.sid.as_deref()) else {
+        return finish(
+            origin.as_deref(),
+            error(StatusCode::NOT_FOUND, "session not found"),
+        );
+    };
+    match engine.revoke_other_sessions(user_id, sid).await {
+        Ok(revoked) => finish(
+            origin.as_deref(),
+            json_ok(json!({"ok": true, "revoked": revoked})),
+        ),
         Err(err) => finish(origin.as_deref(), session_error(err)),
     }
 }

@@ -356,22 +356,30 @@ create table if not exists sql_readers (
 -- (an older database already deployed). The `alter` and `do` below close that gap. Checks
 -- are named so they can be extended in v1.1 with a stable `drop/add constraint`.
 
--- Session. `id` is the sid. `revoked_at` null = active. A refresh does not rewrite the row.
+-- Session. `id` is the sid. `revoked_at` null = active.
+-- `device` is a coarse summary (`Chrome on macOS`), never a User-Agent or an address. Null on a
+-- session from before the column. `last_seen_at` moves at most once per 5 minutes and session
+-- (src/auth_session.rs). Revoking clears both, and the hourly sweep clears them once it expires.
 create table if not exists auth_sessions (
   id text primary key,
   user_id text not null,
   created_at timestamptz not null default now(),
   expires_at timestamptz not null,
-  revoked_at timestamptz
+  revoked_at timestamptz,
+  device text,
+  last_seen_at timestamptz
 );
+alter table auth_sessions add column if not exists device text;
+alter table auth_sessions add column if not exists last_seen_at timestamptz;
 create index if not exists auth_sessions_user on auth_sessions (user_id);
 create index if not exists auth_sessions_expires on auth_sessions (expires_at);
+-- The rows the device sweep still has to clear.
+create index if not exists auth_sessions_device_expires on auth_sessions (expires_at) where last_seen_at is not null;
 
 -- Refresh. The plaintext token is not stored: only the SHA-256.
 -- State issued | redeemed | spent | dropped. `redeemed_at` opens the grace window.
 -- `successor_hash` is the same successor during that grace window.
--- `last_used` is the inactivity clock: it is updated when a refresh is presented. That is why
--- the `auth_sessions` row is not rewritten.
+-- `last_used` is the inactivity clock: it is updated when a refresh is presented.
 create table if not exists auth_refresh_tokens (
   token_hash text primary key,
   session_id text not null,

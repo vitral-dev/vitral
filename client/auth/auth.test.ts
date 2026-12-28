@@ -309,6 +309,40 @@ test("sessions: list with current, revoke another, revoking your own is sign-out
   await expect(auth.listSessions()).rejects.toMatchObject({ code: "not_logged_in" });
 });
 
+test("listSessions returns device and lastSeenAt, and fills them in for an engine that does not send them", async () => {
+  for (const oldSessionList of [false, true]) {
+    const setup = track(setupTabs(1, { engine: { latencyMs: 1, oldSessionList } }));
+    const [auth] = setup.tabs;
+    const mine = await setupSignIn(setup);
+    const [row, ...rest] = await auth.listSessions();
+    expect(rest).toEqual([]);
+    expect(row).toEqual({
+      id: mine.sid,
+      createdAt: row.createdAt,
+      expiresAt: row.expiresAt,
+      lastSeenAt: oldSessionList ? row.createdAt : new Date(Date.parse(row.createdAt) + 1000).toISOString(),
+      device: oldSessionList ? "Unknown" : "Chrome on macOS",
+      current: true,
+    });
+  }
+});
+
+test("revokeOtherSessions closes the user's other sessions and keeps this one", async () => {
+  const setup = track(setupTabs(1, { engine: { latencyMs: 1 } }));
+  const [auth] = setup.tabs;
+  const mine = await setupSignIn(setup);
+  const others = [setup.engine.signInBody("ana@x.test"), setup.engine.signInBody("ana@x.test")];
+  const stranger = setup.engine.signInBody("beto@x.test");
+  expect(await auth.revokeOtherSessions()).toEqual({ revoked: 2 });
+  for (const other of others) expect(setup.engine.isRevoked(other.sid)).toBe(true);
+  expect(setup.engine.isRevoked(mine.sid)).toBe(false);
+  expect(setup.engine.isRevoked(stranger.sid)).toBe(false);
+  expect(auth.getState().status).toBe("signedIn");
+  expect(await auth.revokeOtherSessions()).toEqual({ revoked: 0 });
+  await auth.signOut();
+  await expect(auth.revokeOtherSessions()).rejects.toMatchObject({ code: "not_logged_in" });
+});
+
 test("a bearer route that answers NOT_LOGGED_IN checks the session and signs out", async () => {
   const setup = track(setupTabs(1, { engine: { latencyMs: 1 } }));
   const [auth] = setup.tabs;

@@ -28,10 +28,11 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
 use crate::auth_audit::{self, Event};
+use crate::auth_device::Device;
 use crate::auth_http::{account_ok, allowed_origin, error, finish, json_body, json_ok, open_native, require_recent};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
-use crate::auth_notice::{self, Notice};
-use crate::auth_session::{self, SessionErr};
+use crate::auth_notice::{self, Notice, Queued};
+use crate::auth_session::{self, CreatedSession, SessionErr};
 use crate::subscribe::Engine;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -78,12 +79,12 @@ const PROFILE_KEYS: &[&str] = &[
 ];
 
 /// What the first factor can already return. The plaintext token is not logged.
-pub enum SignInReady {
-    Tokens { access_token: String, refresh_token: String },
+pub(crate) enum SignInReady {
+    Tokens { access_token: String, refresh_token: String, notice: Option<Queued> },
     Mfa { id: String, token: String },
 }
 
-pub enum GateErr {
+pub(crate) enum GateErr {
     Session(SessionErr),
     Duplicate,
     Internal,
@@ -112,9 +113,14 @@ fn session_status(err: SessionErr) -> StatusCode {
     }
 }
 
-pub fn ready_body(ready: &SignInReady) -> Value {
+/// The body of the response. Call it once the transaction has committed: it also counts the job of
+/// the `new_device` notice.
+pub(crate) fn committed_body(ready: SignInReady) -> Value {
     match ready {
-        SignInReady::Tokens { access_token, refresh_token } => {
+        SignInReady::Tokens { access_token, refresh_token, notice } => {
+            if let Some(notice) = notice {
+                notice.committed();
+            }
             json!({ "accessToken": access_token, "refreshToken": refresh_token })
         }
         SignInReady::Mfa { id, token } => json!({ "mfaRequired": true, "id": id, "mfaToken": token }),
@@ -123,13 +129,14 @@ pub fn ready_body(ready: &SignInReady) -> Value {
 
 /// A session, or an MFA challenge if the user already has an `active` TOTP. A `pending` one
 /// does not count. First-factor success (the `sign_in_success` audit and the access token) only
-/// happens on the session branch. The caller commits the transaction.
-pub async fn finish_sign_in(
+/// happens on the session branch. The caller commits the transaction, then calls [`committed_body`].
+pub(crate) async fn finish_sign_in(
     engine: &Engine,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: &str,
     factor: &str,
     profile: &Map<String, Value>,
+    device: Device,
 ) -> Result<SignInReady, GateErr> {
     if !first_factor_ok(factor) {
         eprintln!("vitral: auth totp: database error");
@@ -157,22 +164,7 @@ pub async fn finish_sign_in(
         .map_err(db_gate)?;
         return Ok(SignInReady::Mfa { id, token });
     }
-    let created = auth_session::insert_new_session(
-        tx,
-        auth_session::NewSession {
-            user_id: user_id.to_string(),
-            session_id: None,
-            refresh_token: None,
-        },
-    )
-    .await
-    .map_err(GateErr::Session)?;
-    auth_audit::append(&mut **tx, Event::SignInSuccess, Some(user_id), Some(&created.session_id), &json!({}))
-        .await
-        .map_err(|_| {
-            eprintln!("vitral: auth totp: database error");
-            GateErr::Internal
-        })?;
+    let (created, notice) = open_session(engine, tx, user_id, device).await.map_err(GateErr::Session)?;
     let access = engine.issue_access_token(user_id, &created.session_id, profile).await.map_err(|_| {
         eprintln!("vitral: auth totp: could not sign");
         GateErr::Internal
@@ -180,7 +172,40 @@ pub async fn finish_sign_in(
     Ok(SignInReady::Tokens {
         access_token: access,
         refresh_token: created.refresh_token().to_string(),
+        notice,
     })
+}
+
+/// The session of a completed sign-in, whatever its factors: the rows, the `sign_in_success` audit,
+/// and the `new_device` notice when [`CreatedSession::new_device`] says so.
+async fn open_session(
+    engine: &Engine,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    device: Device,
+) -> Result<(CreatedSession, Option<Queued>), SessionErr> {
+    let created = auth_session::insert_new_session(
+        tx,
+        auth_session::NewSession {
+            user_id: user_id.to_string(),
+            session_id: None,
+            refresh_token: None,
+            device,
+        },
+    )
+    .await?;
+    auth_audit::append(&mut **tx, Event::SignInSuccess, Some(user_id), Some(&created.session_id), &json!({}))
+        .await
+        .map_err(|_| {
+            eprintln!("vitral: auth totp: database error");
+            SessionErr::Internal
+        })?;
+    let notice = if created.new_device {
+        Some(auth_notice::queue(engine, tx, user_id, Notice::NewDevice(device)).await)
+    } else {
+        None
+    };
+    Ok((created, notice))
 }
 
 /// Deletes expired `pending` enrollments and expired, unconsumed MFA challenges. The active factor stays.
@@ -294,7 +319,7 @@ pub async fn verify(
                 Ok(spent) => spent,
                 Err(response) => return finish(origin.as_deref(), *response),
             };
-            verify_login(&engine, &id, &token, &proof, spent).await
+            verify_login(&engine, &id, &token, &proof, Device::from_headers(&headers), spent).await
         }
         VerifyMode::StepUp { proof } => {
             let (user, sid) = match native_session(&engine, &headers).await {
@@ -419,8 +444,15 @@ async fn confirm_enroll(engine: &Engine, user: &str, code: &str) -> Result<Value
     Ok(json!({ "backupCodes": codes }))
 }
 
-async fn verify_login(engine: &Engine, id: &str, token: &str, proof: &Proof, spent: Spent) -> Response {
-    match verify_login_tx(engine, id, token, proof).await {
+async fn verify_login(
+    engine: &Engine,
+    id: &str,
+    token: &str,
+    proof: &Proof,
+    device: Device,
+    spent: Spent,
+) -> Response {
+    match verify_login_tx(engine, id, token, proof, device).await {
         Ok(body) => {
             give_back(engine, &spent).await;
             json_ok(body)
@@ -429,7 +461,13 @@ async fn verify_login(engine: &Engine, id: &str, token: &str, proof: &Proof, spe
     }
 }
 
-async fn verify_login_tx(engine: &Engine, id: &str, token: &str, proof: &Proof) -> Result<Value, Box<Response>> {
+async fn verify_login_tx(
+    engine: &Engine,
+    id: &str,
+    token: &str,
+    proof: &Proof,
+    device: Device,
+) -> Result<Value, Box<Response>> {
     let mut tx = engine.pool().begin().await.map_err(db_response)?;
     let Some(challenge) = lock_mfa(&mut tx, id).await? else {
         return Err(fail_login(engine, tx, None).await);
@@ -468,22 +506,10 @@ async fn verify_login_tx(engine: &Engine, id: &str, token: &str, proof: &Proof) 
     if mark_mfa(&mut tx, id).await.map_err(db_response)? != 1 {
         return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE));
     }
-    let created = auth_session::insert_new_session(
-        &mut tx,
-        auth_session::NewSession {
-            user_id: user.clone(),
-            session_id: None,
-            refresh_token: None,
-        },
-    )
-    .await
-    .map_err(|err| {
+    let (created, notice) = open_session(engine, &mut tx, &user, device).await.map_err(|err| {
         let (status, message) = GateErr::Session(err).http();
         bad(status, message)
     })?;
-    auth_audit::append(&mut *tx, Event::SignInSuccess, Some(&user), Some(&created.session_id), &json!({}))
-        .await
-        .map_err(|_| internal())?;
     let profile = profile_from(&challenge.profile.0);
     let factor = challenge.factor.as_str();
     let amr = [factor, AMR_TOTP];
@@ -495,9 +521,13 @@ async fn verify_login_tx(engine: &Engine, id: &str, token: &str, proof: &Proof) 
             eprintln!("vitral: auth totp: could not sign");
             internal()
         })?;
-    let refresh = created.refresh_token().to_string();
+    let ready = SignInReady::Tokens {
+        access_token: access,
+        refresh_token: created.refresh_token().to_string(),
+        notice,
+    };
     tx.commit().await.map_err(db_response)?;
-    Ok(json!({ "accessToken": access, "refreshToken": refresh }))
+    Ok(committed_body(ready))
 }
 
 async fn verify_step(engine: &Engine, user: &str, sid: &str, proof: &Proof, spent: Spent) -> Response {

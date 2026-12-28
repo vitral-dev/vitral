@@ -1874,7 +1874,7 @@ impl Engine {
             return Err(CallFail::NotLoggedIn);
         };
         let user = crate::auth_http::subject(identity).unwrap_or("");
-        match crate::auth_session::session_live(self.pool(), sid, user).await {
+        match crate::auth_session::session_seen(self.pool(), sid, user).await {
             Ok(crate::auth_session::Live::Open) => Ok(()),
             Ok(crate::auth_session::Live::Closed) => Err(CallFail::NotLoggedIn),
             Err(_) => {
@@ -1924,6 +1924,23 @@ impl Engine {
         sid: &str,
     ) -> Result<(), crate::auth_session::SessionErr> {
         crate::auth_session::revoke_owned(self.pool(), &self.kick, user_id, sid).await
+    }
+
+    /// Closes the user's other sessions and keeps `sid`. Returns how many changed. Once it has
+    /// committed it does not fail: if numbering is late, the fan-out catches up.
+    pub async fn revoke_other_sessions(
+        &self,
+        user_id: &str,
+        sid: &str,
+    ) -> Result<usize, crate::auth_session::SessionErr> {
+        use crate::auth_session::SessionErr;
+        let mut tx = self.pool().begin().await.map_err(|_| SessionErr::Internal)?;
+        let commits = crate::auth_session::revoke_others_from(&mut tx, user_id, sid).await?;
+        tx.commit().await.map_err(|_| SessionErr::Internal)?;
+        if self.settle_commits(&commits).await.is_err() {
+            eprintln!("vitral: auth session: the revocation was committed and the fan-out will catch up");
+        }
+        Ok(commits.len())
     }
 
     /// Revokes a session from `/admin/auth/*`. `meta` is the `admin_action` (with the actor).
@@ -2399,6 +2416,9 @@ fn spawn_sweeper(engine: Arc<Engine>) {
                     }
                     if let Err(err) = crate::auth_audit::sweep(&engine.pool).await {
                         eprintln!("sweep of auth audit log: {err}");
+                    }
+                    if let Err(err) = crate::auth_session::sweep(&engine.pool).await {
+                        eprintln!("sweep of session devices: {err}");
                     }
                     if let Err(err) = crate::auth_oauth::sweep(&engine.pool).await {
                         eprintln!("sweep of oauth requests: {err}");

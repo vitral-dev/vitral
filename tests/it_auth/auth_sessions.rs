@@ -528,6 +528,7 @@ async fn repeated_id_or_hash_is_23505() {
             user_id: "ana".into(),
             session_id: Some("sess-dup".into()),
             refresh_token: Some("unique-test-refresh".into()),
+            device: Default::default(),
         },
     )
     .await
@@ -539,6 +540,7 @@ async fn repeated_id_or_hash_is_23505() {
             user_id: "ana".into(),
             session_id: Some("sess-dup".into()),
             refresh_token: None,
+            device: Default::default(),
         },
     )
     .await
@@ -558,6 +560,7 @@ async fn repeated_id_or_hash_is_23505() {
             user_id: "beto".into(),
             session_id: Some("sess-other".into()),
             refresh_token: Some("unique-test-refresh".into()),
+            device: Default::default(),
         },
     )
     .await

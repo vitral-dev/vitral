@@ -73,6 +73,8 @@ export interface FakeEngineOptions {
   issuer?: string;
   /** These emails require MFA at sign-in. */
   mfaEmails?: string[];
+  /** Lists sessions like an engine from before `device`, `lastSeenAt`, and `current`. */
+  oldSessionList?: boolean;
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -239,7 +241,14 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
       if (who instanceof Response) return who;
       const list = [...sessions]
         .filter(([, s]) => s.userId === who.userId && !s.revoked)
-        .map(([id, s]) => ({ id, createdAt: new Date(s.createdAt).toISOString(), expiresAt: new Date(s.createdAt + 30 * 86_400_000).toISOString() }));
+        .map(([id, s]) => ({
+          id,
+          createdAt: new Date(s.createdAt).toISOString(),
+          expiresAt: new Date(s.createdAt + 30 * 86_400_000).toISOString(),
+          ...(o.oldSessionList
+            ? {}
+            : { lastSeenAt: new Date(s.createdAt + 1000).toISOString(), device: "Chrome on macOS", current: id === who.sid }),
+        }));
       return json(200, { sessions: list });
     }
     if (path === "/auth/sessions/revoke" && req.method === "POST") {
@@ -250,6 +259,13 @@ export function fakeAuthEngine(o: FakeEngineOptions) {
       if (!target || target.userId !== who.userId) return json(404, { error: "session not found" });
       revoke(sid);
       return json(200, { ok: true });
+    }
+    if (path === "/auth/sessions/revoke-others" && req.method === "POST") {
+      const who = identity(req);
+      if (who instanceof Response) return who;
+      const others = [...sessions].filter(([id, s]) => id !== who.sid && s.userId === who.userId && !s.revoked);
+      for (const [id] of others) revoke(id);
+      return json(200, { ok: true, revoked: others.length });
     }
     return json(404, { error: "does not exist" });
   }

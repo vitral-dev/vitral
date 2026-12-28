@@ -37,7 +37,15 @@ export function useAuth(): AuthState {
 
 export type AuthActions = Pick<
   AuthClient,
-  "signIn" | "signUp" | "recovery" | "mfa" | "changePassword" | "signOut" | "listSessions" | "revokeSession"
+  | "signIn"
+  | "signUp"
+  | "recovery"
+  | "mfa"
+  | "changePassword"
+  | "signOut"
+  | "listSessions"
+  | "revokeSession"
+  | "revokeOtherSessions"
 >;
 
 /** Actions stay stable as long as the client does not change. */
@@ -53,6 +61,7 @@ export function useAuthActions(): AuthActions {
       signOut: () => auth.signOut(),
       listSessions: () => auth.listSessions(),
       revokeSession: (id) => auth.revokeSession(id),
+      revokeOtherSessions: () => auth.revokeOtherSessions(),
     }),
     [auth],
   );

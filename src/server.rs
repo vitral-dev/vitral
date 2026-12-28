@@ -48,6 +48,10 @@ pub async fn serve(engine: Arc<Engine>, addr: &str) -> Result<Listener, String> 
             post(crate::auth_http::revoke_session).options(crate::auth_http::preflight),
         )
         .route(
+            "/auth/sessions/revoke-others",
+            post(crate::auth_http::revoke_other_sessions).options(crate::auth_http::preflight),
+        )
+        .route(
             "/auth/password/sign-up",
             post(crate::auth_flow::sign_up).options(crate::auth_http::preflight),
         )

@@ -185,6 +185,39 @@ test("3. revoking from another browser: NOT_LOGGED_IN over the socket and all ta
   expect((await other.listSessions()).find((s) => s.current)?.id).toBe(st.sessionId);
 }, 60_000);
 
+test("3b. closing the other sessions: this one stays, the other browser signs out over the socket", async () => {
+  const from = (userAgent: string) =>
+    browser({
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        headers.set("user-agent", userAgent);
+        return fetch(input, { ...init, headers });
+      }) as typeof fetch,
+    }).tab();
+  const laptop = from("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0");
+  const phone = from(
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+  );
+  for (const auth of [laptop, phone]) {
+    expect((await auth.signIn.password({ email, password: PASSWORD })).status).toBe("signedIn");
+  }
+  const client = new VitralClient(wsUrl);
+  disposers.push(phone.attach(client));
+  const who = watchWhoami(client);
+  await until(() => who.seen.length > 0, 10_000, "whoami on the phone");
+
+  const listed = await laptop.listSessions();
+  expect(listed.find((s) => s.current)?.device).toBe("Firefox on Linux");
+  expect(listed.map((s) => s.device)).toContain("Safari on iOS");
+  for (const s of listed) expect(Date.parse(s.lastSeenAt)).toBeGreaterThanOrEqual(Date.parse(s.createdAt));
+
+  expect(await laptop.revokeOtherSessions()).toEqual({ revoked: listed.length - 1 });
+  await until(() => who.errors.includes("NOT_LOGGED_IN"), 10_000, "NOT_LOGGED_IN on the phone's subscription");
+  await until(() => phone.getState().status === "signedOut", 10_000, "the phone without a session");
+  expect(laptop.getState().status).toBe("signedIn");
+  expect((await laptop.listSessions()).map((s) => s.current)).toEqual([true]);
+}, 60_000);
+
 test("4. sign-out in A: B signs out, and neither the stored refresh token nor the access token works anymore", async () => {
   const b = browser();
   const a = b.tab();

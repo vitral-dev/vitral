@@ -1,5 +1,6 @@
 //! Native issuer and ES256 keys. The private key is encrypted with `VITRAL_MASTER_KEY` (AAD = `kid`)
-//! and is never written to the log or the JWKS. Verifying a native token reads `auth_sessions[sid]`.
+//! and is never written to the log or the JWKS. Verifying a native token reads `auth_sessions[sid]`
+//! and moves its `last_seen_at` when it is due (`auth_session::session_seen`).
 
 use std::sync::Mutex;
 
@@ -339,7 +340,7 @@ impl NativeAuth {
             return Err(AuthFail::NotLoggedIn);
         };
         let user = crate::auth_http::subject(&identity).unwrap_or("");
-        match crate::auth_session::session_live(&self.pool, sid, user).await {
+        match crate::auth_session::session_seen(&self.pool, sid, user).await {
             Ok(crate::auth_session::Live::Open) => Ok(identity),
             Ok(crate::auth_session::Live::Closed) => Err(AuthFail::NotLoggedIn),
             Err(_) => {

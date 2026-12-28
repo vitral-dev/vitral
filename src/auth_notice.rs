@@ -1,17 +1,19 @@
-//! Security notices by email: the password changed, a factor was added or removed, or an OAuth
-//! provider was linked to an existing account.
+//! Security notices by email: the password changed, a factor was added or removed, an OAuth
+//! provider was linked to an existing account, or someone signed in from a new device.
 //!
 //! A notice is best effort. It is a `jobs` row for the app's `sendEmail`, inserted in the
 //! transaction of the change it reports, so it goes out only if that change commits. It runs in
 //! a savepoint: when it cannot be queued (no `sendEmail`, arguments it does not accept, a quota,
 //! a database error) the reason is logged and the change goes ahead.
 //!
-//! The arguments are `email` and `template`, as in `sign_up_notice`. There is never a code, a
-//! token, or a link, and the log line has neither the address nor the user id.
+//! The arguments are `email` and `template`, as in `sign_up_notice`, plus `device` (the coarse
+//! summary) in `new_device`. There is never a code, a token, or a link, and the log line has
+//! neither the address nor the user id.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::Acquire;
 
+use crate::auth_device::Device;
 use crate::registry::{self, Kind};
 use crate::subscribe::Engine;
 
@@ -26,6 +28,7 @@ pub(crate) enum Notice {
     PasskeyRemoved,
     GoogleLinked,
     GithubLinked,
+    NewDevice(Device),
 }
 
 impl Notice {
@@ -39,7 +42,16 @@ impl Notice {
             Self::PasskeyRemoved => "passkey_removed",
             Self::GoogleLinked => "google_linked",
             Self::GithubLinked => "github_linked",
+            Self::NewDevice(_) => "new_device",
         }
+    }
+
+    fn args(self, email: &str) -> Value {
+        let mut args = json!({ "email": email, "template": self.template() });
+        if let Self::NewDevice(device) = self {
+            args["device"] = Value::String(device.to_string());
+        }
+        args
     }
 }
 
@@ -121,7 +133,7 @@ async fn insert(
     .await
     .map_err(|_| DATABASE)?;
     let email = email.ok_or("the user has no verified email")?;
-    let args = json!({ "email": email, "template": notice.template() });
+    let args = notice.args(&email);
     // The validator's message is not logged: it can come from the app's schema.
     registry::validate_args(&func.args, &args)
         .map_err(|_| "sendEmail does not accept the arguments")?;

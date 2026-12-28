@@ -180,7 +180,7 @@ idempotency key. The job is inserted in the same transaction: if the hook is
 missing or its `args` validator rejects these fields, the invite fails and writes nothing. The app
 builds the link `${APP_URL}/invitation/${tenantId}/${invitationId}#${token}`: the token goes in the
 fragment, so it never reaches the app server's logs or a `Referer`. The hook must not log it.
-The native `sendEmail` is not reused: its args are fixed to `{ email, template, code, id }`.
+The native `sendEmail` is not reused: its args are fixed to `{ email, template, code, id }` (plus optional `device` on `new_device`).
 
 ## Audit
 

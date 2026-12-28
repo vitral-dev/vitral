@@ -224,7 +224,7 @@ Without `attach`: `client.setAuth(vitralAuthTokenFetcher(auth))`.
 the access token **without verifying it**. They are UI hints. Authorization stays on the server.
 
 Wrapped routes: password sign-up, verify, sign-in, recovery start and complete, password change,
-MFA verify (login mode), sign-out, list and revoke sessions, magic link and email OTP
+MFA verify (login mode), sign-out, list and revoke sessions (one, or all the others), magic link and email OTP
 (`auth.email.start` / `complete`), and OAuth (`auth.oauth.start` / `callback`). Everything else (TOTP
 enroll and step-up, passkeys) goes through the seam:
 
@@ -241,6 +241,20 @@ recovery start need the challenge's token. It works once, so reset the widget af
 await auth.signUp.password({ email, password, botToken });
 await auth.recovery.start({ email, botToken });
 ```
+
+The session list and its two actions work the same in proxy and direct mode:
+
+```ts
+for (const s of await auth.listSessions()) {
+  // s.device is a summary such as "Chrome on macOS", or "Unknown". s.lastSeenAt can be 5 minutes behind.
+  console.log(s.device, s.lastSeenAt, s.current ? "(this one)" : "");
+}
+await auth.revokeSession(sessionId);
+const { revoked } = await auth.revokeOtherSessions(); // this session stays; the others sign out
+```
+
+The engine can also email the user about a sign-in from a new device: see
+[security notices](../../docs/operations/auth-area.md#security-notices).
 
 Sign-up, recovery and email sign-in return `{ id, browserSecret }`; OAuth start returns `{ state,
 nonce, codeVerifier }` with the URL. The package does not persist them: keep them in the app (never

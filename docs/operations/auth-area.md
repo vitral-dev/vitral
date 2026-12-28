@@ -64,8 +64,8 @@ ciphertext, a token, a code, or a passkey public key. See
 
 | table | what it holds |
 |---|---|
-| `auth_sessions` | `id` (the `sid`), `user_id`, `created_at`, `expires_at`, `revoked_at` (null means active). A refresh does not rewrite the row. Index on `expires_at` for the expiry sweep. |
-| `auth_refresh_tokens` | `token_hash` (SHA-256, primary key), `session_id`, `state` (`issued`, `redeemed`, `spent`, `dropped`), `created_at`, `redeemed_at`, `successor_hash`, `last_used`. `last_used` is `timestamptz not null default now()`: the inactivity clock, updated when a refresh is presented. That is why `auth_sessions` is not rewritten on refresh. Index on `(session_id, last_used)` for the inactivity sweep. |
+| `auth_sessions` | `id` (the `sid`), `user_id`, `created_at`, `expires_at`, `revoked_at` (null means active), `device` and `last_seen_at` (both null on a closed session, and on one from before the columns; see [Device and last use](#device-and-last-use)). Index on `expires_at` for the expiry sweep, and the partial index `auth_sessions_device_expires` for clearing the device of expired rows. |
+| `auth_refresh_tokens` | `token_hash` (SHA-256, primary key), `session_id`, `state` (`issued`, `redeemed`, `spent`, `dropped`), `created_at`, `redeemed_at`, `successor_hash`, `last_used`. `last_used` is `timestamptz not null default now()`: the inactivity clock, updated when a refresh is presented. Index on `(session_id, last_used)` for the inactivity sweep. |
 | `auth_passwords` | `user_id`, `phc` (PHC string: argon2id, or scrypt brought in by import), `updated_at`. |
 | `auth_verified_emails` | `email` (lowercase; check `email = lower(email)`), `user_id`, `verified_at`. The address is stored so sign-in can look it up. |
 | `auth_challenges` | `id`, `kind` (`verify_email`, `recovery`, `magic`, or `otp`), `email` (lowercase), `user_id`, `email_code_hash`, `browser_secret_hash`, `created_at`, `expires_at`, `consumed_at`, `phc` (nullable text). Lookup is by `id` plus `browser_secret_hash`. `email_code_hash` is not unique (a partial index `where consumed_at is null` only): a short code would collide over the life of the table. `phc` holds the argon2id string from sign-up until verify copies it into `auth_passwords`. It is null on recovery, magic, and otp. The hourly sweep deletes expired unconsumed rows of every kind (`auth_challenges_expires`). An existing database widens `auth_challenges_kind_ok` by dropping and re-adding that named check when its definition does not mention `magic`. |
@@ -258,8 +258,9 @@ tokens for one session (`too many outstanding refresh tokens`). A duplicate sess
 Those inserts do not use `ON CONFLICT DO NOTHING` (that remains only for singletons such as
 `auth_issuer`).
 
-A refresh does not rewrite `auth_sessions`. It updates `last_used` and `state` on the
-refresh-token row only, so a liveness subscription that read the session does not wake.
+A refresh updates `last_used` and `state` on the refresh-token row. On `auth_sessions` it can
+only move `last_seen_at`, which writes no `commits` row, so a liveness subscription that read
+the session does not wake.
 Creates of one user take an advisory lock (class `7243006`). Refreshes and revokes of one
 session take class `7243005` before the refresh-token row lock.
 
@@ -290,13 +291,23 @@ Routes, all under `/auth` and without `auth:admin`:
 - `POST /auth/token/refresh`
 - `POST /auth/sign-out` revokes the session in the bearer access token (`revoked_at`, delete
   its refresh tokens). 200 `{ "ok": true }`. A second call is 401 `NOT_LOGGED_IN`.
-- `GET /auth/sessions` lists the caller's active sessions (`id`, `createdAt`, `expiresAt`,
-  RFC3339). No tokens and no hashes.
+- `GET /auth/sessions` lists the caller's active sessions, oldest first: `id`, `createdAt`,
+  `expiresAt`, `lastSeenAt` (RFC3339), `device` (such as `Chrome on macOS`), and `current`
+  (`true` on the session of the bearer). No tokens and no hashes.
 - `POST /auth/sessions/revoke` with `{ "sessionId" }` revokes that session when `user_id`
   is the token's `sub`. Another user's id, or a missing id, is 404 `session not found`.
   An already revoked session of the caller is 200 and does not write a second commit.
+- `POST /auth/sessions/revoke-others` closes every other open session of the caller in one
+  transaction and keeps the one of the bearer, with its tokens and subscriptions. 200
+  `{ "ok": true, "revoked": 2 }`, where `revoked` can be 0. The body is not read. Each closed
+  session gets the same treatment as in a password change: its refresh rows are deleted, and it
+  writes one `revocation` and one `commits` row, so its access tokens and live subscriptions get
+  `NOT_LOGGED_IN`. The lock order is the same too: user class `7243006`, then the sessions by id
+  (class `7243005`). The caller's session is read again under the user lock. If it was closed in
+  the meantime, nothing is revoked and the answer is 401 `NOT_LOGGED_IN`, so two sessions that
+  close each other at the same time leave one open.
 
-`sign-out`, `GET /auth/sessions` and `POST /auth/sessions/revoke` accept only a native access
+`sign-out` and the three `/auth/sessions` routes accept only a native access
 token. A provider JWT is 401 `invalid token`, including when its `sub` equals a native
 `user_id` or the token carries its own `sid`.
 
@@ -306,6 +317,36 @@ that origin in `allowedOrigins` or the response is 403 `origin not allowed`. An 
 origin gets `Access-Control-Allow-Origin`. The engine sets no cookie: the refresh is the JSON field
 above. A web app with a server should keep it out of the browser with the HttpOnly cookie proxy
 (`@vitral-dev/auth/server`); see [auth-client.md](auth-client.md#proxy-mode).
+
+## Device and last use
+
+A session keeps two facts for the user's own list, and nothing else about the client:
+
+- `device` is a summary of the `User-Agent` of the request that opened the session: browser
+  family and operating system family, such as `Chrome on macOS` or `Safari on iOS`. When only
+  one half is recognized it is that half (`Chrome`, `Android`), and otherwise `Unknown`. Both
+  halves come from a fixed list in `src/auth_device.rs`, so no text of the header is ever
+  stored. Only the first 512 bytes are read. The `User-Agent`, versions, models, and the IP
+  address are not stored on the session or logged. An iPad that asks for desktop sites sends
+  the `User-Agent` of a Mac and reads as `Safari on macOS`. The summary does not change after
+  the sign-in.
+- `last_seen_at` starts at the sign-in and moves on an authenticated HTTP request, a WebSocket
+  authentication or call, and a refresh. It is written **at most once every 5 minutes** per session
+  (`LAST_SEEN_THROTTLE_SECS`), so `lastSeenAt` can be up to 5 minutes behind the last request.
+  Inside that window a request only reads. Outside it, one of the concurrent requests writes
+  and the others skip the locked row. A rerun of a live query is not activity of the user and
+  does not move it. A failed write is logged and does not fail the request.
+
+Both are deleted (set to null) in the transaction that revokes the session, whatever closes it.
+The hourly sweep does the same for sessions past `expires_at`. The row itself stays.
+
+A session opened before the engine had these columns lists as `Unknown`, and its `lastSeenAt`
+is its `createdAt` until it is used again. The columns are added at boot and need no backfill.
+
+The header is chosen by the client. Use the summary to help a user recognize a session, not to
+authorize anything. Behind the cookie proxy the engine reads the `User-Agent` the proxy
+forwards. A server that calls the auth routes on behalf of a browser has to forward it too, or
+every session gets the summary of that server.
 
 ## Session liveness
 
@@ -513,8 +554,8 @@ count and no user, address or method. Read this table for those. The helper retu
 Rotation and revocation already call it inside their own transactions. Sign-in appends
 `sign_in_success` or `sign_in_failure` (the failure uses the pool when there is no session
 transaction). Recovery completion and password change append `password_change`. The
-sessions they revoke (every one on recovery, the other ones on a change) also append
-`revocation`, one row per session, through the same helper `revoke_open` already uses. `meta` on these rows is `{}`.
+sessions they revoke (every one on recovery, the other ones on a change) and the ones that
+`revoke-others` closes also append `revocation`, one row per session, through the same helper `revoke_open` already uses. `meta` on these rows is `{}`.
 An emergency rotation writes its `revocation` rows in bulk (`append_revocations`), with a
 `reason`. Sign-up and verify do not append. The helper still does not log `meta`.
 
@@ -756,7 +797,8 @@ error. An internal failure is 500 `internal error`.
 
 ## Security notices
 
-The user gets an email when the way into the account changes. The notice goes through the
+The user gets an email when the way into the account changes, or when someone signs in from a
+new device. The notice goes through the
 same `sendEmail` callback as the password routes, with these `template` values:
 
 | `template` | Sent after |
@@ -765,10 +807,33 @@ same `sendEmail` callback as the password routes, with these `template` values:
 | `totp_enabled`, `totp_disabled` | TOTP enroll complete, TOTP remove |
 | `passkey_added`, `passkey_removed` | passkey register complete, passkey remove |
 | `google_linked`, `github_linked` | an OAuth sign-in that links the provider to an existing account |
+| `new_device` | a sign-in from a new device, with any method |
 
-The arguments are `{ email, template }` and nothing else: no code, no token, no name of the
-factor. `email` is the user's verified email (the first one in alphabetical order if there
+The arguments are `{ email, template }`, and `new_device` adds `device`, the
+[summary](#device-and-last-use) of the session that was opened. There is nothing else: no code,
+no token, no IP address, no name of the factor. `email` is the user's verified email (the first one in alphabetical order if there
 are several). A user that OAuth creates gets no `*_linked` notice.
+
+A sign-in is from a **new device** when both are true at the moment its session is created:
+
+1. The user has at least one other open session with a recorded device.
+2. None of those sessions has the same summary.
+
+`Unknown` is a summary like any other. The rule reads only the open sessions, so there is no
+history of devices to keep, and it has these limits:
+
+- Sign-up sends nothing, and neither does a sign-in when every other session is closed or
+  expired: there is nothing to compare with.
+- After an update of the engine, sessions from before the `device` column do not count. The
+  first sign-in sends nothing.
+- A device whose session was closed is new again on its next sign-in, if another one is open.
+- Two computers with the same browser and system have the same summary, so the second one sends
+  nothing. The notice is a help for the user, not a detector: a client that copies the
+  `User-Agent` of the user's browser is not reported.
+
+With TOTP active, the notice goes out when the second factor opens the session, not after the
+first one. A step-up and a refresh open no session and send nothing. When one OAuth sign-in
+links the provider and is also from a new device, both notices go out.
 
 The `jobs` row is inserted in the transaction of the change, so a change that rolls back
 sends nothing. A notice never blocks the change. It is skipped, and the change commits, when
@@ -780,7 +845,23 @@ is retried or not like any other job.
 
 An app that already has a `sendEmail` receives these values as soon as it updates the engine.
 Its `code` argument has to be optional, `template` has to accept the new values, and the
-handler needs a text for each one.
+handler needs a text for each one. For `new_device` it also has to declare `device`:
+
+```ts
+internalAction("email:sendAuthEmail", {
+  args: {
+    email: v.string(),
+    template: v.string(),
+    code: v.optional(v.string()),
+    id: v.optional(v.string()),
+    device: v.optional(v.string()), // only in new_device, such as "Chrome on macOS"
+  },
+  handler: async (ctx, args) => { /* … */ },
+});
+```
+
+Until it does, `new_device` is skipped with that log line and the sign-in goes ahead. The other
+templates are not affected.
 
 ## OAuth (Google and GitHub)
 
