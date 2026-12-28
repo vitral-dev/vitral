@@ -762,27 +762,9 @@ begin
       add constraint auth_issuer_nonempty
       check (length(issuer) > 0);
   end if;
-  -- Passkeys and Claude may be the first factor of the MFA challenge. DROP requires ACCESS
-  -- EXCLUSIVE only when the old definition is still in place. A definition from before
-  -- passkeys does not name `claude` either, so one condition covers both.
-  if exists (
-    select 1 from pg_constraint
-    where conname = 'auth_mfa_challenges_factor_ok'
-      and conrelid = 'auth_mfa_challenges'::regclass
-      and pg_get_constraintdef(oid) not like '%claude%'
-  ) then
-    alter table auth_mfa_challenges drop constraint auth_mfa_challenges_factor_ok;
-  end if;
-  if not exists (
-    select 1 from pg_constraint
-    where conname = 'auth_mfa_challenges_factor_ok'
-      and conrelid = 'auth_mfa_challenges'::regclass
-  ) then
-    alter table auth_mfa_challenges
-      add constraint auth_mfa_challenges_factor_ok
-      check (factor in ('password', 'google', 'github', 'claude', 'magic', 'otp', 'passkey'));
-  end if;
-  -- Claude is added to the OAuth providers. Same pattern.
+  -- Claude is added to the OAuth providers. DROP requires ACCESS EXCLUSIVE only when the old
+  -- definition is still in place. `auth_accounts` goes before `auth_mfa_challenges`: a sign-in
+  -- with TOTP locks them in that order, and the opposite one could deadlock with it.
   if exists (
     select 1 from pg_constraint
     where conname = 'auth_accounts_provider_ok'
@@ -816,6 +798,25 @@ begin
     alter table auth_oauth_requests
       add constraint auth_oauth_requests_provider_ok
       check (provider in ('google', 'github', 'claude'));
+  end if;
+  -- Passkeys and Claude may be the first factor of the MFA challenge. Same pattern. A definition
+  -- from before passkeys does not name `claude` either, so one condition covers both.
+  if exists (
+    select 1 from pg_constraint
+    where conname = 'auth_mfa_challenges_factor_ok'
+      and conrelid = 'auth_mfa_challenges'::regclass
+      and pg_get_constraintdef(oid) not like '%claude%'
+  ) then
+    alter table auth_mfa_challenges drop constraint auth_mfa_challenges_factor_ok;
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'auth_mfa_challenges_factor_ok'
+      and conrelid = 'auth_mfa_challenges'::regclass
+  ) then
+    alter table auth_mfa_challenges
+      add constraint auth_mfa_challenges_factor_ok
+      check (factor in ('password', 'google', 'github', 'claude', 'magic', 'otp', 'passkey'));
   end if;
   -- The `auth:admin` scope is added. Same pattern: DROP requires ACCESS EXCLUSIVE
   -- only when the old definition is still in place.

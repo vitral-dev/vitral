@@ -963,7 +963,8 @@ on `auth_verified_emails` is 409 `this email is already registered`. A unique vi
 Claude has one exception to `email not verified`. Its `email_verified` depends on how the person
 signed in to Claude that day, so a user would lose access without having changed anything. When the
 email is not verified and `auth_accounts` already has that Claude account, the user signs in by the
-account alone: the email is not looked up, linked, or stored, and the access token omits `email`.
+account alone: the email is not looked up, linked, or stored, and the access token omits `email`
+until the first refresh, which adds the user's stored verified email, not the address Claude sent.
 The disabled check, TOTP, the audit rows, and the `oauth` rate limit apply as in any other sign-in.
 When the account is not linked, the answer is `email not verified`. A Claude address that changes
 under Unicode lowercasing beyond A–Z counts as unverified, because it could match the address of

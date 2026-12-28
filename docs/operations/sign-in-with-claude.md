@@ -106,18 +106,23 @@ If you do not use `@vitral-dev/auth-ui`, copy the HTML and CSS from Anthropic's
 
 ## 5. Test and publish
 
-A new app is in **testing**: only its test users can sign in. The person who created it is one, and
-you can add up to 10 on **Settings**. Anyone else gets `access_denied`.
+A new app is in **testing**: only its test users can sign in. The person who created it is already
+one, and you can add others on **Settings**. The list holds up to 10 people. Anyone else gets
+`access_denied`.
 
 To open it to every Claude user, click **Submit for review** on the app's page:
 
 - The homepage must be on a domain of your own. Anthropic asks for a DNS TXT record to prove it, and
   a DNS change can take up to 48 hours. A shared domain of a hosting service does not count.
 - The homepage's hostname must not contain or imitate `claude` or `anthropic`.
-- Submit from the organization's default workspace. The Console cannot do it from another one.
+- Submit from the organization's default workspace. The Console cannot do it from another one. If
+  the default workspace is in the EU, the Console cannot submit the app at all: contact
+  [Anthropic support](https://support.claude.com/en/articles/9015913-how-to-get-support) to publish.
 - Register every redirect URI first. On a live app, a new name, logo or homepage starts another
   review, and so can a redirect URI on another domain. A new homepage hostname limits sign-in to the
   test users until Anthropic approves it.
+- A redirect URI that you add after the app is live must be on a domain you have proven, except a
+  local one (`localhost`, `127.0.0.1` or `[::1]`).
 
 An app limited to the members of your own organization (**Who can link**) needs no review.
 
@@ -150,8 +155,10 @@ sign-in is the `sub`, the email and the name. It lives in:
 | `auth_mfa_challenges` | `profile` has the email and the name while a second factor is pending |
 | `auth_challenges` | The email of a sign-in or recovery that was started by email |
 | `jobs` | The email, in the arguments of `sendEmail`. `done` and `failed` jobs are deleted after `VITRAL_JOB_RETENTION_DAYS` (7 by default) |
+| `function_logs` | Whatever `createUser`, `sendEmail` and your other functions log, and the text of their errors. Deleted after `VITRAL_LOG_RETENTION_HOURS` (7 days by default) |
+| `auth_rate_limits` | The SHA-256 of the email, even of an unverified one that was rejected, or the `user_id`. An hourly sweep deletes it once it is more than an hour old |
 | Your tables and files | Whatever `createUser` and your app stored |
-| Your email provider, logs and backups | Outside the engine |
+| Your email provider, other logs and backups | Outside the engine |
 
 The name is put in the access token and is not stored in a table of users. `auth_audit` has the
 `user_id` and the event, with no email and no `sub`, and is deleted after 90 days.
@@ -186,10 +193,10 @@ The name is put in the access token and is not stored in a table of users. `auth
    [backup](backups.md) first and check the `user_id`: there is no undo.
 4. **Decide about `auth_users`.** Its row holds only the `user_id` and the disabled date. If you
    delete it too, nothing about the user is left there.
-5. Cover the copies: old jobs, your email provider, logs, and the retention of your backups.
+5. Cover the copies: old jobs, `function_logs`, your email provider, other logs, and the retention
+   of your backups.
 
-If the person signs in with Claude again later, they are a new user: `createUser` runs again. They
-can also remove your app's access from their Claude account. That does not delete anything here.
+If the person signs in with Claude again later, they are a new user: `createUser` runs again.
 
 ## 8. Limits to know
 
@@ -201,7 +208,9 @@ can also remove your app's access from their Claude account. That does not delet
 - **The email may not be verified.** Claude marks it as verified only for some ways of signing in
   to Claude, so the same person can arrive with and without it. An unverified email never creates a
   user and never links to one: the answer is `email not verified`. A person whose Claude account is
-  already linked still signs in, by the `sub` alone. That session's access token has no `email`.
+  already linked still signs in, by the `sub` alone. That session's access token has no `email`
+  until the first refresh, which adds the verified email the engine has stored for the user, not the
+  address Claude sent.
 - **An existing user cannot link from inside the app.** Linking happens at sign-in, by verified
   email. A user of yours whose Claude email is unverified, or is another address, cannot link it.
 - **The email may be a relay address** from Apple (`privaterelay.appleid.com` or
