@@ -30,11 +30,13 @@
       "types": "./dist/orgs/index.d.ts",
       "default": "./dist/orgs/index.js"
     },
-    "./messages/*": "./messages/*"
+    "./messages/*": "./messages/*",
+    "./styles/*": "./styles/*"
   },
   "files": [
     "dist",
     "messages",
+    "styles",
     "LICENSE",
     "README.md"
   ],

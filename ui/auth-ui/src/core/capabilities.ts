@@ -1,6 +1,6 @@
-export type Provider = "google" | "github";
+export type Provider = "google" | "github" | "claude";
 
-export const PROVIDERS: readonly Provider[] = Object.freeze(["google", "github"] as const);
+export const PROVIDERS: readonly Provider[] = Object.freeze(["google", "github", "claude"] as const);
 
 /**
  * What a backend can do. Forms read this, never the adapter name: a path the

@@ -206,6 +206,21 @@ test("a callback that needs a second factor hands the challenge over", async () 
   expect(mfa.calls[0][0]).toBe(c);
 });
 
+test("the Claude button starts its provider once and is disabled meanwhile, like the others", async () => {
+  const stub = stubClient();
+  const redirect = spy<[string]>();
+  renderWith(stub.client, <OAuthButtons onRedirect={redirect} />);
+  const buttons = () => screen.getAllByRole("button") as HTMLButtonElement[];
+  const claude = screen.getByRole("button", { name: "Continue with Claude" });
+  stub.hold();
+  fireEvent.click(claude);
+  fireEvent.click(claude);
+  await until(() => buttons().every((b) => b.disabled), "disabled");
+  stub.release();
+  await until(() => redirect.calls.length === 1, "redirect");
+  expect(stub.calls).toEqual([{ method: "startOAuth", input: { provider: "claude" } }]);
+});
+
 test("OAuth button: the default redirect is location.assign", async () => {
   const stub = stubClient();
   const assigned: string[] = [];

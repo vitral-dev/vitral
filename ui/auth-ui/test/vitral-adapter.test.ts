@@ -16,7 +16,7 @@ import {
 import { createVitralAdapter, fromVitralError, vitralCapabilities } from "../src/adapters/vitral";
 import type { AuthClient, MfaChallenge, PendingCode } from "../src/core/client";
 import { VitralAuthError, createVitralAuth, createVitralProxyAuth, type VitralAuthClient } from "../src/vitral/auth-client";
-import { FAKE_TOTP, fakeVitralEngine } from "./fakes/vitral-engine";
+import { CLAUDE_ISSUER, FAKE_TOTP, fakeVitralEngine } from "./fakes/vitral-engine";
 
 const PASSWORD = "Test-Password-9";
 
@@ -59,7 +59,7 @@ function setup(mode: "direct" | "proxy", o: { pending?: ReturnType<typeof memory
       : createVitralAuth({ url: "http://vitral.test", fetch: f, storage: "memory", locks: null, sync: false, autoRefresh: false });
   disposers.push(() => auth.dispose());
   const pending = o.pending ?? memoryPendingStore();
-  const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp", "google", "github", "totp"], pending });
+  const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp", "google", "github", "claude", "totp"], pending });
   return { engine, sent, auth, client, pending };
 }
 
@@ -157,6 +157,31 @@ for (const mode of ["direct", "proxy"] as const) {
       expect(sent[6].body).toEqual({});
       expect(sent[7].body).toEqual({ code: "octo", state, codeVerifier: expect.any(String), nonce: expect.any(String) });
       for (const s of sent) expect(s.credentials).toBe(CREDENTIALS[mode]);
+    });
+
+    test("OAuth: the iss of the redirect is sent for Claude and for no other provider", async () => {
+      const { sent, client } = setup(mode);
+      for (const provider of ["claude", "google", "github"] as const) {
+        const start = await client.startOAuth({ provider });
+        if (!start.ok) throw new Error("oauth start");
+        const state = new URL(start.value.redirectTo).searchParams.get("state")!;
+        const params = { code: "c", state, iss: CLAUDE_ISSUER };
+        expect(await client.completeOAuth({ provider, params })).toEqual({ ok: true, value: { status: "signedIn" } });
+        const call = sent.find((s) => s.url === `${base}/auth/oauth/${provider}/callback`)!;
+        const body = { code: "c", state, codeVerifier: expect.any(String), nonce: expect.any(String) };
+        expect(call.body).toEqual(provider === "claude" ? { ...body, iss: CLAUDE_ISSUER } : body);
+      }
+    });
+
+    test("OAuth: a Claude redirect without iss, or with another one, is oauth_failed", async () => {
+      const { client } = setup(mode);
+      for (const extra of [{}, { iss: "https://auth.claude.com" }]) {
+        const start = await client.startOAuth({ provider: "claude" });
+        if (!start.ok) throw new Error("oauth start");
+        const state = new URL(start.value.redirectTo).searchParams.get("state")!;
+        const r = await client.completeOAuth({ provider: "claude", params: { code: "c", state, ...extra } });
+        expect(r).toMatchObject({ ok: false, error: { code: "oauth_failed" } });
+      }
     });
   });
 }
@@ -332,6 +357,7 @@ describe("OAuth and magic link state", () => {
       passwordPolicy: { minLength: 10 },
       mfa: { totp: true, backupCode: true },
     });
+    expect(vitralCapabilities(["claude", "google"]).oauth).toEqual(["google", "claude"]);
     expect(vitralCapabilities(["magic", "otp", "github"])).toMatchObject({ password: false, magicLink: "app", emailOtp: true, oauth: ["github"], recovery: false });
   });
 

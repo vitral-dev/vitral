@@ -1,4 +1,4 @@
-import type { Provider } from "../core/capabilities";
+import { PROVIDERS, type Provider } from "../core/capabilities";
 
 /**
  * Browser state the Vitral adapter keeps across a redirect or an email click.
@@ -108,7 +108,7 @@ function isOAuthEntry(value: unknown): value is OAuthEntry {
   const v = value as OAuthEntry | null;
   return (
     !!v &&
-    (v.provider === "google" || v.provider === "github") &&
+    PROVIDERS.includes(v.provider) &&
     typeof v.nonce === "string" &&
     typeof v.codeVerifier === "string"
   );

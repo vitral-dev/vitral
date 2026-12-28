@@ -75,7 +75,7 @@ function vitralHarness(name: string, proxy: boolean, store?: PendingStore): Harn
       })
     : createVitralAuth({ url: "http://vitral.test", fetch: wrapped.fetch, storage: "memory", locks: null, sync: false, autoRefresh: false });
   const pending = store ?? memoryPendingStore();
-  const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp", "google", "github", "totp"], pending });
+  const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp", "google", "github", "claude", "totp"], pending });
   return {
     name,
     client,

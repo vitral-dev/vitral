@@ -11,6 +11,7 @@ export {
   type AuthUIContextValue,
   type AuthUIPart,
   type AuthUIProviderProps,
+  type ClaudeButtonTheme,
   type FormName,
   type PartElement,
   type RenderError,
