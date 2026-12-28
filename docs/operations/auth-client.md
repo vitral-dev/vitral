@@ -1,182 +1,27 @@
 # Auth client contract (`@vitral-dev/auth`)
 
-`client/auth/` is the browser client for native auth. This page is what it expects from the engine
-and how it uses the routes. The engine side is [auth-area.md](auth-area.md).
+`client/auth/` is the client for native auth: a browser client, and a route handler for apps with a
+server. This page is what it expects from the engine and how it uses the routes. The engine side is
+[auth-area.md](auth-area.md). Setup, with code for each framework, is in
+[client/auth/README.md](../../client/auth/README.md).
 
-## Routes it calls
+## Which mode to use
 
-| Route | Body | Answer it reads |
+| | Proxy mode (recommended) | Direct mode |
 |---|---|---|
-| `POST /auth/password/sign-up` | `{ email, password }` | `{ id, browserSecret }` (and `message`) |
-| `POST /auth/password/verify` | `{ id, browserSecret, code }` | tokens or `{ mfaRequired, id, mfaToken }` |
-| `POST /auth/password/sign-in` | `{ email, password }` | tokens or the MFA challenge |
-| `POST /auth/password/recovery` | `{ email }` | `{ id, browserSecret }` |
-| `POST /auth/password/recovery/complete` | `{ id, browserSecret, code, newPassword }` | `{ ok }` |
-| `POST /auth/password/change` | bearer + `{ currentPassword, newPassword }` | `{ ok }`; the user's other sessions are closed, this one stays |
-| `POST /auth/totp/verify` | `{ id, mfaToken, code }` or `{ …, backupCode }` | tokens |
-| `POST /auth/email/{magic,otp}` | `{ email }` | `{ id, browserSecret }` (and `message`), known address or not |
-| `POST /auth/email/{magic,otp}/complete` | `{ id, browserSecret, code }` | tokens or the MFA challenge |
-| `POST /auth/oauth/{google,github}/start` | `{}` | `{ authorizationUrl, state, nonce, codeVerifier }` |
-| `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
-| `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
-| `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
-| `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt }] }` |
-| `POST /auth/sessions/revoke` | bearer + `{ sessionId }` | `{ ok }`; another user's id is 404 |
+| For | any app with a server: Next.js, SvelteKit, Remix, Hono, Express, Bun, … | static SPAs without a server |
+| Browser client | `createVitralProxyAuth({ url, basePath })` | `createVitralAuth({ url })` |
+| Server | `createVitralAuthServer` from `@vitral-dev/auth/server`, on a route of the app | none |
+| Refresh token | HttpOnly cookie, never in JS | `localStorage`, readable by any script on the origin |
+| An XSS can | use the 300 s access token while it runs | take the refresh token and keep the session for up to 30 days |
 
-Requests go with `content-type: application/json`, `credentials: "omit"`, `cache: "no-store"`,
-`redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the
-exact text (`ENGINE_ERRORS` in `client/auth/errors.ts`). A test reads the engine sources and fails if
-a mapped text disappears from `src/auth_flow.rs`, `auth_session.rs`, `auth_http.rs`, `auth_totp.rs`,
-`auth_password.rs`, `auth_oauth.rs` or `auth_passkey.rs`.
-
-The access token is decoded without verification for `sub`, `sid`, `iss`, `iat`, `exp`, and
-`amr`/`auth_time` when present. Its local expiry is `receivedAt + (exp − iat)·1000 − 5000`, so clock
-skew between the server and the browser does not matter.
-
-## How refresh is serialized
-
-The engine's 5 s grace (a second present of a redeemed token returns the same successor) lives only
-in the memory of the process that rotated. It is a safety net for a lost response, not for two tabs
-racing. The client makes the race impossible:
-
-1. One refresh promise per tab.
-2. A lock per deployment across tabs: Web Locks, else a `localStorage` lease (best-effort, renewed
-   while held; a waiter takes it only after its `until` passes, or after 15 s when storage cannot
-   hold the lease at all), else in-process.
-3. Inside the lock, re-read storage. If another tab already rotated, adopt its token without a
-   network call.
-4. Write the new record to storage before releasing the lock, then tell the other tabs (a message
-   with no tokens). This also happens when the tab was disposed while the request was in flight.
-   If the write throws (quota), the tab keeps the record in memory and uses it, so it never presents
-   the redeemed refresh token again. The other tabs still read the old record, and one that
-   refreshes with it after the grace ends the session (reuse).
-5. A forced refresh (`VitralClient` asks for one 30 s before `exp`, or on `token expired`) gets the
-   stored token only if more than half its life is left and it was not already given to a forced
-   call in that tab.
-
-Each tab also schedules a proactive refresh at `expiresAt − 60 s − random·20 s`. The first tab to
-fire rotates; the others adopt from storage.
-
-## Terminal versus transient
-
-| Answer | Client |
-|---|---|
-| 401 `NOT_LOGGED_IN` (reuse detected, session revoked or user disabled) | sign out locally in every tab |
-| 401 `session inactive` | sign out locally |
-| 401 `invalid refresh` (token deleted: sign-out, recovery, admin revoke, or a forgotten grace) | re-read storage; adopt a newer token if another tab has one, otherwise sign out |
-| network error or 5xx | retry inside the lock at +300 ms and +1 s while the retry leaves at most 4 s after the first attempt (inside the 5 s grace; after a 3 s timeout that is one retry at about 3.3 s), then backoff (2 s doubling to 60 s, and on `online`); keep the tokens and stay signed in |
-| 409 `too many outstanding refresh tokens`, 429, other 4xx | backoff, stay signed in |
-
-Signing out locally removes the record, posts `signedOut` with the session id, and sets the state.
-`POST /auth/sign-out` runs after the local sign-out, with an access token that has more than 10 s
-left (refreshed under the lock if not). A 200 or a 401 `NOT_LOGGED_IN` is `serverRevoked: true`.
-
-A revocation from elsewhere reaches the browser over the WebSocket: the engine pushes
-`NOT_LOGGED_IN` to each subscription, `VitralClient.onAuthError` reports it, the auth client checks
-the session once (refresh → `invalid refresh`), and every tab signs out. Without a WebSocket the
-next refresh (within about five minutes) ends the same way.
-
-## Sign-in
-
-A token response is accepted under the same lock. If a different session is already stored, the
-client sends a best-effort `POST /auth/sign-out` for it first, so abandoned sessions do not fill the
-cap of 100 per user. An MFA challenge writes nothing.
-
-## Email sign-in and OAuth
-
-- `auth.email.start({ email, kind: "magic" | "otp" })` returns `{ id, browserSecret }`, whether or
-  not the address exists. `auth.email.complete({ id, browserSecret, code, kind })` returns
-  `signedIn` (tokens accepted under the lock, like a password sign-in) or `mfaRequired`.
-- `auth.oauth.start({ provider: "google" | "github" })` returns `{ authorizationUrl, state, nonce,
-  codeVerifier }`. `auth.oauth.callback({ provider, code, state, codeVerifier, nonce })` returns
-  `signedIn` or `mfaRequired`.
-- The kind and the provider are part of the path: any other value is a `bad_request` error and
-  nothing is sent.
-- The client keeps none of these values. Where the browser holds `browserSecret`, `state`, `nonce`
-  and `codeVerifier` between the start and the completion is up to the app (`@vitral-dev/auth-ui`
-  does it, see below). `codeVerifier`, `nonce` and `state` are redacted from error messages like the
-  other secrets.
-- New error codes for texts that used to be `rejected`: `email_not_verified` (`email no
-  verificado`), `account_linked` (`this account is already linked`, `could not link the account`),
-  `oauth_invalid` (`state`, `pkce`, `invalid nonce`), `provider_unavailable`, `expired` (`solicitud
-  expired`), `method_unavailable` (`oauth is not configured`, `passkey is not configured`),
-  `factor_active`, `reauth_required`, `too_many_passkeys`, and `bad_request` (`invalid data`).
-
-## Not in the client yet
-
-TOTP enroll, backup-code regeneration, removal and step-up, and passkeys have no wrappers. They use
-`auth.request(...)` (with `{ bearer: true }` where the route needs it) plus
-`auth.acceptSignInResponse(...)` for a route that signs in. In proxy mode they go through the proxy
-the same way.
-
-TOTP enroll and enroll complete, like passkey register and remove, need a sign-in from the last 10
-minutes. An older session gets `reauth_required`: ask the user to sign in again, or to step up with
-a passkey, and repeat the request.
-
-## UI forms (`@vitral-dev/auth-ui`)
-
-`ui/auth-ui/` is a private React package of headless forms over an `AuthClient` interface, with a
-Vitral adapter (this client, direct or proxy) and a structural Better Auth adapter. See
-`ui/auth-ui/README.md`. What each form calls on Vitral:
-
-| Form | Routes |
-|---|---|
-| `SignInForm` | `/auth/password/sign-in` |
-| `SignUpForm` → `VerifyEmailForm` | `/auth/password/sign-up`, then `/auth/password/verify` with the 8-digit code |
-| `PasswordResetRequestForm` → `PasswordResetForm` | `/auth/password/recovery`, then `/auth/password/recovery/complete` |
-| `EmailSignInForm kind="otp"` | `/auth/email/otp`, then `/auth/email/otp/complete` |
-| `EmailSignInForm kind="magic"` → `MagicLinkCallback` | `/auth/email/magic`; the link page calls `/auth/email/magic/complete` |
-| `TwoFactorForm` | `/auth/totp/verify` (code or backup code) |
-| `OAuthButtons` → `OAuthCallback` | `/auth/oauth/{p}/start`; the redirect URI page calls `/auth/oauth/{p}/callback` |
-| `SignOutButton` | `/auth/sign-out` |
-
-Where the browser-held secrets live:
-
-- **Sign-up, recovery and email OTP** (`id`, `browserSecret`): React memory only, inside the pending
-  value the form holds. A reload starts over.
-- **Magic link** (`id → browserSecret`): `localStorage`, key `vitral-auth-ui:v1:magic:<id>`, 1 hour
-  (the engine's TTL), at most 5 entries, deleted on success, kept after a wrong code (the engine
-  keeps that row too). The email click opens a new tab, so `sessionStorage` would not reach it.
-  A link opened in another browser is `wrong_browser`. XSS can read it, the same trade-off as the
-  SPA refresh token.
-- **OAuth** (`state → provider, nonce, codeVerifier`): `sessionStorage`, key
-  `vitral-auth-ui:v1:oauth:<state>`, 10 minutes, read once and deleted before the callback request.
-  A callback opened in another tab is `oauth_failed`.
-- **MFA challenge** (`id`, `mfaToken`): React memory only. `SignInFlow` and `SignUpFlow` swap to the
-  second-factor form in place.
-- Never in a URL, and never the code from the email.
-
-## Org hooks (`client/orgs`, `@vitral-dev/auth-ui/orgs`)
-
-For `scenes/orgs/orgs.ts` (`docs/operations/orgs.md`). They talk to the engine over the
-`VitralClient` WebSocket (`subscribe` and `mutation`), not over `/auth/*`, so they work the same
-with a direct client, the proxy, or a provider JWT.
-
-- `client/orgs` (`@vitral-dev/orgs`, no dependencies, no React): `ORGS_FUNCTIONS`, the types of the
-  scene's `returns`, `ORGS_ROLES`, `ORGS_PERMISSIONS`, `assignableRoles`, `ORGS_SCENE_ERRORS` (engine
-  text → code, checked against the scene by a test), `createOrgsClient(client)` (`watch*` live reads
-  that pass `onError` through, so a removed member sees `forbidden`; every mutation returns
-  `{ ok, value } | { ok: false, error: { code, message, maybeApplied? } }`), `invitationRefFromUrl`
-  and `activeOrgStore()` (`localStorage` key `vitral-orgs:v1:active`, synced across tabs by the
-  `storage` event, memory when storage is missing).
-- `@vitral-dev/auth-ui/orgs`: `<OrgsProvider client activeOrgId? onActiveOrgChange?>`,
-  `useOrganizations`, `useActiveOrganization` (`{ org, setActive }`, checked against `orgs:mine`:
-  the stored choice, else the first org by name, else `null`; with `activeOrgId` the app owns it,
-  by id or slug, with no fallback), `useOrganization`, `useOrgPermissions`, `useMembers(orgId,
-  { pageSize })` (`loadMore` grows `numItems` up to 1000 on one subscription), `useInvitations`,
-  `useMyInvitations`, `useInvitationPreview(ref)` and `useOrgActions()`. Forms:
-  `CreateOrganizationForm`, `InviteMemberForm`, `MemberRoleForm` (role options come from
-  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). They use the slots,
-  classNames and catalogs of `AuthUIProvider` (form names `orgs-create`, `orgs-invite`, `orgs-role`,
-  `orgs-invitation`; messages under `orgs.*`).
-
-The invitation link carries its token in the URL fragment (`/invitation/{orgId}/{invitationId}#token`):
-it never reaches the app server or a `Referer`, and the hooks never store it.
+Use proxy mode if the app has a server. Direct mode is the fallback for an app that is only static
+files. The access token, the WebSocket and the client's methods are the same in both.
 
 ## Proxy mode
 
-`@vitral-dev/auth/server` (`client/auth/server/`) is a route handler for an app with a server
-(Next.js App Router, or anything with web-standard `Request`/`Response`). The browser uses
+The recommended setup for any app with a server. `@vitral-dev/auth/server` (`client/auth/server/`) is
+a route handler for Next.js App Router, or anything with web-standard `Request`/`Response`. The browser uses
 `createVitralProxyAuth({ url, basePath })`, which sends every `/auth/*` call to
 `{origin}{basePath}/auth/...` with `credentials: "same-origin"`. The proxy calls the engine server to
 server. The refresh token lives only in an httpOnly cookie and never reaches JS. The access token is
@@ -359,3 +204,185 @@ proxy header is an engine follow-up.
 - The engine's `allowedOrigins` must still list the app origin for the WebSocket and for WebAuthn.
 - An old webview or privacy tool that strips `Origin` cannot sign in.
 - Without `BroadcastChannel` (Safari < 15.4) a tab learns about a sign-out at its next refresh.
+
+## Direct mode
+
+The fallback for a static SPA, which has no server to hold a cookie. `createVitralAuth({ url })` calls
+the engine's `/auth/*` routes from the browser, so the page's origin must be in `allowedOrigins`. The
+refresh token is in `localStorage` (memory when it cannot be written, or with `storage: "memory"`), where
+an XSS or a compromised dependency can read it. Use a strict CSP, keep third-party scripts off the
+origin, and move to proxy mode when the app gets a server.
+
+The sections below apply to both modes unless they say otherwise. "Storage" is the shared
+`localStorage` record in direct mode; in proxy mode each tab's record is in memory and the shared state is
+the cookie (see [Races](#races)).
+
+## Routes it calls
+
+| Route | Body | Answer it reads |
+|---|---|---|
+| `POST /auth/password/sign-up` | `{ email, password }` | `{ id, browserSecret }` (and `message`) |
+| `POST /auth/password/verify` | `{ id, browserSecret, code }` | tokens or `{ mfaRequired, id, mfaToken }` |
+| `POST /auth/password/sign-in` | `{ email, password }` | tokens or the MFA challenge |
+| `POST /auth/password/recovery` | `{ email }` | `{ id, browserSecret }` |
+| `POST /auth/password/recovery/complete` | `{ id, browserSecret, code, newPassword }` | `{ ok }` |
+| `POST /auth/password/change` | bearer + `{ currentPassword, newPassword }` | `{ ok }`; the user's other sessions are closed, this one stays |
+| `POST /auth/totp/verify` | `{ id, mfaToken, code }` or `{ …, backupCode }` | tokens |
+| `POST /auth/email/{magic,otp}` | `{ email }` | `{ id, browserSecret }` (and `message`), known address or not |
+| `POST /auth/email/{magic,otp}/complete` | `{ id, browserSecret, code }` | tokens or the MFA challenge |
+| `POST /auth/oauth/{google,github}/start` | `{}` | `{ authorizationUrl, state, nonce, codeVerifier }` |
+| `POST /auth/oauth/{google,github}/callback` | `{ code, state, codeVerifier, nonce }` | tokens or the MFA challenge |
+| `POST /auth/token/refresh` | `{ refreshToken }` | `{ accessToken, refreshToken }` |
+| `POST /auth/sign-out` | bearer | `{ ok }`; a second call is 401 `NOT_LOGGED_IN` |
+| `GET /auth/sessions` | bearer | `{ sessions: [{ id, createdAt, expiresAt }] }` |
+| `POST /auth/sessions/revoke` | bearer + `{ sessionId }` | `{ ok }`; another user's id is 404 |
+
+Requests go with `content-type: application/json`, `credentials: "omit"` (`"same-origin"` in proxy
+mode), `cache: "no-store"`, `redirect: "error"`, and a 6 s timeout (3 s for `/auth/token/refresh`, `refreshTimeoutMs`). Errors are `{ "error": "<text>" }`; the client maps the
+exact text (`ENGINE_ERRORS` in `client/auth/errors.ts`). A test reads the engine sources and fails if
+a mapped text disappears from `src/auth_flow.rs`, `auth_session.rs`, `auth_http.rs`, `auth_totp.rs`,
+`auth_password.rs`, `auth_oauth.rs` or `auth_passkey.rs`.
+
+The access token is decoded without verification for `sub`, `sid`, `iss`, `iat`, `exp`, and
+`amr`/`auth_time` when present. Its local expiry is `receivedAt + (exp − iat)·1000 − 5000`, so clock
+skew between the server and the browser does not matter.
+
+## How refresh is serialized
+
+The engine's 5 s grace (a second present of a redeemed token returns the same successor) lives only
+in the memory of the process that rotated. It is a safety net for a lost response, not for two tabs
+racing. The client makes the race impossible:
+
+1. One refresh promise per tab.
+2. A lock per deployment across tabs: Web Locks, else a `localStorage` lease (best-effort, renewed
+   while held; a waiter takes it only after its `until` passes, or after 15 s when storage cannot
+   hold the lease at all), else in-process.
+3. Inside the lock, re-read storage. If another tab already rotated, adopt its token without a
+   network call.
+4. Write the new record to storage before releasing the lock, then tell the other tabs (a message
+   with no tokens). This also happens when the tab was disposed while the request was in flight.
+   If the write throws (quota), the tab keeps the record in memory and uses it, so it never presents
+   the redeemed refresh token again. The other tabs still read the old record, and one that
+   refreshes with it after the grace ends the session (reuse).
+5. A forced refresh (`VitralClient` asks for one 30 s before `exp`, or on `token expired`) gets the
+   stored token only if more than half its life is left and it was not already given to a forced
+   call in that tab.
+
+Each tab also schedules a proactive refresh at `expiresAt − 60 s − random·20 s`. The first tab to
+fire rotates; the others adopt from storage.
+
+## Terminal versus transient
+
+| Answer | Client |
+|---|---|
+| 401 `NOT_LOGGED_IN` (reuse detected, session revoked or user disabled) | sign out locally in every tab |
+| 401 `session inactive` | sign out locally |
+| 401 `invalid refresh` (token deleted: sign-out, recovery, admin revoke, or a forgotten grace) | re-read storage; adopt a newer token if another tab has one, otherwise sign out |
+| network error or 5xx | retry inside the lock at +300 ms and +1 s while the retry leaves at most 4 s after the first attempt (inside the 5 s grace; after a 3 s timeout that is one retry at about 3.3 s), then backoff (2 s doubling to 60 s, and on `online`); keep the tokens and stay signed in |
+| 409 `too many outstanding refresh tokens`, 429, other 4xx | backoff, stay signed in |
+
+Signing out locally removes the record, posts `signedOut` with the session id, and sets the state.
+`POST /auth/sign-out` runs after the local sign-out, with an access token that has more than 10 s
+left (refreshed under the lock if not). A 200 or a 401 `NOT_LOGGED_IN` is `serverRevoked: true`.
+
+A revocation from elsewhere reaches the browser over the WebSocket: the engine pushes
+`NOT_LOGGED_IN` to each subscription, `VitralClient.onAuthError` reports it, the auth client checks
+the session once (refresh → `invalid refresh`), and every tab signs out. Without a WebSocket the
+next refresh (within about five minutes) ends the same way.
+
+## Sign-in
+
+A token response is accepted under the same lock. If a different session is already stored, the
+client sends a best-effort `POST /auth/sign-out` for it first, so abandoned sessions do not fill the
+cap of 100 per user. An MFA challenge writes nothing.
+
+## Email sign-in and OAuth
+
+- `auth.email.start({ email, kind: "magic" | "otp" })` returns `{ id, browserSecret }`, whether or
+  not the address exists. `auth.email.complete({ id, browserSecret, code, kind })` returns
+  `signedIn` (tokens accepted under the lock, like a password sign-in) or `mfaRequired`.
+- `auth.oauth.start({ provider: "google" | "github" })` returns `{ authorizationUrl, state, nonce,
+  codeVerifier }`. `auth.oauth.callback({ provider, code, state, codeVerifier, nonce })` returns
+  `signedIn` or `mfaRequired`.
+- The kind and the provider are part of the path: any other value is a `bad_request` error and
+  nothing is sent.
+- The client keeps none of these values. Where the browser holds `browserSecret`, `state`, `nonce`
+  and `codeVerifier` between the start and the completion is up to the app (`@vitral-dev/auth-ui`
+  does it, see below). `codeVerifier`, `nonce` and `state` are redacted from error messages like the
+  other secrets.
+- New error codes for texts that used to be `rejected`: `email_not_verified` (`email no
+  verificado`), `account_linked` (`this account is already linked`, `could not link the account`),
+  `oauth_invalid` (`state`, `pkce`, `invalid nonce`), `provider_unavailable`, `expired` (`solicitud
+  expired`), `method_unavailable` (`oauth is not configured`, `passkey is not configured`),
+  `factor_active`, `reauth_required`, `too_many_passkeys`, and `bad_request` (`invalid data`).
+
+## Not in the client yet
+
+TOTP enroll, backup-code regeneration, removal and step-up, and passkeys have no wrappers. They use
+`auth.request(...)` (with `{ bearer: true }` where the route needs it) plus
+`auth.acceptSignInResponse(...)` for a route that signs in. In proxy mode they go through the proxy
+the same way.
+
+TOTP enroll and enroll complete, like passkey register and remove, need a sign-in from the last 10
+minutes. An older session gets `reauth_required`: ask the user to sign in again, or to step up with
+a passkey, and repeat the request.
+
+## UI forms (`@vitral-dev/auth-ui`)
+
+`ui/auth-ui/` is a private React package of headless forms over an `AuthClient` interface, with a
+Vitral adapter (this client, proxy or direct) and a structural Better Auth adapter. See
+`ui/auth-ui/README.md`. What each form calls on Vitral:
+
+| Form | Routes |
+|---|---|
+| `SignInForm` | `/auth/password/sign-in` |
+| `SignUpForm` → `VerifyEmailForm` | `/auth/password/sign-up`, then `/auth/password/verify` with the 8-digit code |
+| `PasswordResetRequestForm` → `PasswordResetForm` | `/auth/password/recovery`, then `/auth/password/recovery/complete` |
+| `EmailSignInForm kind="otp"` | `/auth/email/otp`, then `/auth/email/otp/complete` |
+| `EmailSignInForm kind="magic"` → `MagicLinkCallback` | `/auth/email/magic`; the link page calls `/auth/email/magic/complete` |
+| `TwoFactorForm` | `/auth/totp/verify` (code or backup code) |
+| `OAuthButtons` → `OAuthCallback` | `/auth/oauth/{p}/start`; the redirect URI page calls `/auth/oauth/{p}/callback` |
+| `SignOutButton` | `/auth/sign-out` |
+
+Where the browser-held secrets live:
+
+- **Sign-up, recovery and email OTP** (`id`, `browserSecret`): React memory only, inside the pending
+  value the form holds. A reload starts over.
+- **Magic link** (`id → browserSecret`): `localStorage`, key `vitral-auth-ui:v1:magic:<id>`, 1 hour
+  (the engine's TTL), at most 5 entries, deleted on success, kept after a wrong code (the engine
+  keeps that row too). The email click opens a new tab, so `sessionStorage` would not reach it.
+  A link opened in another browser is `wrong_browser`. XSS can read it, the same trade-off as the
+  refresh token in direct mode.
+- **OAuth** (`state → provider, nonce, codeVerifier`): `sessionStorage`, key
+  `vitral-auth-ui:v1:oauth:<state>`, 10 minutes, read once and deleted before the callback request.
+  A callback opened in another tab is `oauth_failed`.
+- **MFA challenge** (`id`, `mfaToken`): React memory only. `SignInFlow` and `SignUpFlow` swap to the
+  second-factor form in place.
+- Never in a URL, and never the code from the email.
+
+## Org hooks (`client/orgs`, `@vitral-dev/auth-ui/orgs`)
+
+For `scenes/orgs/orgs.ts` (`docs/operations/orgs.md`). They talk to the engine over the
+`VitralClient` WebSocket (`subscribe` and `mutation`), not over `/auth/*`, so they work the same
+with a direct client, the proxy, or a provider JWT.
+
+- `client/orgs` (`@vitral-dev/orgs`, no dependencies, no React): `ORGS_FUNCTIONS`, the types of the
+  scene's `returns`, `ORGS_ROLES`, `ORGS_PERMISSIONS`, `assignableRoles`, `ORGS_SCENE_ERRORS` (engine
+  text → code, checked against the scene by a test), `createOrgsClient(client)` (`watch*` live reads
+  that pass `onError` through, so a removed member sees `forbidden`; every mutation returns
+  `{ ok, value } | { ok: false, error: { code, message, maybeApplied? } }`), `invitationRefFromUrl`
+  and `activeOrgStore()` (`localStorage` key `vitral-orgs:v1:active`, synced across tabs by the
+  `storage` event, memory when storage is missing).
+- `@vitral-dev/auth-ui/orgs`: `<OrgsProvider client activeOrgId? onActiveOrgChange?>`,
+  `useOrganizations`, `useActiveOrganization` (`{ org, setActive }`, checked against `orgs:mine`:
+  the stored choice, else the first org by name, else `null`; with `activeOrgId` the app owns it,
+  by id or slug, with no fallback), `useOrganization`, `useOrgPermissions`, `useMembers(orgId,
+  { pageSize })` (`loadMore` grows `numItems` up to 1000 on one subscription), `useInvitations`,
+  `useMyInvitations`, `useInvitationPreview(ref)` and `useOrgActions()`. Forms:
+  `CreateOrganizationForm`, `InviteMemberForm`, `MemberRoleForm` (role options come from
+  `orgs:myPermissions`), and `InvitationAccept` (preview, accept or decline). They use the slots,
+  classNames and catalogs of `AuthUIProvider` (form names `orgs-create`, `orgs-invite`, `orgs-role`,
+  `orgs-invitation`; messages under `orgs.*`).
+
+The invitation link carries its token in the URL fragment (`/invitation/{orgId}/{invitationId}#token`):
+it never reaches the app server or a `Referer`, and the hooks never store it.

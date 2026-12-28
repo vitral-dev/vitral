@@ -293,6 +293,10 @@ directory: adding `auth.config.json` takes a `-v "$PWD/.vitral-dev/scenes:/app/s
 only server keys can call functions: that is enough to test `"member"`, `{ role }` and `"self"`
 functions with `vitral run` (with a project key), but not a `"user"` function that needs an identity.
 A user becomes a member of a tenant through a row in `members` (via `memberAdd` with a project key, or an admin).
+With native auth, if the front end has a server, use the
+[HttpOnly cookie proxy](https://github.com/vitral-dev/vitral/blob/main/client/auth/README.md#apps-with-a-server-httponly-cookie-proxy)
+(`@vitral-dev/auth/server`), so the refresh token never reaches JavaScript. `web/` is a static SPA: there the
+token would be in `localStorage`, readable by any script on the page.
 Say what is missing instead of writing a login of your own.
 
 ## Safety

@@ -147,6 +147,8 @@ In this repo:
 
 - [docs/architecture.md](docs/architecture.md): queries, mutations and actions, authentication,
   tenants and access, clients, the WebSocket protocol and the HTTP API
+- [client/auth/README.md](client/auth/README.md): adding built-in auth to a web app, with the refresh
+  token in an HttpOnly cookie (apps with a server) or directly from a static SPA
 - [docs/self-host.md](docs/self-host.md): running it locally, deploying it, and the operations
   guides in [docs/operations/](docs/operations)
 - [docs/operations/external-writes.md](docs/operations/external-writes.md): live queries over rows

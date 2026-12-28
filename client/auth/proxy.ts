@@ -7,7 +7,7 @@ import { localStorageStorage, memoryStorage, storageKey, type TokenStorage } fro
 import { deploymentOrigin, jsonTransport, type AuthTransport } from "./transport";
 
 export interface ProxyTransportOptions {
-  /** The same `basePath` as the server, e.g. `/api/vitral-auth`. */
+  /** The same `basePath` as the server, e.g. `/api/auth`. */
   basePath: string;
   /** The app origin. Defaults to `globalThis.location.origin`. */
   origin?: string;
@@ -80,7 +80,8 @@ export type VitralProxyAuthOptions = Omit<VitralAuthOptions, "transport" | "stor
 };
 
 /**
- * Client in proxy mode. The record lives in memory (`refreshToken: null`); the cross-tab lock
+ * Client in proxy mode, recommended for any app with a server.
+ * The record lives in memory (`refreshToken: null`); the cross-tab lock
  * is Web Locks or, without them, a lease in localStorage; cross-tab notices use the same
  * `BroadcastChannel`. Browser-only: on the server it stays inert (see `browser`).
  */

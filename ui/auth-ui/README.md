@@ -1,7 +1,7 @@
 # @vitral-dev/auth-ui
 
 Headless React auth forms with es/en catalogs, over an `AuthClient` interface. The same forms run
-on Vitral native auth (`client/auth`, direct or through the cookie proxy) and on Better Auth.
+on Vitral native auth (`client/auth`, through the HttpOnly cookie proxy or direct) and on Better Auth.
 Licensed under MIT. Build and tarball check: `scripts/sdk/`.
 
 ## Entries
@@ -102,13 +102,24 @@ bundled `en`, then the key. Overrides merge key by key. Interpolation is `{name}
 
 ## Vitral
 
+For an app with a server (Next.js, SvelteKit, Remix, Hono, Express, Bun, …), use the HttpOnly cookie
+proxy: the refresh token never reaches JavaScript. Mount `createVitralAuthServer` on `/api/auth`
+([server route](../../client/auth/README.md#apps-with-a-server-httponly-cookie-proxy)), then in the browser:
+
 ```ts
-import { createVitralAuth } from "@vitral-dev/auth";            // or createVitralProxyAuth({ url, basePath })
+import { createVitralProxyAuth } from "@vitral-dev/auth";
 import { createVitralAdapter } from "@vitral-dev/auth-ui/vitral";
 
-const auth = createVitralAuth({ url: "https://api.example.com" });
+const auth = createVitralProxyAuth({ url: "https://api.example.com", basePath: "/api/auth" });
 const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp", "google", "totp"] });
 ```
+
+With server rendering, create both lazily in the browser, as the
+[client README](../../client/auth/README.md#2-the-browser-client) shows.
+
+A static SPA without a server uses direct mode, `createVitralAuth({ url })`, with the same adapter. The
+refresh token is then in `localStorage`, where an XSS can read it
+([trade-off](../../client/auth/README.md#static-spas-without-a-server-direct-mode)).
 
 - `methods` must match `native.methods` in `auth.config.json`: there is no discovery route.
   Default `["password"]`. `totp` does not have to be listed for `TwoFactorForm` to work: the verify
@@ -127,7 +138,7 @@ const client = createVitralAdapter({ auth, methods: ["password", "magic", "otp",
   Use `SignInFlow`/`SignUpFlow`, which swap to `TwoFactorForm` in place. An app that routes to its
   own two-factor page must keep the challenge in its own state: it survives a client-side
   navigation, not a reload.
-- Proxy mode uses the same adapter and the same browser store; the proxy only holds cookies.
+- Both modes use the same adapter and the same browser store; the proxy only holds cookies.
 
 ## Better Auth
 

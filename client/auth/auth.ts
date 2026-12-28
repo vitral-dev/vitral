@@ -1039,6 +1039,11 @@ export class VitralAuthClient implements AuthClient {
   }
 }
 
+/**
+ * Direct mode, for static SPAs without a server: the refresh token is in `localStorage` by default,
+ * where any script on the page can read it. An app with a server should use `createVitralProxyAuth`
+ * with `@vitral-dev/auth/server`, which keeps it in an HttpOnly cookie.
+ */
 export function createVitralAuth(opts: VitralAuthOptions): VitralAuthClient {
   return new VitralAuthClient(opts);
 }

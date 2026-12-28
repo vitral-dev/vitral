@@ -1,5 +1,5 @@
-// `@vitral-dev/auth-ui/vitral`: the forms over the Vitral auth client, direct or through
-// the auth proxy. The only entry that loads the auth client.
+// `@vitral-dev/auth-ui/vitral`: the forms over the Vitral auth client, through the auth proxy
+// or direct. The only entry that loads the auth client.
 import { PROVIDERS, type AuthCapabilities, type Provider } from "../core/capabilities";
 import {
   fail,
@@ -23,7 +23,7 @@ export { browserPendingStore, memoryPendingStore, type PendingStore } from "./pe
 export type VitralMethod = "password" | "magic" | "otp" | "google" | "github" | "totp";
 
 export interface VitralAdapterOptions {
-  /** `createVitralAuth(...)` or `createVitralProxyAuth(...)`. */
+  /** `createVitralProxyAuth(...)` (recommended: apps with a server) or `createVitralAuth(...)` (static SPAs). */
   auth: VitralAuthClient;
   /** Same as `native.methods` in `auth.config.json` (there is no discovery route). Default `["password"]`. */
   methods?: readonly VitralMethod[];

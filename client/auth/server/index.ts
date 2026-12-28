@@ -1,5 +1,5 @@
-// `@vitral-dev/auth/server`: the SSR adapter (Next.js or any other server with standard
-// `Request`/`Response`). It imports neither `next` nor anything browser-only.
+// `@vitral-dev/auth/server`: the HttpOnly cookie proxy and the SSR session reader, for Next.js or any
+// other server with standard `Request`/`Response`. It imports neither `next` nor anything browser-only.
 import { resolveOptions, type VitralAuthServerOptions } from "./config";
 import type { CookieNames, CookieSource } from "./cookies";
 import { jwksCache } from "./jwks";
@@ -7,7 +7,7 @@ import { createProxy } from "./proxy";
 import { createSessionReader, type SessionOptions, type SessionStatus, type VitralSession } from "./session";
 
 export interface VitralAuthServer {
-  /** Route handler: `export const { GET, POST } = vitralAuth;` in `app/api/vitral-auth/[...path]/route.ts`. */
+  /** Route handler: `export const { GET, POST } = vitralAuth;` in `app/api/auth/[...path]/route.ts`. */
   GET(req: Request): Promise<Response>;
   POST(req: Request): Promise<Response>;
   /** `signedIn`, `stale` (a refresh cookie exists, the browser will restore), or `signedOut`. Never refreshes. */
@@ -18,6 +18,10 @@ export interface VitralAuthServer {
   cookieNames: CookieNames;
 }
 
+/**
+ * The app's side of proxy mode: mount `GET` and `POST` on every path under `basePath`, and use
+ * `createVitralProxyAuth` with the same `basePath` in the browser. Throws if an option is not valid.
+ */
 export function createVitralAuthServer(o: VitralAuthServerOptions): VitralAuthServer {
   const cfg = resolveOptions(o);
   const proxy = createProxy(cfg);
