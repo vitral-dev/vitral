@@ -26,6 +26,7 @@ use webauthn_rs::prelude::{
 
 use crate::auth::AuthConfig;
 use crate::auth_audit::{self, Event};
+use crate::auth_device::Device;
 use crate::auth_http::{account_ok, allowed_origin, error, finish, json_body, json_ok, open_native, require_recent};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
 use crate::auth_notice::{self, Notice};
@@ -616,14 +617,14 @@ async fn authenticate_complete_tx(
     let Some(challenge) = lock_challenge(&mut tx, &input.id).await.map_err(Fail::Response)? else {
         return Err(Fail::Response(bad(StatusCode::BAD_REQUEST, MSG_BAD)));
     };
-    let step = match challenge.kind.as_str() {
-        KIND_AUTHENTICATE => None,
+    let grant = match challenge.kind.as_str() {
+        KIND_AUTHENTICATE => Grant::SignIn(Device::from_headers(headers)),
         KIND_STEP_UP => {
             let (user, sid) = native_session(engine, headers).await.map_err(Fail::Response)?;
             if challenge.user_id.as_deref() != Some(user.as_str()) || preview.user_id != user {
                 return Err(Fail::Response(bad(StatusCode::BAD_REQUEST, MSG_BAD)));
             }
-            Some((user, sid))
+            Grant::StepUp { user, sid }
         }
         _ => return Err(Fail::Response(bad(StatusCode::BAD_REQUEST, MSG_BAD))),
     };
@@ -664,9 +665,24 @@ async fn authenticate_complete_tx(
     if auth_session::user_disabled(&mut *tx, &row.user_id).await.map_err(fail_db)? {
         return reject_assertion(tx, &input.id, &row.user_id, StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN").await;
     }
-    let body = accept_assertion(engine, &mut tx, &input.id, &row, keyed, &result, step).await?;
+    let accepted = accept_assertion(engine, &mut tx, &input.id, &row, keyed, &result, grant).await?;
     tx.commit().await.map_err(fail_db)?;
-    Ok(body)
+    Ok(match accepted {
+        Accepted::SignIn(ready) => auth_totp::committed_body(ready),
+        Accepted::StepUp(access) => json!({ "accessToken": access }),
+    })
+}
+
+/// What the assertion was asked for: a session, or a fresh access token for the one that is open.
+enum Grant {
+    SignIn(Device),
+    StepUp { user: String, sid: String },
+}
+
+/// What [`Grant`] turned into, before the commit.
+enum Accepted {
+    SignIn(SignInReady),
+    StepUp(String),
 }
 
 async fn accept_assertion(
@@ -676,8 +692,8 @@ async fn accept_assertion(
     row: &KeyRow,
     mut passkey: Passkey,
     result: &webauthn_rs::prelude::AuthenticationResult,
-    step: Option<(String, String)>,
-) -> Result<Value, Fail> {
+    grant: Grant,
+) -> Result<Accepted, Fail> {
     passkey.update_credential(result);
     let new_counter = i64::from(result.counter());
     let wrote = sqlx::query(
@@ -697,36 +713,33 @@ async fn accept_assertion(
     }
     consume_challenge(tx, challenge_id).await.map_err(Fail::Response)?;
     let profile = profile_of(tx, &row.user_id).await.map_err(Fail::Response)?;
-    issued_body(engine, tx, &row.user_id, &profile, step).await
+    issue(engine, tx, &row.user_id, &profile, grant).await
 }
 
-async fn issued_body(
+async fn issue(
     engine: &Engine,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: &str,
     profile: &Map<String, Value>,
-    step: Option<(String, String)>,
-) -> Result<Value, Fail> {
-    if let Some((user, sid)) = step {
-        let access = engine
+    grant: Grant,
+) -> Result<Accepted, Fail> {
+    match grant {
+        Grant::StepUp { user, sid } => engine
             .auth()
             .issue_access_token_amr(&user, &sid, profile, Some(&["passkey"]))
             .await
+            .map(Accepted::StepUp)
             .map_err(|_| {
                 eprintln!("vitral: auth passkey: could not sign the token");
                 Fail::Response(internal())
-            })?;
-        return Ok(json!({ "accessToken": access }));
-    }
-    match auth_totp::finish_sign_in(engine, tx, user_id, "passkey", profile).await {
-        Ok(SignInReady::Tokens { access_token, refresh_token }) => {
-            Ok(json!({ "accessToken": access_token, "refreshToken": refresh_token }))
-        }
-        Ok(SignInReady::Mfa { id, token }) => Ok(json!({ "mfaRequired": true, "id": id, "mfaToken": token })),
-        Err(err) => {
-            let (status, message) = gate_http(&err);
-            Err(Fail::Response(bad(status, message)))
-        }
+            }),
+        Grant::SignIn(device) => auth_totp::finish_sign_in(engine, tx, user_id, "passkey", profile, device)
+            .await
+            .map(Accepted::SignIn)
+            .map_err(|err| {
+                let (status, message) = gate_http(&err);
+                Fail::Response(bad(status, message))
+            }),
     }
 }
 

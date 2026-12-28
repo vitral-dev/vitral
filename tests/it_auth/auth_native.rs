@@ -109,6 +109,7 @@ async fn open_session(pool: &sqlx::PgPool, user: &str, sid: &str) {
             user_id: user.to_string(),
             session_id: Some(sid.to_string()),
             refresh_token: None,
+            device: Default::default(),
         },
     )
     .await

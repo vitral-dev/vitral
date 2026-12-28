@@ -24,6 +24,8 @@ const MAX_UPSTREAM_BYTES = 64 * 1024;
 const BEARER_MARGIN_SEC = 10;
 /** Signing out the previous session after a new sign-in is best-effort with this cap. */
 const OLD_SESSION_SIGNOUT_MS = 2000;
+/** The engine reads no more than this of a `User-Agent`. */
+const MAX_USER_AGENT_CHARS = 512;
 const BEARER_RE = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)$/;
 
 type Upstream = { status: number; body: unknown; retryAfter?: string };
@@ -38,6 +40,8 @@ type Ctx = {
   /** Well-formed bearer from the `Authorization` header. */
   bearer?: string;
   clientIp?: string;
+  /** The browser's `User-Agent`, cleaned. The engine keeps only a browser and OS summary of it. */
+  userAgent?: string;
   setCookies: string[];
 };
 
@@ -114,6 +118,13 @@ function parseJson(bytes: Uint8Array): unknown {
   }
 }
 
+/** Printable ASCII only and at most `MAX_USER_AGENT_CHARS`. Undefined when nothing is left. */
+function cleanUserAgent(raw: string | null): string | undefined {
+  if (raw === null) return undefined;
+  const text = raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, MAX_USER_AGENT_CHARS).trim();
+  return text === "" ? undefined : text;
+}
+
 type Claims = { sub: string; sid: string; exp: number; iat?: number };
 
 function claimsOf(token: unknown): Claims | null {
@@ -157,12 +168,13 @@ export function createProxy(cfg: ResolvedConfig): ProxyHandler {
   async function upstream(
     method: "GET" | "POST",
     path: string,
-    o: { body?: unknown; bearer?: string; clientIp?: string; timeoutMs: number },
+    o: { body?: unknown; bearer?: string; clientIp?: string; userAgent?: string; timeoutMs: number },
   ): Promise<Upstream | null> {
     const headers = new Headers({ accept: "application/json" });
     if (method === "POST") headers.set("content-type", "application/json");
     if (o.bearer) headers.set("authorization", `Bearer ${o.bearer}`);
     if (o.clientIp) headers.set(cfg.clientIpHeader, o.clientIp);
+    if (o.userAgent) headers.set("user-agent", o.userAgent);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), o.timeoutMs);
     try {
@@ -198,6 +210,7 @@ export function createProxy(cfg: ResolvedConfig): ProxyHandler {
       body: o.body,
       bearer: o.bearer,
       clientIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
       timeoutMs: o.timeoutMs ?? cfg.timeoutMs,
     }).then((res) => {
       if (res?.status === 429 && cfg.clientIp === "none" && !warnedNoIp) {
@@ -253,6 +266,7 @@ export function createProxy(cfg: ResolvedConfig): ProxyHandler {
       body: {},
       bearer,
       clientIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
       timeoutMs: OLD_SESSION_SIGNOUT_MS,
     }).then(
       () => undefined,
@@ -424,6 +438,7 @@ export function createProxy(cfg: ResolvedConfig): ProxyHandler {
       access: cookies.access,
       bearer,
       clientIp: clientIpOf(req),
+      userAgent: cleanUserAgent(req.headers.get("user-agent")),
       setCookies: [],
     };
     let reply: Reply;

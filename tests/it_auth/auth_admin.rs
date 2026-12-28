@@ -418,6 +418,7 @@ async fn disable_between_check_and_insert_leaves_no_session() {
         user_id: "usr_r".into(),
         session_id: None,
         refresh_token: Some("refresh-test-race-0001".into()),
+        device: Default::default(),
     };
 
     // Sign-in has already read `disabled_at` (null) and the disable commits before the insert: the

@@ -16,6 +16,8 @@ const ACCESS = "__Host-vitral-access";
 const AUDIENCE = "vitral-auth-c1";
 const CLIENT_IP = "203.0.113.10";
 const PASSWORD = "secure-test-password-2";
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 let engine: TestServer | null = null;
 let proxy: VitralAuthServer | null = null;
@@ -68,6 +70,7 @@ function browser() {
     const headers = new Headers(init?.headers);
     headers.set("origin", APP);
     headers.set("sec-fetch-site", "same-origin");
+    headers.set("user-agent", USER_AGENT);
     const cookie = jar.header();
     if (cookie) headers.set("cookie", cookie);
     requests += 1;
@@ -217,6 +220,21 @@ test("3. three forced refreshes in a row each rotate; the session stays in the l
   }
   const listed = await a.listSessions();
   expect(listed.find((s) => s.current)?.id).toBe(shared.sid);
+}, 30_000);
+
+test("3b. the engine sees the browser behind the proxy; closing the other sessions keeps the cookies", async () => {
+  const b = shared.b!;
+  const a = shared.a!;
+  const other = browser().tab();
+  expect((await other.signIn.password({ email, password: PASSWORD })).status).toBe("signedIn");
+  const listed = await a.listSessions();
+  expect(listed.map((s) => s.device)).toEqual(["Chrome on Windows", "Chrome on Windows"]);
+  expect(await a.revokeOtherSessions()).toEqual({ revoked: 1 });
+  expect((await a.listSessions()).map((s) => s.id)).toEqual([shared.sid]);
+  expect(b.jar.get(REFRESH)).toBeDefined();
+  expect(b.jar.get(ACCESS)).toBeDefined();
+  expect(a.getState().status).toBe("signedIn");
+  await expect(other.listSessions()).rejects.toMatchObject({ code: "not_logged_in" });
 }, 30_000);
 
 test("4. five raw refreshes at once with the same cookie (no lock): all 200 with the same successor", async () => {

@@ -18,6 +18,7 @@ export const PROXY_ROUTES: ReadonlyMap<string, ProxyRoute> = new Map<string, Pro
   ["/auth/sign-out", post("signout")],
   ["/auth/sessions", Object.freeze({ method: "GET", kind: "plain" } as const)],
   ["/auth/sessions/revoke", post()],
+  ["/auth/sessions/revoke-others", post()],
   ["/auth/password/sign-up", post()],
   ["/auth/password/verify", post()],
   ["/auth/password/sign-in", post()],

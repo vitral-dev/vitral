@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::auth_audit::{self, Event};
+use crate::auth_device::Device;
 use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok, subject, user_identity};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
 use crate::auth_notice::{self, Notice};
@@ -80,6 +81,7 @@ struct VerifyHook {
     id: String,
     secret_hash: String,
     code_hash: String,
+    device: Device,
     state: Mutex<Option<VerifyState>>,
     issued: Mutex<Option<crate::auth_totp::SignInReady>>,
 }
@@ -171,6 +173,7 @@ pub async fn verify_email(
         id,
         secret_hash,
         code_hash,
+        device: Device::from_headers(&headers),
         state: Mutex::new(None),
         issued: Mutex::new(None),
     };
@@ -185,7 +188,7 @@ pub async fn verify_email(
                 return finish(origin.as_deref(), error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
             };
             give_back(&engine, &spent).await;
-            finish(origin.as_deref(), json_ok(crate::auth_totp::ready_body(&issued)))
+            finish(origin.as_deref(), json_ok(crate::auth_totp::committed_body(issued)))
         }
         Err(err) => finish(origin.as_deref(), mutation_error(err)),
     }
@@ -268,7 +271,7 @@ pub async fn sign_in(
     } else {
         None
     };
-    match sign_in_tx(&engine, &cred, replacement.as_deref()).await {
+    match sign_in_tx(&engine, &cred, replacement.as_deref(), Device::from_headers(&headers)).await {
         Ok(body) => {
             give_back(&engine, &spent).await;
             finish(origin.as_deref(), json_ok(body))
@@ -470,7 +473,7 @@ impl AttemptHook for VerifyHook {
             insert_email(tx, &state.email, user_id).await?;
             let mut profile = Map::new();
             profile.insert("email".into(), Value::String(state.email));
-            let ready = crate::auth_totp::finish_sign_in(&self.engine, tx, user_id, "password", &profile)
+            let ready = crate::auth_totp::finish_sign_in(&self.engine, tx, user_id, "password", &profile, self.device)
                 .await
                 .map_err(gate_hook)?;
             *self.issued.lock().unwrap_or_else(|err| err.into_inner()) = Some(ready);
@@ -591,7 +594,12 @@ async fn finish_password_change(
     Ok(())
 }
 
-async fn sign_in_tx(engine: &Engine, cred: &Cred, replacement: Option<&str>) -> Result<Value, Box<Response>> {
+async fn sign_in_tx(
+    engine: &Engine,
+    cred: &Cred,
+    replacement: Option<&str>,
+    device: Device,
+) -> Result<Value, Box<Response>> {
     let mut tx = engine.pool().begin().await.map_err(db_response)?;
     // Recovery may commit a different password while the outside PHC is being
     // verified. FOR SHARE makes it wait on its UPDATE: the revoke runs afterwards,
@@ -639,7 +647,8 @@ async fn sign_in_tx(engine: &Engine, cred: &Cred, replacement: Option<&str>) -> 
             return Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")));
         }
     }
-    let ready = match crate::auth_totp::finish_sign_in(engine, &mut tx, &cred.user_id, "password", &profile).await {
+    let signed = crate::auth_totp::finish_sign_in(engine, &mut tx, &cred.user_id, "password", &profile, device).await;
+    let ready = match signed {
         Ok(ready) => ready,
         // A disable that committed after the check above: enrollment sees it under the per-user
         // lock. Same message as a wrong password, like the check above.
@@ -651,7 +660,7 @@ async fn sign_in_tx(engine: &Engine, cred: &Cred, replacement: Option<&str>) -> 
         Err(err) => return Err(gate_response(err)),
     };
     tx.commit().await.map_err(db_response)?;
-    Ok(crate::auth_totp::ready_body(&ready))
+    Ok(crate::auth_totp::committed_body(ready))
 }
 
 /// Stores the new password and closes the user's other sessions. `sid`, the session that asked,

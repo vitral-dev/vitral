@@ -13,6 +13,7 @@ mod auth_admin;
 mod auth_admin_secrets;
 mod auth_alerts;
 mod auth_bot;
+mod auth_device;
 mod auth_email;
 mod auth_import;
 mod auth_incident;

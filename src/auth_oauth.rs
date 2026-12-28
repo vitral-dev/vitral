@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::auth_audit::{self, Event};
+use crate::auth_device::Device;
 use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
 use crate::auth_notice::{self, Notice};
@@ -358,6 +359,7 @@ struct CreateHook {
     account_id: String,
     email: String,
     name: Option<String>,
+    device: Device,
     issued: Mutex<Option<crate::auth_totp::SignInReady>>,
 }
 
@@ -507,7 +509,7 @@ async fn callback(provider: Provider, engine: Arc<Engine>, peer: SocketAddr, req
             return finish(origin.as_deref(), error(StatusCode::BAD_REQUEST, MSG_PROVIDER));
         }
     };
-    finish(origin.as_deref(), complete(engine, provider, profile, &ip).await)
+    finish(origin.as_deref(), complete(engine, provider, profile, &ip, Device::from_headers(&headers)).await)
 }
 
 fn fate_error(fate: RequestFate) -> Response {
@@ -521,7 +523,7 @@ fn fate_error(fate: RequestFate) -> Response {
     error(StatusCode::BAD_REQUEST, message)
 }
 
-async fn complete(engine: Arc<Engine>, provider: Provider, profile: Profile, ip: &str) -> Response {
+async fn complete(engine: Arc<Engine>, provider: Provider, profile: Profile, ip: &str, device: Device) -> Response {
     let raw = profile.email.clone();
     if !profile.email_verified {
         return reject_unverified(&engine, raw.as_deref()).await;
@@ -530,7 +532,7 @@ async fn complete(engine: Arc<Engine>, provider: Provider, profile: Profile, ip:
         return reject_unverified(&engine, raw.as_deref()).await;
     };
     let name = profile_name(profile.name);
-    match sign_in_verified(&engine, provider, &profile.account_id, &email, name).await {
+    match sign_in_verified(&engine, provider, &profile.account_id, &email, name, device).await {
         Ok(body) => {
             refund_ip(&engine, ip).await;
             json_ok(body)
@@ -556,6 +558,7 @@ async fn sign_in_verified(
     account_id: &str,
     email: &str,
     name: Option<String>,
+    device: Device,
 ) -> Result<Value, Box<Response>> {
     let account_user = find_account(engine.pool(), provider, account_id).await.map_err(|_| {
         log_db();
@@ -569,9 +572,9 @@ async fn sign_in_verified(
     take_account(engine, &subject).await?;
     let body = if account_user.is_none() && email_user.is_none() {
         let callback = require_create_user(engine)?;
-        create_user(engine, provider, account_id, email, name, &callback).await?
+        create_user(engine, provider, account_id, email, name, device, &callback).await?
     } else {
-        existing_user(engine, provider, account_id, email, name).await?
+        existing_user(engine, provider, account_id, email, name, device).await?
     };
     refund_account(engine, &subject).await;
     Ok(body)
@@ -583,6 +586,7 @@ async fn create_user(
     account_id: &str,
     email: &str,
     name: Option<String>,
+    device: Device,
     callback: &str,
 ) -> Result<Value, Box<Response>> {
     let hook = CreateHook {
@@ -591,6 +595,7 @@ async fn create_user(
         account_id: account_id.to_string(),
         email: email.to_string(),
         name,
+        device,
         issued: Mutex::new(None),
     };
     let args = json!({ "email": email });
@@ -602,7 +607,7 @@ async fn create_user(
                 eprintln!("vitral: oauth: sign-up did not return a token");
                 return Err(Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")));
             };
-            Ok(crate::auth_totp::ready_body(&issued))
+            Ok(crate::auth_totp::committed_body(issued))
         }
         Err(err) => Err(Box::new(mutation_error(err))),
     }
@@ -614,6 +619,7 @@ async fn existing_user(
     account_id: &str,
     email: &str,
     name: Option<String>,
+    device: Device,
 ) -> Result<Value, Box<Response>> {
     let mut tx = engine.pool().begin().await.map_err(|_| internal_response())?;
     lock_pair(&mut tx, provider, account_id, email).await.map_err(|_| internal_response())?;
@@ -653,14 +659,14 @@ async fn existing_user(
         notice = Some(auth_notice::queue(engine, &mut tx, &user_id, linked).await);
     }
     let profile = access_profile(email, include_email, &name);
-    let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, provider.as_str(), &profile)
+    let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, provider.as_str(), &profile, device)
         .await
         .map_err(|err| hook_response(gate_hook(err)))?;
     tx.commit().await.map_err(|_| internal_response())?;
     if let Some(notice) = notice {
         notice.committed();
     }
-    Ok(crate::auth_totp::ready_body(&ready))
+    Ok(crate::auth_totp::committed_body(ready))
 }
 
 impl AttemptHook for CreateHook {
@@ -705,6 +711,7 @@ impl AttemptHook for CreateHook {
                 user_id,
                 self.provider.as_str(),
                 &profile,
+                self.device,
             )
             .await
             .map_err(gate_hook)?;

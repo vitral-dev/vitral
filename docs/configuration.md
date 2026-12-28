@@ -117,7 +117,8 @@ strings: one colon, and each side non-empty ASCII letters, digits, `_`, or `-`.
 that needs the callback fails the request when it is missing, or when `createUser` is not an
 `internalMutation`, or when `sendEmail` is not an `internalAction`. Magic-link and email OTP
 start need `sendEmail` as an `internalAction` and do not call `createUser`. Security notices use
-`sendEmail` too, but a change goes ahead without one
+`sendEmail` too, but a change or a sign-in goes ahead without one, and `new_device` needs a
+`device` argument
 ([auth area](operations/auth-area.md#security-notices)). `native.methods`
 stores `password`, `google`, `github`, `magic`, `otp`, `totp`, and `passkey` the same way: the string
 is kept and each route checks its own name. Password routes need `password`. Email routes

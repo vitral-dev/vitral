@@ -31,7 +31,7 @@ internalMutation("users:createFromAuth", {
 });
 
 internalAction("email:sendAuthEmail", {
-  args: { email: v.string(), template: v.string(), code: v.optional(v.string()), id: v.optional(v.string()) },
+  args: { email: v.string(), template: v.string(), code: v.optional(v.string()), id: v.optional(v.string()), device: v.optional(v.string()) },
   handler: async () => null,
 });
 
@@ -268,6 +268,7 @@ pub async fn seed_session(server: &TestServer, user_id: &str, refresh: &str) -> 
             user_id: user_id.to_string(),
             session_id: None,
             refresh_token: Some(refresh.to_string()),
+            device: Default::default(),
         },
     )
     .await
@@ -281,12 +282,21 @@ pub async fn seed_session(server: &TestServer, user_id: &str, refresh: &str) -> 
 }
 
 pub async fn sign_in(base: &str, email: &str, password: &str) -> Reply {
+    sign_in_with(base, email, password, &[]).await
+}
+
+/// [`sign_in`] with that `User-Agent`.
+pub async fn sign_in_from(base: &str, email: &str, user_agent: &str) -> Reply {
+    sign_in_with(base, email, PASSWORD, &[("user-agent", user_agent)]).await
+}
+
+async fn sign_in_with(base: &str, email: &str, password: &str, headers: &[(&str, &str)]) -> Reply {
     send(
         "POST",
         &format!("{base}/auth/password/sign-in"),
         None,
         Some(json!({"email": email, "password": password}).to_string().into_bytes()),
-        &[],
+        headers,
     )
     .await
 }
@@ -307,7 +317,8 @@ pub async fn count(pool: &sqlx::PgPool, sql: &str) -> i64 {
 }
 
 /// Templates of the pending security notices for that address, oldest first. A notice is a
-/// `sendEmail` job with `email` and `template` and nothing else: no code, no token, no id.
+/// `sendEmail` job with `email` and `template` and nothing else: no code, no token, no id. Only
+/// `new_device` adds `device`.
 pub async fn notices(pool: &sqlx::PgPool, email: &str) -> Vec<String> {
     let rows: Vec<(String, sqlx::types::Json<Value>)> = sqlx::query_as(
         "SELECT status, args FROM jobs WHERE name = 'email:sendAuthEmail' AND args->>'email' = $1 \
@@ -323,8 +334,13 @@ pub async fn notices(pool: &sqlx::PgPool, email: &str) -> Vec<String> {
             assert_eq!(status, "pending");
             let mut keys: Vec<&str> = args.as_object().unwrap().keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["email", "template"]);
-            args["template"].as_str().unwrap().to_string()
+            let template = args["template"].as_str().unwrap();
+            let expected: &[&str] = match template {
+                "new_device" => &["device", "email", "template"],
+                _ => &["email", "template"],
+            };
+            assert_eq!(keys, expected);
+            template.to_string()
         })
         .collect()
 }
@@ -426,6 +442,11 @@ async fn read_start_line(socket: &mut tokio::net::TcpStream) -> Result<String, (
 
 /// Full GitHub OAuth flow against the mock. Returns the callback body.
 pub async fn github_sign_in(base: &str) -> Reply {
+    github_sign_in_with(base, &[]).await
+}
+
+/// [`github_sign_in`] with those headers on the callback.
+pub async fn github_sign_in_with(base: &str, headers: &[(&str, &str)]) -> Reply {
     let started = send(
         "POST",
         &format!("{base}/auth/oauth/github/start"),
@@ -450,7 +471,7 @@ pub async fn github_sign_in(base: &str) -> Reply {
             .to_string()
             .into_bytes(),
         ),
-        &[],
+        headers,
     )
     .await
 }

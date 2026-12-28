@@ -1,6 +1,7 @@
 //! Sessions and refresh tokens. The plaintext token is not stored, is not written to the log,
-//! and does not enter `auth_audit.meta`. The `auth_sessions` row is written on create and on revoke:
-//! a refresh only touches `auth_refresh_tokens`, so a liveness read does not wake the session.
+//! and does not enter `auth_audit.meta`. The `auth_sessions` row is written on create, on revoke,
+//! and at most once per [`LAST_SEEN_THROTTLE_SECS`] to move `last_seen_at`. That last write has no
+//! `commits` row, so it does not wake the live queries that read the session.
 //!
 //! The same successor during the grace window lives in this process's memory (one replica). If the
 //! process restarts inside the window, another successor is not issued and the session is not revoked.
@@ -19,6 +20,7 @@ use sqlx::PgPool;
 
 use crate::anno::Change;
 use crate::auth::AuthConfig;
+use crate::auth_device::Device;
 use crate::mutate::StepErr;
 use crate::sequence::Kick;
 
@@ -33,6 +35,12 @@ pub const GRACE_SECS: i64 = 5;
 pub const MAX_SESSIONS_PER_USER: i64 = 100;
 /// Refresh tokens in the `issued` state at the same time, per session.
 pub const MAX_ISSUED_REFRESH: i64 = 3;
+/// `last_seen_at` is written at most once per this window and session, so an authenticated request
+/// does not normally write to Postgres. The value can be this much behind.
+pub const LAST_SEEN_THROTTLE_SECS: i64 = 5 * 60;
+
+const SWEEP_BATCH: i64 = 5000;
+const SWEEP_MAX_BATCHES: i64 = 8;
 
 /// Per-session lock. 7243001 is indexes, 7243002 crons, 7243003 views, 7243004 keys.
 const SESSION_LOCK_CLASS: i32 = 7_243_005;
@@ -50,12 +58,16 @@ pub struct NewSession {
     pub user_id: String,
     pub session_id: Option<String>,
     pub refresh_token: Option<String>,
+    pub device: Device,
 }
 
 /// Newly created session. The plaintext refresh is exposed through the method, and `Debug` redacts it.
 pub struct CreatedSession {
     pub session_id: String,
     pub user_id: String,
+    /// The user has other active sessions with a recorded device, and none has this one's summary.
+    /// False on the first session, so a sign-up is not a new device.
+    pub new_device: bool,
     refresh_token: String,
 }
 
@@ -70,6 +82,7 @@ impl std::fmt::Debug for CreatedSession {
         f.debug_struct("CreatedSession")
             .field("session_id", &self.session_id)
             .field("user_id", &self.user_id)
+            .field("new_device", &self.new_device)
             .field("refresh_token", &"<redacted>")
             .finish()
     }
@@ -106,6 +119,10 @@ pub struct SessionInfo {
     pub id: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// The device summary. `Unknown` on a session from before the column.
+    pub device: String,
+    /// At most [`LAST_SEEN_THROTTLE_SECS`] behind. `created_at` until the first write.
+    pub last_seen_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +187,15 @@ struct SessionRow {
     open: bool,
     revoked: bool,
     disabled: bool,
+    unseen: bool,
+}
+
+/// [`SESSION_OPEN_SQL`]. `unseen`: `last_seen_at` is due for a write.
+#[derive(sqlx::FromRow)]
+struct OpenRow {
+    open: bool,
+    user_id: String,
+    unseen: bool,
 }
 
 /// Hex SHA-256 of the refresh text (the value stored in `token_hash`).
@@ -184,6 +210,7 @@ pub async fn create_session(pool: &PgPool, user_id: &str) -> Result<CreatedSessi
             user_id: user_id.to_string(),
             session_id: None,
             refresh_token: None,
+            device: Device::default(),
         },
     )
     .await
@@ -222,11 +249,13 @@ pub(crate) async fn insert_new_session(tx: &mut Tx<'_>, new: NewSession) -> Resu
     if user_disabled(&mut **tx, &new.user_id).await.map_err(map_db)? {
         return Err(SessionErr::NotLoggedIn);
     }
-    let active: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM auth_sessions \
-         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+    let device = new.device.to_string();
+    let (active, recorded, same_device): (i64, i64, bool) = sqlx::query_as(
+        "SELECT count(*)::bigint, count(device)::bigint, coalesce(bool_or(device = $2), false) \
+         FROM auth_sessions WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(&new.user_id)
+    .bind(&device)
     .fetch_one(&mut **tx)
     .await
     .map_err(map_db)?;
@@ -234,12 +263,13 @@ pub(crate) async fn insert_new_session(tx: &mut Tx<'_>, new: NewSession) -> Resu
         return Err(SessionErr::TooManySessions);
     }
     sqlx::query(
-        "INSERT INTO auth_sessions (id, user_id, expires_at) \
-         VALUES ($1, $2, now() + ($3::bigint * interval '1 second'))",
+        "INSERT INTO auth_sessions (id, user_id, expires_at, device, last_seen_at) \
+         VALUES ($1, $2, now() + ($3::bigint * interval '1 second'), $4, now())",
     )
     .bind(&session_id)
     .bind(&new.user_id)
     .bind(SESSION_LIFETIME_SECS)
+    .bind(&device)
     .execute(&mut **tx)
     .await
     .map_err(|err| map_insert(err, SessionErr::DuplicateSession))?;
@@ -248,6 +278,7 @@ pub(crate) async fn insert_new_session(tx: &mut Tx<'_>, new: NewSession) -> Resu
     Ok(CreatedSession {
         session_id,
         user_id: new.user_id,
+        new_device: recorded > 0 && !same_device,
         refresh_token,
     })
 }
@@ -263,6 +294,21 @@ pub(crate) async fn revoke_others_in(tx: &mut Tx<'_>, user_id: &str, keep: &str)
     revoke_except_in(tx, user_id, Some(keep)).await
 }
 
+/// [`revoke_others_in`] for a user who asks to close their other sessions. `keep`, the session that
+/// asks, has to be open once the per-user lock is held: when two sessions ask at the same time, the
+/// second one finds itself revoked and fails, instead of closing the only session that was left.
+pub(crate) async fn revoke_others_from(tx: &mut Tx<'_>, user_id: &str, keep: &str) -> Result<Vec<i64>, SessionErr> {
+    if !valid_user(user_id) || !valid_sid(keep) {
+        return Err(SessionErr::NotFound);
+    }
+    lock_class(tx, USER_LOCK_CLASS, user_id).await?;
+    let kept = open_row(&mut **tx, keep).await.map_err(map_db)?;
+    if !kept.is_some_and(|row| row.open && row.user_id == user_id) {
+        return Err(SessionErr::NotLoggedIn);
+    }
+    revoke_others_in(tx, user_id, keep).await
+}
+
 async fn revoke_except_in(tx: &mut Tx<'_>, user_id: &str, keep: Option<&str>) -> Result<Vec<i64>, SessionErr> {
     if !valid_user(user_id) {
         return Err(SessionErr::BadInput);
@@ -273,7 +319,8 @@ async fn revoke_except_in(tx: &mut Tx<'_>, user_id: &str, keep: Option<&str>) ->
     lock_class(tx, USER_LOCK_CLASS, user_id).await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM auth_sessions \
-         WHERE user_id = $1 AND revoked_at IS NULL AND ($2::text IS NULL OR id <> $2) ORDER BY id",
+         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() \
+         AND ($2::text IS NULL OR id <> $2) ORDER BY id",
     )
     .bind(user_id)
     .bind(keep)
@@ -308,7 +355,7 @@ pub(crate) async fn revoke_everyone_in(tx: &mut Tx<'_>) -> Result<(usize, Vec<i6
         sqlx::query(sql).execute(&mut **tx).await.map_err(step_err)?;
     }
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "UPDATE auth_sessions SET revoked_at = now() WHERE revoked_at IS NULL RETURNING id, user_id",
+        "UPDATE auth_sessions SET revoked_at = now(), device = NULL, last_seen_at = NULL WHERE revoked_at IS NULL RETURNING id, user_id",
     )
     .fetch_all(&mut **tx)
     .await
@@ -467,7 +514,7 @@ pub async fn refresh(
         return Err(SessionErr::Invalid);
     };
     let session = load_session(&mut tx, &row.session_id).await?;
-    match row.state.as_str() {
+    let refreshed = match row.state.as_str() {
         "spent" | "dropped" => {
             let commit = revoke_reuse(&mut tx, &row.session_id, &hash, false).await?;
             finish_revoke(pool, kick, tx, commit).await?;
@@ -481,28 +528,106 @@ pub async fn refresh(
         "redeemed" => grace_replay(auth, tx, &hash, &row.session_id, &session, row.fresh).await,
         "issued" => rotate_issued(auth, tx, &hash, &row.session_id, &session, row.fresh).await,
         _ => Err(SessionErr::Invalid),
+    }?;
+    if session.is_some_and(|session| session.unseen) {
+        touch(pool, &row.session_id).await;
     }
+    Ok(refreshed)
 }
 
-/// The row exists, is not revoked, `expires_at` is still in the future, and the user is not
+/// `open`: the row exists, is not revoked, `expires_at` is still in the future, and the user is not
 /// disabled (`auth_users.disabled_at`). No extra leeway. With no `auth_users` row, the user
-/// counts as enabled. The second column is the session's owner.
+/// counts as enabled. `user_id` is the session's owner. `$2` is [`LAST_SEEN_THROTTLE_SECS`].
 const SESSION_OPEN_SQL: &str = "\
 SELECT (s.revoked_at IS NULL AND s.expires_at > now() AND NOT EXISTS ( \
     SELECT 1 FROM auth_users u WHERE u.user_id = s.user_id AND u.disabled_at IS NOT NULL \
-)), s.user_id FROM auth_sessions s WHERE s.id = $1";
+)) AS open, s.user_id, \
+(s.last_seen_at IS NULL OR s.last_seen_at < now() - ($2::bigint * interval '1 second')) AS unseen \
+FROM auth_sessions s WHERE s.id = $1";
+
+async fn open_row<'e, E>(executor: E, sid: &str) -> Result<Option<OpenRow>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query_as(SESSION_OPEN_SQL)
+        .bind(sid)
+        .bind(LAST_SEEN_THROTTLE_SECS)
+        .fetch_optional(executor)
+        .await
+}
 
 /// Whether `sid` is open and belongs to `user_id`, the token's subject. Another user's session
-/// is `Closed`, the same as one that does not exist.
+/// is `Closed`, the same as one that does not exist. It only reads: the fan-out asks this without
+/// the user doing anything. A request from the user goes through [`session_seen`].
 pub async fn session_live(pool: &PgPool, sid: &str, user_id: &str) -> Result<Live, sqlx::Error> {
-    if !valid_sid(sid) {
+    Ok(live_row(pool, sid, user_id).await?.map_or(Live::Closed, |_| Live::Open))
+}
+
+/// [`session_live`] for a request from the user: an open session also gets its `last_seen_at`
+/// moved, if [`LAST_SEEN_THROTTLE_SECS`] have passed since the last time.
+pub async fn session_seen(pool: &PgPool, sid: &str, user_id: &str) -> Result<Live, sqlx::Error> {
+    let Some(row) = live_row(pool, sid, user_id).await? else {
         return Ok(Live::Closed);
+    };
+    if row.unseen {
+        touch(pool, sid).await;
     }
-    let row: Option<(bool, String)> = sqlx::query_as(SESSION_OPEN_SQL).bind(sid).fetch_optional(pool).await?;
-    Ok(match row {
-        Some((true, owner)) if owner == user_id => Live::Open,
-        _ => Live::Closed,
-    })
+    Ok(Live::Open)
+}
+
+/// The row of `sid`, if it is open and belongs to `user_id`.
+async fn live_row(pool: &PgPool, sid: &str, user_id: &str) -> Result<Option<OpenRow>, sqlx::Error> {
+    if !valid_sid(sid) {
+        return Ok(None);
+    }
+    Ok(open_row(pool, sid).await?.filter(|row| row.open && row.user_id == user_id))
+}
+
+/// Moves `last_seen_at`. Best effort: a failure is logged and the request goes on. The condition is
+/// checked again under the row lock, so a burst of requests writes once and a session that was just
+/// revoked stays cleared. `SKIP LOCKED`: whoever holds the row is writing it or revoking it.
+async fn touch(pool: &PgPool, sid: &str) {
+    let wrote = sqlx::query(
+        "UPDATE auth_sessions SET last_seen_at = now() WHERE id = ( \
+             SELECT id FROM auth_sessions \
+             WHERE id = $1 AND revoked_at IS NULL AND expires_at > now() \
+               AND (last_seen_at IS NULL OR last_seen_at < now() - ($2::bigint * interval '1 second')) \
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(sid)
+    .bind(LAST_SEEN_THROTTLE_SECS)
+    .execute(pool)
+    .await;
+    if wrote.is_err() {
+        eprintln!("vitral: auth session: last_seen_at was not written");
+    }
+}
+
+/// Clears `device` and `last_seen_at` of expired sessions. Revoking a session already cleared them.
+pub async fn sweep(pool: &PgPool) -> Result<(), String> {
+    let mut total = 0u64;
+    for _ in 0..SWEEP_MAX_BATCHES {
+        let done = sqlx::query(
+            "UPDATE auth_sessions SET device = NULL, last_seen_at = NULL WHERE id IN ( \
+                 SELECT id FROM auth_sessions \
+                 WHERE expires_at <= now() AND last_seen_at IS NOT NULL \
+                 ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(SWEEP_BATCH)
+        .execute(pool)
+        .await
+        .map_err(|_| "database error".to_string())?
+        .rows_affected();
+        total += done;
+        if done < SWEEP_BATCH as u64 {
+            if total > 0 {
+                eprintln!("auth session device sweep: {total} rows");
+            }
+            return Ok(());
+        }
+    }
+    eprintln!("auth session device sweep: {total} rows (pass cap reached; the rest continues next pass)");
+    Ok(())
 }
 
 /// `true` if there is an `auth_users` row with `disabled_at` set. No row means `false`.
@@ -524,11 +649,14 @@ pub async fn list_user_sessions(pool: &PgPool, user_id: &str) -> Result<Vec<Sess
         return Ok(Vec::new());
     }
     let rows: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, created_at, expires_at FROM auth_sessions \
+        "SELECT id, created_at, expires_at, coalesce(device, $2) AS device, \
+            coalesce(last_seen_at, created_at) AS last_seen_at \
+         FROM auth_sessions \
          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() \
          ORDER BY created_at, id",
     )
     .bind(user_id)
+    .bind(crate::auth_device::UNKNOWN)
     .fetch_all(pool)
     .await
     .map_err(map_db)?;
@@ -690,10 +818,12 @@ async fn load_session(tx: &mut Tx<'_>, sid: &str) -> Result<Option<SessionRow>, 
             EXISTS ( \
                 SELECT 1 FROM auth_users u \
                 WHERE u.user_id = auth_sessions.user_id AND u.disabled_at IS NOT NULL \
-            ) AS disabled \
+            ) AS disabled, \
+            (last_seen_at IS NULL OR last_seen_at < now() - ($2::bigint * interval '1 second')) AS unseen \
          FROM auth_sessions WHERE id = $1",
     )
     .bind(sid)
+    .bind(LAST_SEEN_THROTTLE_SECS)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_db)?;
@@ -701,12 +831,8 @@ async fn load_session(tx: &mut Tx<'_>, sid: &str) -> Result<Option<SessionRow>, 
 }
 
 async fn session_is_open(tx: &mut Tx<'_>, sid: &str) -> Result<bool, SessionErr> {
-    let row: Option<(bool, String)> = sqlx::query_as(SESSION_OPEN_SQL)
-        .bind(sid)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_db)?;
-    Ok(row.is_some_and(|(open, _)| open))
+    let row = open_row(&mut **tx, sid).await.map_err(map_db)?;
+    Ok(row.is_some_and(|row| row.open))
 }
 
 async fn insert_issued(tx: &mut Tx<'_>, token: &str, session_id: &str) -> Result<(), SessionErr> {
@@ -741,7 +867,8 @@ async fn revoke_reuse(
     revoke_open(tx, sid, None, Some(presented_hash), mark_spent).await
 }
 
-/// Sets `revoked_at` if it is still null, deletes the other refresh tokens and, if the row changed, writes a commit.
+/// Sets `revoked_at` if it is still null and clears the device metadata, deletes the other refresh
+/// tokens and, if the row changed, writes a commit.
 /// `keep_hash` is kept (and moves to `spent` if `mark_spent`). Without `keep_hash`, all of them are deleted.
 async fn revoke_open(
     tx: &mut Tx<'_>,
@@ -763,7 +890,7 @@ async fn revoke_open(
     let flipped: Option<String> = match user_id {
         Some(user_id) => {
             sqlx::query_scalar(
-                "UPDATE auth_sessions SET revoked_at = now() \
+                "UPDATE auth_sessions SET revoked_at = now(), device = NULL, last_seen_at = NULL \
                  WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING user_id",
             )
             .bind(sid)
@@ -774,7 +901,7 @@ async fn revoke_open(
         }
         None => {
             sqlx::query_scalar(
-                "UPDATE auth_sessions SET revoked_at = now() \
+                "UPDATE auth_sessions SET revoked_at = now(), device = NULL, last_seen_at = NULL \
                  WHERE id = $1 AND revoked_at IS NULL RETURNING user_id",
             )
             .bind(sid)
@@ -957,6 +1084,7 @@ mod tests {
         assert_eq!(GRACE_SECS, 5);
         assert_eq!(MAX_SESSIONS_PER_USER, 100);
         assert_eq!(MAX_ISSUED_REFRESH, 3);
+        assert_eq!(LAST_SEEN_THROTTLE_SECS, 5 * 60);
     }
 
     #[test]
@@ -964,6 +1092,7 @@ mod tests {
         let created = CreatedSession {
             session_id: "s".into(),
             user_id: "u".into(),
+            new_device: false,
             refresh_token: "secret-refresh".into(),
         };
         let text = format!("{created:?}");

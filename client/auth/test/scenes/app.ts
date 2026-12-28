@@ -12,7 +12,7 @@ internalMutation("users:createFromAuth", {
 
 // The code stays in `jobs`; the test reads it from there. No email is sent.
 internalAction("email:sendAuthEmail", {
-  args: { email: v.string(), template: v.string(), code: v.optional(v.string()) },
+  args: { email: v.string(), template: v.string(), code: v.optional(v.string()), device: v.optional(v.string()) },
   handler: async () => null,
 });
 

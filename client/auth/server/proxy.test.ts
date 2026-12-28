@@ -384,6 +384,29 @@ test("sessions/revoke of the cookie's session clears the cookies; another sessio
   expect(cleared(b.set)).toEqual([ACCESS, REFRESH]);
 });
 
+test("sessions/revoke-others closes the rest, keeps the cookies, and has the same gates as any POST", async () => {
+  const s = setup();
+  const { sid } = await s.signIn();
+  const other = s.engine.signInBody("ana@x.test");
+  const bearer = { authorization: `Bearer ${s.jar.get(ACCESS)}` };
+  const route = "/auth/sessions/revoke-others";
+  expect((await s.call(route, { headers: { ...bearer, origin: "https://evil.test" } })).status).toBe(403);
+  expect((await s.call(route, { headers: { ...bearer, origin: null } })).status).toBe(403);
+  expect((await s.call(route, { headers: { ...bearer, "sec-fetch-site": "cross-site" } })).status).toBe(403);
+  expect((await s.call(route, { method: "DELETE", headers: bearer })).status).toBe(405);
+  // The cookies alone are not a credential for it.
+  expect((await s.call(route)).status).toBe(401);
+  expect(s.engine.isRevoked(other.sid)).toBe(false);
+
+  const done = await s.call(route, { headers: bearer });
+  expect(done.status).toBe(200);
+  expect(done.json).toEqual({ ok: true, revoked: 1 });
+  expect(done.set).toEqual([]);
+  expect(s.engine.isRevoked(other.sid)).toBe(true);
+  expect(s.engine.isRevoked(sid)).toBe(false);
+  expect((await s.call("/auth/token/refresh")).status).toBe(200);
+});
+
 // ── Origin and other rejections ─────────────────────────────────────────────
 
 test("POST without Origin, with null, from another site, scheme, or port, or with Sec-Fetch-Site not same-origin: 403", async () => {
@@ -506,7 +529,7 @@ test("methods and routes: 405 without CORS, 404 outside the list, and GET /auth/
 
 // ── forwarding ──────────────────────────────────────────────────────────────
 
-test("cookie, origin, referer, user-agent, and the browser's IP headers never reach the engine", async () => {
+test("cookie, origin, referer, and the browser's IP headers never reach the engine; user-agent does", async () => {
   const s = setup();
   await s.call("/auth/password/sign-in", {
     body: { email: "ana@x.test", password: PASSWORD },
@@ -519,17 +542,21 @@ test("cookie, origin, referer, user-agent, and the browser's IP headers never re
       "accept-language": "es",
     },
   });
-  await s.call("/auth/token/refresh", { headers: { "x-vitral-client-ip": "198.51.100.2" } });
-  await s.call("/auth/sessions", { method: "GET", headers: { authorization: `Bearer ${s.jar.get(ACCESS)}` } });
+  await s.call("/auth/token/refresh", { headers: { "x-vitral-client-ip": "198.51.100.2", "user-agent": "Browser/1.0" } });
+  await s.call("/auth/sessions", {
+    method: "GET",
+    headers: { authorization: `Bearer ${s.jar.get(ACCESS)}`, "user-agent": "Browser/1.0" },
+  });
   expect(s.engine.stats.headers.length).toBe(3);
   for (const req of s.engine.stats.headers) {
     const names = req.headers.map(([k]) => k);
-    for (const banned of ["cookie", "origin", "referer", "user-agent", "x-forwarded-for", "x-real-ip", "sec-fetch-site", "accept-language"]) {
+    for (const banned of ["cookie", "origin", "referer", "x-forwarded-for", "x-real-ip", "sec-fetch-site", "accept-language"]) {
       expect({ path: req.path, banned, has: names.includes(banned) }).toEqual({ path: req.path, banned, has: false });
     }
     const ip = req.headers.filter(([k]) => k === "x-vitral-client-ip").map(([, v]) => v);
     expect(ip).toEqual(["203.0.113.7"]);
-    expect(names.every((k) => ["accept", "content-type", "authorization", "x-vitral-client-ip"].includes(k))).toBe(true);
+    expect(req.headers.filter(([k]) => k === "user-agent").map(([, v]) => v)).toEqual(["Browser/1.0"]);
+    expect(names.every((k) => ["accept", "content-type", "authorization", "user-agent", "x-vitral-client-ip"].includes(k))).toBe(true);
   }
   // The refresh token goes only in the body, never in a header.
   const refreshReq = s.engine.stats.bodies.find((b) => b.path === "/auth/token/refresh")!;
@@ -563,6 +590,36 @@ test("sign-up and recovery bodies reach the engine as they came, with and withou
       [route, { ...fields, botToken: "tok-1" }],
     ]);
   }
+});
+
+test("user-agent: only printable ASCII, at most 512 characters, and no header when nothing is left", async () => {
+  const cases: [string | null, string | null][] = [
+    ["Mozilla/5.0 (X11; Linux x86_64) Firefox/132.0", "Mozilla/5.0 (X11; Linux x86_64) Firefox/132.0"],
+    ["Fire\tfox/1\x01\x7f\x1b[31m", "Firefox/1[31m"],
+    ["Firefox/1 \xe9\xff", "Firefox/1"],
+    ["x".repeat(5000), "x".repeat(512)],
+    [`${"x".repeat(511)} y`, "x".repeat(511)],
+    ["\xe9", null],
+    ["", null],
+    [null, null],
+  ];
+  for (const [sent, expected] of cases) {
+    const s = setup();
+    await s.call("/auth/password/sign-in", { body: { email: "ana@x.test", password: PASSWORD }, headers: { "user-agent": sent } });
+    const got = s.engine.stats.headers[0].headers.filter(([k]) => k === "user-agent").map(([, v]) => v);
+    expect(got).toEqual(expected === null ? [] : [expected]);
+  }
+});
+
+test("signing out the previous session after a new sign-in also carries the user-agent", async () => {
+  const s = setup();
+  await s.signIn();
+  await s.call("/auth/password/sign-in", {
+    body: { email: "beto@x.test", password: PASSWORD },
+    headers: { "user-agent": "Browser/1.0" },
+  });
+  const out = s.engine.stats.headers.find((r) => r.path === "/auth/sign-out")!;
+  expect(out.headers.filter(([k]) => k === "user-agent")).toEqual([["user-agent", "Browser/1.0"]]);
 });
 
 test("clientIp: IPv6 passes; garbage, a function that throws, or none send no header", async () => {
@@ -610,7 +667,7 @@ test("construction: secure:false requires localhost; names without __Host- and w
   }
   expect(() => createVitralAuthServer({ ...base, appOrigins: [APP], engineUrl: "http://engine.test/" })).not.toThrow();
   // clientIpHeader cannot override a header the proxy already sends to the engine.
-  for (const bad of ["Authorization", "content-type", "content-length", "host", "cookie", "accept", "origin"]) {
+  for (const bad of ["Authorization", "content-type", "content-length", "host", "cookie", "accept", "origin", "User-Agent"]) {
     expect(() => createVitralAuthServer({ ...base, appOrigins: [APP], clientIpHeader: bad })).toThrow(/clientIpHeader/);
   }
   for (const ok of ["http://127.0.0.1:3000", "http://[::1]:3000"]) {

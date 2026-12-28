@@ -54,7 +54,17 @@ export type SignInResult =
   | { status: "signedIn"; state: SignedInState }
   | { status: "mfaRequired"; challenge: { id: string; mfaToken: string } };
 
-export type SessionInfo = { id: string; createdAt: string; expiresAt: string; current: boolean };
+export type SessionInfo = {
+  id: string;
+  createdAt: string;
+  expiresAt: string;
+  /** Up to 5 minutes behind. */
+  lastSeenAt: string;
+  /** Browser and OS family (`Chrome on macOS`), or `Unknown`. */
+  device: string;
+  /** The session that asks. */
+  current: boolean;
+};
 
 export type MfaVerifyInput = { id: string; mfaToken: string } & ({ code: string } | { backupCode: string });
 
@@ -104,6 +114,8 @@ export interface AuthClient {
   listSessions(): Promise<SessionInfo[]>;
   /** Revoking the current session is the same as `signOut()`. */
   revokeSession(sessionId: string): Promise<void>;
+  /** Closes the user's other sessions and keeps this one. `revoked` is how many it closed. */
+  revokeOtherSessions(): Promise<{ revoked: number }>;
   signOut(): Promise<{ serverRevoked: boolean }>;
 }
 
@@ -955,9 +967,17 @@ export class VitralAuthClient implements AuthClient {
     if (!body || !Array.isArray(body.sessions)) throw badResponse(200);
     const current = this.state.status === "signedIn" ? this.state.sessionId : null;
     return body.sessions.map((row: unknown) => {
-      const s = row as { id?: unknown; createdAt?: unknown; expiresAt?: unknown };
+      const s = row as { [K in keyof SessionInfo]?: unknown } | null;
       if (typeof s?.id !== "string" || typeof s.createdAt !== "string" || typeof s.expiresAt !== "string") throw badResponse(200);
-      return { id: s.id, createdAt: s.createdAt, expiresAt: s.expiresAt, current: s.id === current };
+      return {
+        id: s.id,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        // An engine from before these fields does not send them.
+        lastSeenAt: typeof s.lastSeenAt === "string" ? s.lastSeenAt : s.createdAt,
+        device: typeof s.device === "string" ? s.device : "Unknown",
+        current: typeof s.current === "boolean" ? s.current : s.id === current,
+      };
     });
   }
 
@@ -967,6 +987,12 @@ export class VitralAuthClient implements AuthClient {
       return;
     }
     await this.request("POST", "/auth/sessions/revoke", { sessionId }, { bearer: true });
+  }
+
+  async revokeOtherSessions(): Promise<{ revoked: number }> {
+    const body = await this.request<{ revoked?: unknown }>("POST", "/auth/sessions/revoke-others", {}, { bearer: true });
+    if (typeof body?.revoked !== "number") throw badResponse(200);
+    return { revoked: body.revoked };
   }
 
   /** POST/GET to an `/auth/*` route through the transport, with errors mapped. */

@@ -39,6 +39,7 @@ internalAction("email:sendAuthEmail", {
     template: v.string(),
     code: v.optional(v.string()),
     id: v.optional(v.string()),
+    device: v.optional(v.string()),
   },
   handler: async () => null,
 });
@@ -712,6 +713,44 @@ async fn active_totp_still_asks_for_challenge() {
     let (step_access, _) = tokens_of(&verified.body);
     assert_amr(&step_access, &["passkey", "totp"]);
     assert_eq!(open_sessions(pool, &user).await, sessions + 1);
+    server.shutdown().await;
+}
+
+/// The software authenticator sends no `User-Agent`, so its sessions are `Unknown`.
+#[tokio::test]
+async fn a_passkey_sign_in_reports_a_new_device_and_a_step_up_does_not() {
+    let _env = env_lock().lock().await;
+    let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
+    let base = http_base(&server.url);
+    let pool = server.pool();
+    let (user, access, _) = open_account(&base, pool, "ana@x.test").await;
+    let mut token = Token::new();
+    let (_id, cred) = add_passkey(&base, &access, &user, &mut token, Some("key"), "").await;
+    let told = "SELECT count(*)::bigint FROM jobs WHERE args->>'template' = 'new_device' AND args->>'device' = $1";
+
+    let started = auth_start(&base, None, json!({})).await;
+    let assertion = token.authenticate(&started.body, &cred);
+    expect_ok(&auth_complete(&base, &take_str(&started.body, "id"), &assertion).await);
+    assert_eq!(count(pool, told, &["Unknown"]).await, 0, "same device");
+
+    sqlx::query("UPDATE auth_sessions SET device = 'Chrome on macOS'").execute(pool).await.unwrap();
+    let stepped = auth_start_bearer(&base, &access, json!({ "stepUp": true })).await;
+    expect_ok(&stepped);
+    let assertion = token.authenticate(&stepped.body, &cred);
+    let done = post_json(
+        &format!("{base}/auth/passkey/authenticate/complete"),
+        None,
+        Some(&access),
+        Some(json!({ "id": take_str(&stepped.body, "id"), "credential": assertion })),
+    )
+    .await;
+    expect_ok(&done);
+    assert_eq!(count(pool, told, &["Unknown"]).await, 0, "a step-up opens no session");
+
+    let started = auth_start(&base, None, json!({})).await;
+    let assertion = token.authenticate(&started.body, &cred);
+    expect_ok(&auth_complete(&base, &take_str(&started.body, "id"), &assertion).await);
+    assert_eq!(count(pool, told, &["Unknown"]).await, 1);
     server.shutdown().await;
 }
 

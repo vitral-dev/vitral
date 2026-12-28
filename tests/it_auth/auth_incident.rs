@@ -337,6 +337,7 @@ async fn cli_rotates_with_and_without_emergency() {
             user_id: "usr_a".into(),
             session_id: Some("sess-cli".into()),
             refresh_token: None,
+            device: Default::default(),
         },
     )
     .await

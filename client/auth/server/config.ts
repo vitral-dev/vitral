@@ -72,6 +72,7 @@ const RESERVED_UPSTREAM_HEADERS = new Set([
   "trailer",
   "transfer-encoding",
   "upgrade",
+  "user-agent",
 ]);
 
 export function normalizeOrigin(raw: string): string {
