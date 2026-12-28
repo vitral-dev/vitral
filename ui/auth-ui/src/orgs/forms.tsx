@@ -22,7 +22,8 @@ export interface OrgFormProps {
   onError?: (error: OrgsError) => void;
 }
 
-interface OrgKit {
+/** Shared with `members.tsx`; not exported from the entry. */
+export interface OrgKit {
   ui: AuthUIContextValue;
   pending: boolean;
   error: OrgsError | null;
@@ -35,7 +36,7 @@ interface OrgKit {
   alert: ReactNode;
 }
 
-function useOrgKit(form: FormName, props: OrgFormProps): OrgKit {
+export function useOrgKit(form: FormName, props: OrgFormProps): OrgKit {
   const ui = useAuthUIContext();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<OrgsError | null>(null);
@@ -120,7 +121,7 @@ function useOrgKit(form: FormName, props: OrgFormProps): OrgKit {
   };
 }
 
-function Title(p: { kit: OrgKit; id: string; children: ReactNode }) {
+export function Title(p: { kit: OrgKit; id: string; children: ReactNode }) {
   return (
     <h2 id={p.id} tabIndex={-1} {...p.kit.part("title")}>
       {p.children}
@@ -317,6 +318,8 @@ export interface MemberRoleFormProps extends OrgFormProps {
   role: OrgRole;
   /** What the caller may set on this member. Default: from `orgs:myPermissions` and `role`. */
   roles?: readonly OrgRole[];
+  /** The select's label. Default "Role": in a list, say whose. */
+  label?: string;
   onSaved?: (role: OrgRole) => void;
 }
 
@@ -344,7 +347,8 @@ export function MemberRoleForm(p: MemberRoleFormProps) {
   return (
     <Form onSubmit={onSubmit} aria-busy={kit.pending} {...kit.part("form", p.className)}>
       {kit.alert}
-      <RoleSelect kit={kit} roles={roles} current={current} label={t("orgs.role.label")} />
+      {/* The input is uncontrolled: a role changed somewhere else needs a new one to show. */}
+      <RoleSelect key={p.role} kit={kit} roles={roles} current={current} label={p.label ?? t("orgs.role.label")} />
       <Submit kit={kit}>{kit.pending ? t("common.working") : t("orgs.role.submit")}</Submit>
       {kit.notice}
     </Form>
