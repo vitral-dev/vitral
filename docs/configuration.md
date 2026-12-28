@@ -116,7 +116,9 @@ strings: one colon, and each side non-empty ASCII letters, digits, `_`, or `-`.
 `deny_unknown_fields` still applies. A missing callback does not stop boot. A password route
 that needs the callback fails the request when it is missing, or when `createUser` is not an
 `internalMutation`, or when `sendEmail` is not an `internalAction`. Magic-link and email OTP
-start need `sendEmail` as an `internalAction` and do not call `createUser`. `native.methods`
+start need `sendEmail` as an `internalAction` and do not call `createUser`. Security notices use
+`sendEmail` too, but a change goes ahead without one
+([auth area](operations/auth-area.md#security-notices)). `native.methods`
 stores `password`, `google`, `github`, `magic`, `otp`, `totp`, and `passkey` the same way: the string
 is kept and each route checks its own name. Password routes need `password`. Email routes
 need `magic` or `otp`. Enroll, removal, and backup regeneration need `totp`. Passkey

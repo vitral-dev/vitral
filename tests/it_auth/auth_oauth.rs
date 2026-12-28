@@ -1090,6 +1090,7 @@ async fn oauth_requires_pkce_and_links_only_verified_email() {
     let (linked_access, _) = tokens(&linked);
     assert_eq!(whoami(&base, &linked_access).await.body["value"]["subject"], password_user);
     assert_eq!(people(pool, "ana@x.test").await, 1);
+    assert_eq!(crate::support::notices(pool, "ana@x.test").await, ["google_linked"]);
     assert_eq!(
         count(pool, "SELECT count(*)::bigint FROM auth_accounts WHERE provider = 'google' AND provider_account_id = 'g-ana' AND user_id = $1", &[&password_user]).await,
         1

@@ -115,10 +115,14 @@ pub struct Scene {
 
 impl Scene {
     pub fn write(config: &str) -> Self {
+        Self::write_source(config, SCENE)
+    }
+
+    pub fn write_source(config: &str, source: &str) -> Self {
         let path = std::env::temp_dir().join(format!("vitral-auth-m10-{}-{}", std::process::id(), ulid::Ulid::new()));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("auth.config.json"), config).unwrap();
-        std::fs::write(path.join("admin.ts"), SCENE).unwrap();
+        std::fs::write(path.join("admin.ts"), source).unwrap();
         Self { path }
     }
 }
@@ -293,6 +297,29 @@ pub async fn refresh(base: &str, token: &str) -> Reply {
 
 pub async fn count(pool: &sqlx::PgPool, sql: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap()
+}
+
+/// Templates of the pending security notices for that address, oldest first. A notice is a
+/// `sendEmail` job with `email` and `template` and nothing else: no code, no token, no id.
+pub async fn notices(pool: &sqlx::PgPool, email: &str) -> Vec<String> {
+    let rows: Vec<(String, sqlx::types::Json<Value>)> = sqlx::query_as(
+        "SELECT status, args FROM jobs WHERE name = 'email:sendAuthEmail' AND args->>'email' = $1 \
+         AND args->>'template' NOT IN ('verify_email', 'sign_up_notice', 'recovery', 'magic', 'otp') \
+         ORDER BY run_at",
+    )
+    .bind(email)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|(status, args)| {
+            assert_eq!(status, "pending");
+            let mut keys: Vec<&str> = args.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["email", "template"]);
+            args["template"].as_str().unwrap().to_string()
+        })
+        .collect()
 }
 
 pub fn now_step() -> u64 {

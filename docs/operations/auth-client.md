@@ -12,7 +12,7 @@ and how it uses the routes. The engine side is [auth-area.md](auth-area.md).
 | `POST /auth/password/sign-in` | `{ email, password }` | tokens or the MFA challenge |
 | `POST /auth/password/recovery` | `{ email }` | `{ id, browserSecret }` |
 | `POST /auth/password/recovery/complete` | `{ id, browserSecret, code, newPassword }` | `{ ok }` |
-| `POST /auth/password/change` | bearer + `{ currentPassword, newPassword }` | `{ ok }` |
+| `POST /auth/password/change` | bearer + `{ currentPassword, newPassword }` | `{ ok }`; the user's other sessions are closed, this one stays |
 | `POST /auth/totp/verify` | `{ id, mfaToken, code }` or `{ …, backupCode }` | tokens |
 | `POST /auth/email/{magic,otp}` | `{ email }` | `{ id, browserSecret }` (and `message`), known address or not |
 | `POST /auth/email/{magic,otp}/complete` | `{ id, browserSecret, code }` | tokens or the MFA challenge |
@@ -108,6 +108,10 @@ TOTP enroll, backup-code regeneration, removal and step-up, and passkeys have no
 `auth.request(...)` (with `{ bearer: true }` where the route needs it) plus
 `auth.acceptSignInResponse(...)` for a route that signs in. In proxy mode they go through the proxy
 the same way.
+
+TOTP enroll and enroll complete, like passkey register and remove, need a sign-in from the last 10
+minutes. An older session gets `reauth_required`: ask the user to sign in again, or to step up with
+a passkey, and repeat the request.
 
 ## UI forms (`@vitral-dev/auth-ui`)
 

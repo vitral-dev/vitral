@@ -39,6 +39,7 @@ MFA verify (login mode), sign-out, list and revoke sessions, magic link and emai
 enroll and step-up, passkeys) goes through the seam:
 
 ```ts
+// TOTP enroll needs a sign-in from the last 10 minutes; otherwise it throws `reauth_required`.
 const body = await auth.request("POST", "/auth/totp/enroll", {}, { bearer: true });
 await auth.acceptSignInResponse(body); // for a route that signs in: tokens → signed in; { mfaRequired } → the challenge
 ```

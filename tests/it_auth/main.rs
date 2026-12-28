@@ -14,6 +14,7 @@ mod auth_admin_secrets;
 mod auth_email;
 mod auth_import;
 mod auth_native;
+mod auth_notice;
 mod auth_oauth;
 mod auth_passkey;
 mod auth_password;

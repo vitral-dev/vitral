@@ -37,6 +37,7 @@ use subtle::ConstantTimeEq;
 use crate::auth_audit::{self, Event};
 use crate::auth_http::{allowed_origin, error, finish, json_body, json_ok};
 use crate::auth_limits::{self, Attempt, Scope, SubjectKind};
+use crate::auth_notice::{self, Notice};
 use crate::auth_session::{self, SessionErr};
 use crate::isolate::CallFail;
 use crate::mutate::{AttemptHook, HookErr};
@@ -638,18 +639,27 @@ async fn existing_user(
         let _ = audit(engine.pool(), Event::SignInFailure, Some(&user_id), None).await;
         return Err(Box::new(error(StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN")));
     }
+    let mut notice = None;
     if link {
         insert_account(&mut tx, provider, account_id, &user_id).await.map_err(hook_response)?;
         let factor = json!({ "provider": provider.as_str() });
         auth_audit::append(&mut *tx, Event::FactorAdd, Some(&user_id), None, &factor)
             .await
             .map_err(|_| internal_response())?;
+        let linked = match provider {
+            Provider::Google => Notice::GoogleLinked,
+            Provider::Github => Notice::GithubLinked,
+        };
+        notice = Some(auth_notice::queue(engine, &mut tx, &user_id, linked).await);
     }
     let profile = access_profile(email, include_email, &name);
     let ready = crate::auth_totp::finish_sign_in(engine, &mut tx, &user_id, provider.as_str(), &profile)
         .await
         .map_err(|err| hook_response(gate_hook(err)))?;
     tx.commit().await.map_err(|_| internal_response())?;
+    if let Some(notice) = notice {
+        notice.committed();
+    }
     Ok(crate::auth_totp::ready_body(&ready))
 }
 

@@ -15,7 +15,7 @@ use vitral::harness::TestServer;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
-use crate::support::{env_lock, set_master_key};
+use crate::support::{env_lock, notices, set_master_key};
 
 const PASSWORD: &str = "secure-password-1";
 const SEND: &str = "email:sendAuthEmail";
@@ -626,6 +626,10 @@ async fn registers_lists_renames_and_signs_in_without_second_factor() {
     let removed = remove_passkey(&base, &access, &id_a).await;
     expect_ok(&removed);
     assert_eq!(removed.body["ok"], json!(true));
+    let sent = notices(pool, "ana@x.test").await;
+    assert_eq!(sent.iter().filter(|template| *template == "passkey_added").count(), 2);
+    assert_eq!(sent.iter().filter(|template| *template == "passkey_removed").count(), 1);
+    assert_eq!(sent.len(), 3);
     assert_eq!(passkey_count(pool, &user).await, 1);
     assert_eq!(audit_count(pool, &user, "factor_remove").await, 1);
     let listed = list_passkeys(&base, &access).await;
@@ -930,7 +934,7 @@ async fn old_session_cannot_add_or_remove_passkey() {
 #[tokio::test]
 async fn recent_step_up_allows_registering_another_key() {
     let _env = env_lock().lock().await;
-    let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
+    let (_scene, server) = start_with(&["password", "passkey", "totp"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
     let (user, access, _) = open_account(&base, pool, "ana@x.test").await;
@@ -976,6 +980,13 @@ async fn recent_step_up_allows_registering_another_key() {
     let mut phone = Token::new();
     let (_second, _) = add_passkey(&base, &stepped_access, &user, &mut phone, Some("another"), &cred).await;
     assert_eq!(passkey_count(pool, &user).await, 2);
+
+    // TOTP enroll makes the same check: the old token is refused and the stepped-up one is not.
+    let enroll = format!("{base}/auth/totp/enroll");
+    let denied = post_json(&enroll, None, Some(&access), Some(json!({}))).await;
+    assert_eq!(denied.status, 401);
+    assert_eq!(error_text(&denied.body), "reauthentication required");
+    expect_ok(&post_json(&enroll, None, Some(&stepped_access), Some(json!({}))).await);
     server.shutdown().await;
 }
 

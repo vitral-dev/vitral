@@ -223,12 +223,13 @@ impl NativeAuth {
             return Err(AuthFail::Invalid);
         }
         let identity = super::identity_from(&self.issuer, data.claims).ok_or(AuthFail::Invalid)?;
-        // The sid is not part of identity.value. Without a live row, or with the user disabled,
-        // the access token is useless even if `exp` has not passed.
+        // The sid is not part of identity.value. Without a live row that belongs to the subject, or
+        // with the user disabled, the access token is useless even if `exp` has not passed.
         let Some(sid) = identity.sid.as_deref() else {
             return Err(AuthFail::NotLoggedIn);
         };
-        match crate::auth_session::session_live(&self.pool, sid).await {
+        let user = crate::auth_http::subject(&identity).unwrap_or("");
+        match crate::auth_session::session_live(&self.pool, sid, user).await {
             Ok(crate::auth_session::Live::Open) => Ok(identity),
             Ok(crate::auth_session::Live::Closed) => Err(AuthFail::NotLoggedIn),
             Err(_) => {

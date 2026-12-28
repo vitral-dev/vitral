@@ -326,19 +326,29 @@ async fn enqueue_email(
     if crate::quota::job_check(&usage, &tenant, 0).is_err() {
         return Err(Box::new(too_many(1)));
     }
+    insert_email_job(tx, &send_email.0, &args).await.map_err(db_response)?;
+    Ok(tenant)
+}
+
+/// The `jobs` row that runs `sendEmail` after the commit. The caller has validated `args`.
+/// The idempotency key is random: the address is not part of it.
+pub(crate) async fn insert_email_job(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    args: &Value,
+) -> Result<(), sqlx::Error> {
     let key = format!("auth:{}", uuid::Uuid::new_v4().simple());
     sqlx::query(
         "INSERT INTO jobs (id, name, args, idempotency_key, run_at, status, attempts) \
          VALUES ($1, $2, $3, $4, now(), 'pending', 0)",
     )
     .bind(uuid::Uuid::new_v4())
-    .bind(&send_email.0)
-    .bind(sqlx::types::Json(&args))
+    .bind(name)
+    .bind(sqlx::types::Json(args))
     .bind(key)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_response)?;
-    Ok(tenant)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn lock_challenge(

@@ -523,7 +523,7 @@ impl Evaluator {
         obs.push((
             "error_rate",
             g(),
-            (dcalls > 0.0).then(|| derr / dcalls),
+            (dcalls > 0.0).then_some(derr / dcalls),
             dcalls,
             true,
         ));

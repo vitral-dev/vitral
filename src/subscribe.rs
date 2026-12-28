@@ -1838,7 +1838,8 @@ impl Engine {
             return Ok(false);
         }
         let sid = identity.sid.as_deref().unwrap_or("");
-        match crate::auth_session::session_live(pool, sid).await {
+        let user = crate::auth_http::subject(identity).unwrap_or("");
+        match crate::auth_session::session_live(pool, sid, user).await {
             Ok(crate::auth_session::Live::Open) => Ok(false),
             Ok(crate::auth_session::Live::Closed) => {
                 let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
@@ -1860,7 +1861,8 @@ impl Engine {
         }
     }
 
-    /// Native access: the session must still be alive. A provider identity has no such read.
+    /// Native access: the session must still be alive and belong to the identity. A provider
+    /// identity has no such read.
     async fn ensure_session(&self, who: &Principal) -> Result<(), CallFail> {
         let Principal::User(identity) = who else {
             return Ok(());
@@ -1871,7 +1873,8 @@ impl Engine {
         let Some(sid) = identity.sid.as_deref() else {
             return Err(CallFail::NotLoggedIn);
         };
-        match crate::auth_session::session_live(self.pool(), sid).await {
+        let user = crate::auth_http::subject(identity).unwrap_or("");
+        match crate::auth_session::session_live(self.pool(), sid, user).await {
             Ok(crate::auth_session::Live::Open) => Ok(()),
             Ok(crate::auth_session::Live::Closed) => Err(CallFail::NotLoggedIn),
             Err(_) => {
