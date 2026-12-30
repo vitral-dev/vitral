@@ -38,6 +38,11 @@ another test reads needs its own process: it goes in its own file in `tests/`, o
 shares that environment and one lock (`tests/it_auth`, `tests/it_admin_data`, `tests/it_admin_off`).
 The doc comment of each `main.rs` says what its tests may share.
 
+CI runs the tests with `cargo nextest`, which runs tests of several binaries at once: a file of its
+own does not keep a test apart from the others. A test that must not run next to other tests because
+it depends on database-wide state (advisory locks held by hand, the exclusive scope), on
+cluster-wide roles or on the shared `public` schema also needs an entry in `.config/nextest.toml`.
+
 ## Sign your commits (DCO)
 
 Every commit must carry a `Signed-off-by` line. With it you certify the

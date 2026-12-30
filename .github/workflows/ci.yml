@@ -125,7 +125,7 @@ jobs:
           exit $status
       # The bun tests start `target/debug/vitral` (see client/test/spawn-engine.ts). The Build
       # step already left it compiled; do not use `cargo run --quiet` here (it may relink after
-      # `cargo test` with no output and miss the 60s start timeout).
+      # the nextest step with no output and miss the 60s start timeout).
       - uses: oven-sh/setup-bun@v2
       # Includes the orgs component (client/orgs/test/component*.test.ts): the CLI's sources (cli/,
       # hence its install) bundle @vitral-dev/orgs/component and deploy it to target/debug/vitral

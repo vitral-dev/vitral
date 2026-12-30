@@ -127,11 +127,11 @@ pub(crate) async fn quiesce(server: &TestServer, c: &WsClient) {
         let caught_up = count(
             server.pool(),
             "SELECT count(*) FROM ext_reconcile_state WHERE cursor = \
-             (SELECT coalesce(max(num), 0) FROM commits WHERE origin IN ('ext', 'ext-hint'))",
+             (SELECT coalesce(max(num), 0) FROM commits WHERE origin IN ('ext', 'ext-hint')) \
+             AND NOT EXISTS (SELECT 1 FROM commits WHERE num IS NULL)",
         )
         .await;
-        let unnumbered = count(server.pool(), "SELECT count(*) FROM commits WHERE num IS NULL").await;
-        if caught_up == 1 && unnumbered == 0 {
+        if caught_up == 1 {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "the reconciler never caught up");

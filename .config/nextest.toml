@@ -8,6 +8,8 @@
 
 [profile.ci]
 fail-fast = false
+# A hung test is terminated after 3 periods (360 s). The slowest test of a CI run took 125 s.
+slow-timeout = { period = "120s", terminate-after = 3 }
 
 [test-groups]
 public-schema = { max-threads = 1 }
