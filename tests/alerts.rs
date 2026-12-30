@@ -1,7 +1,9 @@
 //! End-to-end alerts: a slow mutation (with threshold 0) fires `ack_p99`, the webhook receives it
 //! signed, and `/metrics` shows it alongside the tenant's usage.
+use std::sync::Arc;
 use std::time::Duration;
 
+use vitral::clock::ManualClock;
 use vitral::harness::{self, TestServer, WsClient};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,29 +66,27 @@ async fn slow_ack_fires_signed_webhook_and_shows_in_metrics() {
         std::env::set_var("VITRAL_ALERT_WEBHOOK_SECRET", "secret");
         std::env::set_var("VITRAL_ALERT_DEPLOYMENT", "test-agency");
     }
-    let server = TestServer::start(&harness::scenes_dir(), false)
+    let clock = Arc::new(ManualClock::new());
+    let server = TestServer::start_clock(&harness::scenes_dir(), None, clock.clone())
         .await
         .unwrap();
     let client = WsClient::connect(&server.url).await.unwrap();
-    // Keep sending mutations until the webhook arrives: the first one may land before the baseline snapshot.
-    let writer = tokio::spawn(async move {
-        for i in 0..100 {
-            let done = client
-                .mutate(
-                    &format!("m{i}"),
-                    "addTask",
-                    json!({"tenantId": "A", "title": "alert"}),
-                )
-                .await
-                .unwrap();
-            assert_eq!(done["type"], "mutation_ok", "{done}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    });
-
-    let (head, body) = tokio::time::timeout(Duration::from_secs(20), receive(&hook))
+    // The loop sleeps after its baseline snapshot: the mutation falls in the first window.
+    tokio::time::timeout(Duration::from_secs(20), clock.sleeping())
         .await
-        .expect("no webhook");
+        .expect("no baseline snapshot");
+    let done = client
+        .mutate("m0", "addTask", json!({"tenantId": "A", "title": "alert"}))
+        .await
+        .unwrap();
+    assert_eq!(done["type"], "mutation_ok", "{done}");
+
+    // The round ends once the webhook is answered.
+    let (hooked, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(20), receive(&hook)),
+        harness::turn(&clock, Duration::from_secs(1)),
+    );
+    let (head, body) = hooked.expect("no webhook");
     let sig = head
         .lines()
         .find_map(|l| l.strip_prefix("x-vitral-signature:"))
@@ -107,7 +107,6 @@ async fn slow_ack_fires_signed_webhook_and_shows_in_metrics() {
     assert_eq!(alert["severity"], "critical");
     assert!(alert["value"].as_f64().unwrap() > 0.0);
 
-    writer.abort();
     let base = server
         .url
         .replacen("ws://", "http://", 1)

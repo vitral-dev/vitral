@@ -273,11 +273,13 @@ impl Engine {
     ) -> Result<Arc<Self>, String> {
         // `VITRAL_NODE` unset is no Node: nothing starts, and the engine boots as it always did.
         let node = crate::node::runtime::NodeRuntime::from_env()?;
-        Self::boot_with_node(pool, scenes_dir, worker, file_root, access, source, ext, node).await
+        let clock = crate::clock::system();
+        Self::boot_with_node(pool, scenes_dir, worker, file_root, access, source, ext, node, clock).await
     }
 
     /// `boot_with_ext` with the Node tier as a parameter, like `ext` (tests start several engines
-    /// in one process, so they do not read `VITRAL_NODE`).
+    /// in one process, so they do not read `VITRAL_NODE`), and the clock that times the rounds of
+    /// the alerts and of the external-writes watchdog (the system's, except in tests).
     #[allow(clippy::too_many_arguments)]
     pub async fn boot_with_node(
         pool: PgPool,
@@ -288,9 +290,10 @@ impl Engine {
         source: crate::deploy::ScenesSource,
         ext: crate::extwrites::Config,
         node: crate::node::runtime::NodeRuntime,
+        clock: Arc<dyn crate::clock::Clock>,
     ) -> Result<Arc<Self>, String> {
         let auth_admin = crate::auth_config::AuthAdminConfig::from_env();
-        Self::boot_with_config(pool, scenes_dir, worker, file_root, access, source, ext, node, auth_admin).await
+        Self::boot_with_config(pool, scenes_dir, worker, file_root, access, source, ext, node, clock, auth_admin).await
     }
 
     /// `boot_with_node` with the auth and admin settings as a parameter (the process reads them
@@ -305,6 +308,7 @@ impl Engine {
         source: crate::deploy::ScenesSource,
         ext: crate::extwrites::Config,
         node: crate::node::runtime::NodeRuntime,
+        clock: Arc<dyn crate::clock::Clock>,
         auth_admin: crate::auth_config::AuthAdminConfig,
     ) -> Result<Arc<Self>, String> {
         use crate::deploy::ScenesSource;
@@ -497,6 +501,7 @@ impl Engine {
             engine.pool.clone(),
             engine.kick.clone(),
             &ext,
+            clock.clone(),
             engine.cancel.subscribe(),
         )
         .await;
@@ -516,7 +521,7 @@ impl Engine {
             crate::backup::spawn(engine.pool.clone(), target, backups, engine.cancel.subscribe());
         }
         if let Some(cfg) = crate::alerts::from_env()? {
-            crate::alerts::spawn(cfg, &engine.pool, engine.file_root.clone(), worker, engine.cancel.subscribe());
+            crate::alerts::spawn(cfg, &engine.pool, engine.file_root.clone(), worker, clock, engine.cancel.subscribe());
         }
         if worker {
             // Job workers use their own pool (`VITRAL_JOB_POOL_SIZE`): with 32 loops claiming

@@ -67,6 +67,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 
 use crate::anno;
+use crate::clock::Clock;
 use crate::exthint::{self, Failure, Request};
 use crate::extwrites::{self, Config};
 use crate::metrics::{self, Counter};
@@ -78,8 +79,16 @@ const QUERY_TIMEOUT_MS: u32 = 4_000;
 /// Rounds in a row with a check that could not run before it counts as a failure.
 const CHECK_ERRORS_BEFORE_ALERT: u32 = 3;
 
-/// Starts the task when the feature and the checks are both on; does nothing otherwise.
-pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watch::Receiver<bool>) {
+/// Starts the task when the feature and the checks are both on; does nothing otherwise. `clock`
+/// only times the interval between rounds: install times are compared with the database's, so they
+/// stay on the real time of day (`now_micros`).
+pub async fn spawn(
+    pool: PgPool,
+    kick: Arc<Kick>,
+    cfg: &Config,
+    clock: Arc<dyn Clock>,
+    mut cancel: watch::Receiver<bool>,
+) {
     if !cfg.enabled() || cfg.watchdog_secs == 0 {
         return;
     }
@@ -132,7 +141,7 @@ pub async fn spawn(pool: PgPool, kick: Arc<Kick>, cfg: &Config, mut cancel: watc
             }
             let stop = tokio::select! {
                 changed = cancel.changed() => changed.is_err() || *cancel.borrow(),
-                _ = tokio::time::sleep(every) => false,
+                _ = clock.sleep(every) => false,
             };
             if stop {
                 break;

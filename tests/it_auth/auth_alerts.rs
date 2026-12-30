@@ -2,12 +2,14 @@
 #![allow(clippy::await_holding_lock)]
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
+use vitral::clock::ManualClock;
+use vitral::harness::{self, TestServer};
 
 #[tokio::test]
 async fn failed_sign_ins_fire_once_and_carry_no_personal_data() {
@@ -38,11 +40,14 @@ async fn failed_sign_ins_fire_once_and_carry_no_personal_data() {
     set_var("VITRAL_ALERT_RULES", &Value::Object(rules).to_string());
     set_var("VITRAL_ALERT_WEBHOOK_URL", &hook);
 
-    let (_scene, server) = start(Some(&["password"])).await;
+    let every = Duration::from_secs(1);
+    let clock = Arc::new(ManualClock::new());
+    let scene = Scene::write(&config(Some(&["password"])));
+    let server = TestServer::start_clock(&scene.path, None, clock.clone()).await.unwrap();
     let base = http_base(&server);
     seed_password_user(&server, "usr_marker", "ana.marker@x.test").await;
     // Let it take its first snapshot: what happened before that is not judged.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    harness::turn(&clock, every).await;
 
     // Good sign-ins and failures up to the threshold say nothing.
     for _ in 0..2 {
@@ -51,21 +56,23 @@ async fn failed_sign_ins_fire_once_and_carry_no_personal_data() {
     for email in ["ana.marker@x.test", "nobody.marker@x.test", "ana.marker@x.test", "nobody.marker@x.test"] {
         assert_eq!(sign_in(&base, email, WRONG).await.status, 401);
     }
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..2 {
+        harness::turn(&clock, every).await;
+    }
     assert!(inbox.lock().unwrap().is_empty(), "it fired at the threshold");
 
     // One more and it fires.
     assert_eq!(sign_in(&base, "ana.marker@x.test", WRONG).await.status, 401);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while inbox.lock().unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "no alert");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The round ends once the webhook is answered.
+    harness::turn(&clock, every).await;
+    assert_eq!(inbox.lock().unwrap().len(), 1, "no alert");
     // More failures while it is firing do not send another one.
     for _ in 0..3 {
         sign_in(&base, "other.marker@x.test", WRONG).await;
     }
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..2 {
+        harness::turn(&clock, every).await;
+    }
     let bodies = inbox.lock().unwrap().clone();
     assert_eq!(bodies.len(), 1, "it repeated the alert");
     let payload: Value = serde_json::from_str(&bodies[0]).unwrap();
