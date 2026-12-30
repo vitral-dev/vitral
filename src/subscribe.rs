@@ -207,6 +207,15 @@ pub struct Engine {
     client_actions: crate::action_slots::ClientSlots,
     /// `VITRAL_EXTERNAL_WRITES` is on for this engine.
     ext_enabled: bool,
+    /// Semaphores and test hooks of `/admin/data/*`.
+    data_browser: crate::databrowse::DataBrowser,
+    /// Slots of `POST /admin/auth/import`.
+    imports: crate::auth_admin::ImportState,
+    /// See [`Engine::test_fail_next_admin_settle`].
+    admin_settle_fail: std::sync::atomic::AtomicBool,
+    /// See [`Engine::arm_session_gap`].
+    #[cfg(debug_assertions)]
+    session_gap: session_gap::Gate,
 }
 
 impl Engine {
@@ -293,11 +302,15 @@ impl Engine {
         clock: Arc<dyn crate::clock::Clock>,
     ) -> Result<Arc<Self>, String> {
         let auth_admin = crate::auth_config::AuthAdminConfig::from_env();
-        Self::boot_with_config(pool, scenes_dir, worker, file_root, access, source, ext, node, clock, auth_admin).await
+        Self::boot_with_config(
+            pool, scenes_dir, worker, file_root, access, source, ext, node, clock, auth_admin, None,
+        )
+        .await
     }
 
     /// `boot_with_node` with the auth and admin settings as a parameter (the process reads them
-    /// from the environment here, once; tests pass their own).
+    /// from the environment there, once; tests pass their own), and the alerts. `alerts: None` is
+    /// what the process does: `alerts::from_env`, which leaves them off without `VITRAL_ALERTS`.
     #[allow(clippy::too_many_arguments)]
     pub async fn boot_with_config(
         pool: PgPool,
@@ -310,6 +323,7 @@ impl Engine {
         node: crate::node::runtime::NodeRuntime,
         clock: Arc<dyn crate::clock::Clock>,
         auth_admin: crate::auth_config::AuthAdminConfig,
+        alerts: Option<crate::alerts::Config>,
     ) -> Result<Arc<Self>, String> {
         use crate::deploy::ScenesSource;
         std::fs::create_dir_all(&file_root)
@@ -324,7 +338,7 @@ impl Engine {
             eprintln!("vitral: warning: could not check reserved tables in documents: {err}");
         }
         // `process.env` before evaluating the scenes: scene top-level code can read it too.
-        let env = crate::envvars::load(&pool).await?;
+        let env = crate::envvars::load_as(&pool, &auth_admin.master_key).await?;
         let mut auth = AuthConfig::load(scenes_dir)?;
         // Before any task: if the issuer fails, no stray writer or worker is left behind.
         auth.activate_native(&pool, &auth_admin).await?;
@@ -481,6 +495,11 @@ impl Engine {
             deploys,
             client_actions,
             ext_enabled: ext.enabled(),
+            data_browser: crate::databrowse::DataBrowser::from_env(),
+            imports: Default::default(),
+            admin_settle_fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            session_gap: Default::default(),
         });
         crate::sequence::spawn(
             engine.pool.clone(),
@@ -520,7 +539,11 @@ impl Engine {
             let target = crate::backup::Target::of(&engine.pool, &url, &engine.file_root).await?;
             crate::backup::spawn(engine.pool.clone(), target, backups, engine.cancel.subscribe());
         }
-        if let Some(cfg) = crate::alerts::from_env()? {
+        let alerts = match alerts {
+            Some(cfg) => Some(cfg),
+            None => crate::alerts::from_env()?,
+        };
+        if let Some(cfg) = alerts {
             crate::alerts::spawn(cfg, &engine.pool, engine.file_root.clone(), worker, clock, engine.cancel.subscribe());
         }
         if worker {
@@ -751,6 +774,29 @@ impl Engine {
         &self.auth_admin
     }
 
+    pub(crate) fn data_browser(&self) -> &crate::databrowse::DataBrowser {
+        &self.data_browser
+    }
+
+    pub(crate) fn import_state(&self) -> &crate::auth_admin::ImportState {
+        &self.imports
+    }
+
+    /// Makes numbering fail for the next admin action of this engine that commits (disable or
+    /// revoke-all), after the commit. Only tests use it; when off, it changes nothing.
+    #[doc(hidden)]
+    pub fn test_fail_next_admin_settle(&self) {
+        self.admin_settle_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Arms the pause for this engine's next native query, after it sees the open session and before
+    /// it runs. The test revokes in between and resumes with `release`.
+    #[cfg(debug_assertions)]
+    pub fn arm_session_gap(&self) -> SessionGap {
+        self.session_gap.arm()
+    }
+
     pub(crate) fn handle_keys(&self) -> &crate::auth_admin::HandleKeys {
         &self.handle_keys
     }
@@ -888,7 +934,7 @@ impl Engine {
     /// Rereads `process.env` from the table. If it changed, subscriptions run again (a query
     /// that reads `process.env` is deterministic for a given version). `Ok(true)` if it changed.
     pub async fn reload_env(self: &Arc<Self>) -> Result<bool, String> {
-        let next = crate::envvars::load(&self.pool).await?;
+        let next = crate::envvars::load_as(&self.pool, &self.auth_admin.master_key).await?;
         let changed = self.scenes.install_env(next);
         if changed {
             crate::metrics::bump(crate::metrics::Counter::EnvReloads, 1);
@@ -1387,7 +1433,7 @@ impl Engine {
         if let Principal::User(identity) = who
             && self.auth.is_native_user(identity)
         {
-            session_gap::wait().await;
+            self.session_gap.wait().await;
         }
         let identity = who.identity();
         // Before running: if `process.env` changes meanwhile, the old generation marks it dirty.
@@ -1694,7 +1740,7 @@ impl Engine {
         // Tests: the revocation lands here, after the read and before the snapshot.
         #[cfg(debug_assertions)]
         if identity.as_ref().is_some_and(|id| self.auth.is_native_user(id)) {
-            session_gap::wait().await;
+            self.session_gap.wait().await;
         }
         // A shared group (several users, the query did not read ctx.auth) runs without a caller and
         // with its own warm scene: neither the identity nor the scene state of any
@@ -2050,7 +2096,9 @@ impl Engine {
     /// is already in the database and `sequence_soon` will pick it up: a warning is logged (only the
     /// action, no ids or emails) and the route still responds 200.
     async fn settle_after_admin_commit(&self, commits: &[i64], action: &str) {
-        let forced = ADMIN_SETTLE_FAIL.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let forced = self
+            .admin_settle_fail
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
         let settled = if forced {
             self.kick.sequence_soon();
             Err(())
@@ -2061,15 +2109,6 @@ impl Engine {
             eprintln!("vitral: auth admin: {action}: committed; numbering continues in the background");
         }
     }
-}
-
-/// Makes numbering fail for the next admin action that commits (disable or revoke-all),
-/// after the commit. Only tests use it; when off, it changes nothing.
-static ADMIN_SETTLE_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[doc(hidden)]
-pub fn test_fail_next_admin_settle() {
-    ADMIN_SETTLE_FAIL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `meta` with `count`. A `meta` that is not an object becomes `{count}`.
@@ -2489,7 +2528,7 @@ fn log_fail(err: &CallFail) -> Option<crate::logs::FailLine> {
 /// above `visto` and is seen by the fanout.
 #[cfg(debug_assertions)]
 mod session_gap {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     use tokio::sync::oneshot;
 
@@ -2498,10 +2537,9 @@ mod session_gap {
         release: oneshot::Receiver<()>,
     }
 
-    fn slot() -> &'static Mutex<Option<Armed>> {
-        static SLOT: OnceLock<Mutex<Option<Armed>>> = OnceLock::new();
-        SLOT.get_or_init(|| Mutex::new(None))
-    }
+    /// One per engine.
+    #[derive(Default)]
+    pub struct Gate(Mutex<Option<Armed>>);
 
     pub struct SessionGap {
         entered: Option<oneshot::Receiver<()>>,
@@ -2528,37 +2566,39 @@ mod session_gap {
         }
     }
 
-    pub fn arm() -> SessionGap {
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        {
-            let mut guard = slot().lock().unwrap_or_else(|err| err.into_inner());
-            *guard = Some(Armed { entered: entered_tx, release: release_rx });
+    impl Gate {
+        pub fn arm(&self) -> SessionGap {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            {
+                let mut guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+                *guard = Some(Armed {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            }
+            SessionGap {
+                entered: Some(entered_rx),
+                release: Some(release_tx),
+            }
         }
-        SessionGap { entered: Some(entered_rx), release: Some(release_tx) }
-    }
 
-    pub async fn wait() {
-        let armed = {
-            let mut guard = slot().lock().unwrap_or_else(|err| err.into_inner());
-            guard.take()
-        };
-        if let Some(armed) = armed {
-            let _ = armed.entered.send(());
-            let _ = armed.release.await;
+        pub async fn wait(&self) {
+            let armed = {
+                let mut guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+                guard.take()
+            };
+            if let Some(armed) = armed {
+                let _ = armed.entered.send(());
+                let _ = armed.release.await;
+            }
         }
     }
 }
 
-/// Arms the pause for the next native query, after it sees the open session and before
-/// it runs. The test revokes in between and resumes with `release`.
+/// What [`Engine::arm_session_gap`] returns.
 #[cfg(debug_assertions)]
 pub use session_gap::SessionGap;
-
-#[cfg(debug_assertions)]
-pub fn arm_session_gap() -> SessionGap {
-    session_gap::arm()
-}
 
 #[cfg(test)]
 mod key_owner_tests {

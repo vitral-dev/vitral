@@ -1,19 +1,19 @@
 //! Google and GitHub OAuth. Each test opens its own schema and pool.
 //! The provider is a local HTTP server. It never prints tokens, verifiers or secrets.
-#![allow(clippy::await_holding_lock)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::support::{Vars, key_settings, local_proxy, oauth_from};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth_oauth::{self, TestSigner};
 use vitral::auth_session;
 use vitral::harness::TestServer;
-use crate::support::{env_lock, TEST_MASTER_KEY};
 
 const GOOGLE_ID: &str = "vitral-test-google";
 const GITHUB_ID: &str = "vitral-test-github";
@@ -54,69 +54,6 @@ query("whoami", {
   handler: async (ctx) => await ctx.auth.getUserIdentity(),
 });
 "#;
-
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn take() -> Self {
-        let saved = ENV_KEYS.iter().map(|key| (*key, std::env::var(key).ok())).collect();
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
-const ENV_KEYS: &[&str] = &[
-    "VITRAL_MASTER_KEY",
-    "VITRAL_OAUTH_GOOGLE_CLIENT_ID",
-    "VITRAL_OAUTH_GOOGLE_CLIENT_SECRET",
-    "VITRAL_OAUTH_GOOGLE_REDIRECT_URI",
-    "VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL",
-    "VITRAL_OAUTH_GOOGLE_TOKEN_URL",
-    "VITRAL_OAUTH_GOOGLE_JWKS_URL",
-    "VITRAL_OAUTH_GITHUB_CLIENT_ID",
-    "VITRAL_OAUTH_GITHUB_CLIENT_SECRET",
-    "VITRAL_OAUTH_GITHUB_REDIRECT_URI",
-    "VITRAL_OAUTH_GITHUB_AUTHORIZE_URL",
-    "VITRAL_OAUTH_GITHUB_TOKEN_URL",
-    "VITRAL_OAUTH_GITHUB_USER_URL",
-    "VITRAL_OAUTH_GITHUB_EMAILS_URL",
-    "VITRAL_OAUTH_CLAUDE_CLIENT_ID",
-    "VITRAL_OAUTH_CLAUDE_CLIENT_SECRET",
-    "VITRAL_OAUTH_CLAUDE_REDIRECT_URI",
-    "VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL",
-    "VITRAL_OAUTH_CLAUDE_TOKEN_URL",
-    "VITRAL_OAUTH_CLAUDE_JWKS_URL",
-    "VITRAL_TRUSTED_PROXIES",
-    "VITRAL_TRUSTED_PROXY_HEADER",
-];
-
-fn set_var(key: &str, value: &str) {
-    unsafe { std::env::set_var(key, value) };
-}
-
-fn unset(key: &str) {
-    unsafe { std::env::remove_var(key) };
-}
-
-fn clear_oauth_env() {
-    for key in ENV_KEYS.iter().skip(1) {
-        unset(key);
-    }
-}
 
 struct Scene {
     path: PathBuf,
@@ -369,21 +306,69 @@ struct Profile {
     verified_as_string: bool,
 }
 
-async fn install_oauth(mock: &Mock) {
-    set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", GOOGLE_SECRET);
-    set_var("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", REDIRECT);
-    set_var("VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL", &format!("{}/google/authorize", mock.base));
-    set_var("VITRAL_OAUTH_GOOGLE_TOKEN_URL", &format!("{}/google/token", mock.base));
-    set_var("VITRAL_OAUTH_GOOGLE_JWKS_URL", &format!("{}/google/certs", mock.base));
-    set_var("VITRAL_OAUTH_GITHUB_CLIENT_ID", GITHUB_ID);
-    set_var("VITRAL_OAUTH_GITHUB_CLIENT_SECRET", GITHUB_SECRET);
-    set_var("VITRAL_OAUTH_GITHUB_REDIRECT_URI", REDIRECT);
-    set_var("VITRAL_OAUTH_GITHUB_AUTHORIZE_URL", &format!("{}/github/authorize", mock.base));
-    set_var("VITRAL_OAUTH_GITHUB_TOKEN_URL", &format!("{}/github/token", mock.base));
-    set_var("VITRAL_OAUTH_GITHUB_USER_URL", &format!("{}/github/user", mock.base));
-    set_var("VITRAL_OAUTH_GITHUB_EMAILS_URL", &format!("{}/github/emails", mock.base));
+/// Google and GitHub at the local provider.
+fn oauth_settings(mock: &Mock) -> AuthAdminConfig {
+    let base = &mock.base;
+    let mut vars = google_vars(REDIRECT);
+    vars.extend([
+        (
+            "VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL",
+            format!("{base}/google/authorize"),
+        ),
+        (
+            "VITRAL_OAUTH_GOOGLE_TOKEN_URL",
+            format!("{base}/google/token"),
+        ),
+        (
+            "VITRAL_OAUTH_GOOGLE_JWKS_URL",
+            format!("{base}/google/certs"),
+        ),
+        ("VITRAL_OAUTH_GITHUB_CLIENT_ID", GITHUB_ID.to_string()),
+        (
+            "VITRAL_OAUTH_GITHUB_CLIENT_SECRET",
+            GITHUB_SECRET.to_string(),
+        ),
+        ("VITRAL_OAUTH_GITHUB_REDIRECT_URI", REDIRECT.to_string()),
+        (
+            "VITRAL_OAUTH_GITHUB_AUTHORIZE_URL",
+            format!("{base}/github/authorize"),
+        ),
+        (
+            "VITRAL_OAUTH_GITHUB_TOKEN_URL",
+            format!("{base}/github/token"),
+        ),
+        (
+            "VITRAL_OAUTH_GITHUB_USER_URL",
+            format!("{base}/github/user"),
+        ),
+        (
+            "VITRAL_OAUTH_GITHUB_EMAILS_URL",
+            format!("{base}/github/emails"),
+        ),
+    ]);
+    AuthAdminConfig {
+        oauth: oauth_from(&vars),
+        ..key_settings()
+    }
+}
+
+/// Google with its own endpoints: enough for what never reaches the provider.
+fn google_vars(redirect: &str) -> Vars {
+    vec![
+        ("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID.to_string()),
+        (
+            "VITRAL_OAUTH_GOOGLE_CLIENT_SECRET",
+            GOOGLE_SECRET.to_string(),
+        ),
+        ("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", redirect.to_string()),
+    ]
+}
+
+fn google_settings(redirect: &str) -> AuthAdminConfig {
+    AuthAdminConfig {
+        oauth: oauth_from(&google_vars(redirect)),
+        ..key_settings()
+    }
 }
 
 struct Ticket {
@@ -746,12 +731,14 @@ fn http_bytes(status: u16, content_type: &str, body: Vec<u8>) -> Vec<u8> {
 
 #[tokio::test]
 async fn oauth_requires_pkce_and_links_only_verified_email() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    install_oauth(&mock).await;
-    let scene = Scene::write(&config_with(native_with(&["password", "google", "github"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let scene = Scene::write(
+        &config_with(native_with(&["password", "google", "github"])),
+        SCENE,
+    );
+    let server = TestServer::start_with_config(&scene.path, false, oauth_settings(&mock))
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let pool = server.pool();
     assert!(mock.jwks_has_no_private());
@@ -1420,14 +1407,10 @@ async fn oauth_requires_pkce_and_links_only_verified_email() {
 
 #[tokio::test]
 async fn routes_close_without_method_or_without_config() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", GOOGLE_SECRET);
-    set_var("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", REDIRECT);
     let scene = Scene::write(&config_with(native_with(&["password"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, google_settings(REDIRECT))
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let closed = start(&base, "google", None).await;
     assert_eq!(closed.status, 400);
@@ -1436,34 +1419,38 @@ async fn routes_close_without_method_or_without_config() {
     assert_eq!(error_text(&github.body), "method unavailable");
     server.shutdown().await;
 
-    clear_oauth_env();
-    set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
     let scene = Scene::write(&config_with(native_with(&["google"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let missing = start(&base, "google", None).await;
     assert_eq!(missing.status, 400);
     assert_eq!(error_text(&missing.body), "oauth is not configured");
     server.shutdown().await;
 
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", GOOGLE_SECRET);
-    set_var("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", "http://evil.example/cb");
     let scene = Scene::write(&config_with(native_with(&["google"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(
+        &scene.path,
+        false,
+        google_settings("http://evil.example/cb"),
+    )
+    .await
+    .unwrap();
     let base = http_base(&server.url);
     let malformed = start(&base, "google", None).await;
     assert_eq!(malformed.status, 400);
     assert_eq!(error_text(&malformed.body), "oauth is not configured");
     server.shutdown().await;
 
-    clear_oauth_env();
-    unset("VITRAL_MASTER_KEY");
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", GOOGLE_SECRET);
-    set_var("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", REDIRECT);
+    let without_key = AuthAdminConfig {
+        master_key: Ok(None),
+        ..google_settings(REDIRECT)
+    };
     let scene = Scene::write(&config_with(native_with(&["google"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, without_key)
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let off = start(&base, "google", None).await;
     assert_eq!(off.status, 400);
@@ -1473,14 +1460,15 @@ async fn routes_close_without_method_or_without_config() {
 
 #[tokio::test]
 async fn oauth_ip_is_last_forwarded_hop() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    install_oauth(&mock).await;
-    set_var("VITRAL_TRUSTED_PROXIES", "127.0.0.1");
-    set_var("VITRAL_TRUSTED_PROXY_HEADER", "x-forwarded-for");
+    let settings = AuthAdminConfig {
+        trusted_proxy: local_proxy(),
+        ..oauth_settings(&mock)
+    };
     let scene = Scene::write(&config_with(native_with(&["google"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings)
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let host = base.trim_start_matches("http://");
     let body = r#"{"code":"x","state":"state-proxy","codeVerifier":"verifier-proxy","nonce":"nonce-proxy"}"#;
@@ -1504,15 +1492,10 @@ async fn oauth_ip_is_last_forwarded_hop() {
 
 #[tokio::test]
 async fn start_counts_attempt_and_sweep_runs_in_batches() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    clear_oauth_env();
-    set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID);
-    set_var("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", GOOGLE_SECRET);
-    set_var("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", REDIRECT);
     let scene = Scene::write(&config_with(native_with(&["google"])), SCENE);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, google_settings(REDIRECT))
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let pool = server.pool();
     let max = vitral::auth_limits::Scope::OauthStart.policy().max_ip;

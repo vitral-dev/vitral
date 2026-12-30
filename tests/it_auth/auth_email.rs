@@ -1,14 +1,14 @@
 //! Email magic link and OTP. Each test opens its own schema and pool.
 //! Never prints tokens, codes, or secrets.
-#![allow(clippy::await_holding_lock)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::support::{key_settings, local_proxy};
 use serde_json::{Value, json};
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth_session;
 use vitral::harness::TestServer;
-use crate::support::{env_lock, set_master_key};
 
 const SEND: &str = "email:sendAuthEmail";
 
@@ -58,17 +58,6 @@ query("whoami", {
   handler: async (ctx) => await ctx.auth.getUserIdentity(),
 });
 "#;
-
-struct RestoreProxy;
-
-impl Drop for RestoreProxy {
-    fn drop(&mut self) {
-        unsafe {
-            std::env::remove_var("VITRAL_TRUSTED_PROXIES");
-            std::env::remove_var("VITRAL_TRUSTED_PROXY_HEADER");
-        }
-    }
-}
 
 struct Scene {
     path: PathBuf,
@@ -194,9 +183,18 @@ async fn get_url(url: &str) -> Reply {
 }
 
 async fn start_with(config: &str, source: &str) -> (Scene, TestServer) {
-    set_master_key();
+    start_with_settings(config, source, key_settings()).await
+}
+
+async fn start_with_settings(
+    config: &str,
+    source: &str,
+    settings: AuthAdminConfig,
+) -> (Scene, TestServer) {
     let scene = Scene::write(config, source);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings)
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -328,7 +326,6 @@ fn assert_noop(reply: &Reply) {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn scanner_does_not_spend_code_and_browser_signs_in() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(true).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -503,7 +500,6 @@ async fn scanner_does_not_spend_code_and_browser_signs_in() {
 
 #[tokio::test]
 async fn otp_signs_in_without_create_user_and_other_kind_does_not_consume() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(false).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -546,7 +542,6 @@ async fn otp_signs_in_without_create_user_and_other_kind_does_not_consume() {
 
 #[tokio::test]
 async fn disabled_user_does_not_open_session() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(true).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -588,7 +583,6 @@ async fn disabled_user_does_not_open_session() {
 
 #[tokio::test]
 async fn start_does_not_refund_attempt_and_ip_cap_is_429() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(false).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -671,7 +665,6 @@ async fn wrong_completes(base: &str, kind: &str, id: &str, secret: &str, code: &
 /// it and the second one's complete would change status.
 #[tokio::test]
 async fn sixth_wrong_complete_does_not_enumerate() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(false).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -753,13 +746,16 @@ async fn sixth_wrong_complete_does_not_enumerate() {
 
 #[tokio::test]
 async fn ip_is_last_forwarded_line() {
-    let _env = env_lock().lock().await;
-    unsafe {
-        std::env::set_var("VITRAL_TRUSTED_PROXIES", "127.0.0.1");
-        std::env::set_var("VITRAL_TRUSTED_PROXY_HEADER", "x-forwarded-for");
-    }
-    let _restore = RestoreProxy;
-    let (_scene, server) = start_main(false).await;
+    let proxied = AuthAdminConfig {
+        trusted_proxy: local_proxy(),
+        ..key_settings()
+    };
+    let (_scene, server) = start_with_settings(
+        &config_with(native_methods(&["magic", "otp"], false)),
+        SCENE,
+        proxied,
+    )
+    .await;
     let base = http_base(&server.url);
     let host = base.trim_start_matches("http://");
     let body = r#"{"email":"nobody@x.test"}"#;
@@ -790,7 +786,6 @@ async fn ip_is_last_forwarded_line() {
 
 #[tokio::test]
 async fn sweep_deletes_expired_of_any_kind() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(false).await;
     let pool = server.pool();
     let index: String = sqlx::query_scalar(
@@ -836,7 +831,6 @@ async fn sweep_deletes_expired_of_any_kind() {
 
 #[tokio::test]
 async fn kind_check_widens_on_old_schema() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main(false).await;
     let pool = server.pool();
     sqlx::query("ALTER TABLE auth_challenges DROP CONSTRAINT auth_challenges_kind_ok")
@@ -891,7 +885,6 @@ async fn kind_check_widens_on_old_schema() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn gates_fail_before_storing_a_challenge() {
-    let _env = env_lock().lock().await;
     let who = r#"
 query("whoami", {
   access: { public: "identity for the email test" },

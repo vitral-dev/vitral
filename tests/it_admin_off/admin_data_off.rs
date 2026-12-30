@@ -1,11 +1,13 @@
-//! Without `VITRAL_ADMIN_TOKEN`, `/admin/data/*` does not exist (404). Kept outside `it_admin_data`: the
-//! token is process-wide and `tests/it_admin_data/admin_data.rs` sets it.
+//! Without `VITRAL_ADMIN_TOKEN`, `/admin/data/*` does not exist (404).
+use vitral::auth_config::AuthAdminConfig;
 use vitral::harness::{self, TestServer};
 
 #[tokio::test]
 async fn without_token_data_browser_does_not_exist() {
-    unsafe { std::env::remove_var("VITRAL_ADMIN_TOKEN") };
-    let server = TestServer::start(&harness::scenes_dir(), false).await.unwrap();
+    let server =
+        TestServer::start_with_config(&harness::scenes_dir(), false, AuthAdminConfig::default())
+            .await
+            .unwrap();
     let base = server
         .url
         .replacen("ws://", "http://", 1)

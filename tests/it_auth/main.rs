@@ -1,8 +1,8 @@
-//! Native auth, `/admin/auth/*`, import, the redacted view and orgs: the tests that write
-//! `VITRAL_MASTER_KEY`, `VITRAL_ADMIN_TOKEN`, `VITRAL_AUTH_IMPORT`, the trusted proxies, the
-//! OAuth variables, the bot check secret and the alert settings. Those variables are process-wide, so every test in this binary takes the
-//! same lock (`support::env_lock`) and runs serially, just as they did when each file was its
-//! own binary and cargo ran them one at a time. Each test sets what it needs after taking it.
+//! Native auth, `/admin/auth/*`, import, the redacted view and orgs. The tests run in parallel: each
+//! one builds the settings of its server (`support::settings` and its variants: master key, admin token,
+//! import and writes switches, trusted proxies, OAuth, bot check secret), and none writes the process
+//! environment. The two that measure something process-wide run alone: `tests/auth_alerts.rs` (the count
+//! of failed sign-ins) and `tests/auth_hash_slots.rs` (the password hashes in flight).
 //!
 //! Each module keeps its file name: `cargo test --test it_auth <file>::`.
 
@@ -12,7 +12,6 @@ mod admin_data_redacted;
 mod auth_account;
 mod auth_admin;
 mod auth_admin_secrets;
-mod auth_alerts;
 mod auth_bot;
 mod auth_device;
 mod auth_email;

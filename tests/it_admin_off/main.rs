@@ -1,5 +1,5 @@
-//! Without `VITRAL_ADMIN_TOKEN`: `/admin` and `/admin/data/*` do not exist. Both tests remove the
-//! token from the process and nothing sets it, which is why they live together, apart from the tests that do set it.
+//! Without an admin token: `/admin` and `/admin/data/*` do not exist. Both tests start their server with
+//! settings that have none (`AuthAdminConfig::default`), so they read and write nothing process-wide.
 //!
 //! Each module keeps its file name: `cargo test --test it_admin_off <file>::`.
 

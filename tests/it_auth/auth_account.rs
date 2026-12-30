@@ -1,14 +1,13 @@
 //! `GET /auth/account`: the signed-in user's own summary. Same bearer and origin rules as
 //! `GET /auth/sessions`, and nothing secret in the answer.
-#![allow(clippy::await_holding_lock)]
 
 use serde_json::{Value, json};
 use vitral::envvars;
 use vitral::harness::TestServer;
 
 use crate::support::{
-    EnvGuard, GithubMock, PASSWORD, Reply, env_lock, get, github_sign_in, http_base, post,
-    seed_password_user, seed_session, send, start_native,
+    GithubMock, PASSWORD, Reply, get, github_sign_in, http_base, post, seed_password_user,
+    seed_session, send, start_native, start_native_with, test_master_key,
 };
 
 const EMAIL: &str = "ana@x.test";
@@ -25,7 +24,7 @@ async fn summary(base: &str, access: &str) -> Value {
 }
 
 async fn insert_totp(server: &TestServer, user: &str, status: &str) {
-    let key = envvars::master_key().unwrap().unwrap();
+    let key = test_master_key().unwrap().unwrap();
     let (nonce, ciphertext) = envvars::encrypt(&key, &format!("totp:{user}"), TOTP_SECRET).unwrap();
     sqlx::query(
         "INSERT INTO auth_totp (user_id, status, secret_ciphertext, secret_nonce) VALUES ($1, $2, $3, $4) \
@@ -65,8 +64,6 @@ async fn insert_email(server: &TestServer, user: &str, email: &str, verified_at:
 
 #[tokio::test]
 async fn requires_a_live_native_session_and_an_allowed_origin() {
-    let _lock = env_lock().lock().await;
-    let _env = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let url = format!("{base}/auth/account");
@@ -143,8 +140,6 @@ async fn requires_a_live_native_session_and_an_allowed_origin() {
 
 #[tokio::test]
 async fn summarizes_the_password_the_factors_and_the_addresses_of_the_caller_only() {
-    let _lock = env_lock().lock().await;
-    let _env = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     seed_password_user(&server, "ana", EMAIL).await;
@@ -213,10 +208,8 @@ async fn summarizes_the_password_the_factors_and_the_addresses_of_the_caller_onl
 
 #[tokio::test]
 async fn lists_linked_providers_once_and_sorted() {
-    let _lock = env_lock().lock().await;
-    let _env = EnvGuard::take();
-    let _github = GithubMock::start(4242, "octo@x.test").await;
-    let (_scene, server) = start_native().await;
+    let github = GithubMock::start(4242, "octo@x.test").await;
+    let (_scene, server) = start_native_with(github.settings()).await;
     let base = http_base(&server);
     let signed = github_sign_in(&base).await;
     assert_eq!(signed.status, 200, "{}", signed.text);

@@ -1,6 +1,5 @@
 //! Sign in with Claude. The provider is a local HTTP server that answers with the `id_token` and the
 //! JWKS each case sets: no real Claude app takes part. It never prints tokens, verifiers or secrets.
-#![allow(clippy::await_holding_lock)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth_oauth::TestSigner;
 use vitral::auth_session;
 use vitral::harness::TestServer;
 
 use crate::support::{
-    EnvGuard, GithubMock, REDIRECT, Reply, Scene, env_lock, http_base, notices, now_step, post, remove_var,
-    seed_password_user, send, set_var, start,
+    GithubMock, REDIRECT, Reply, Scene, Vars, http_base, notices, now_step, oauth_from, post,
+    seed_password_user, send, settings, start_with,
 };
 
 const ISSUER: &str = "https://identity.anthropic.com/users";
@@ -70,8 +70,15 @@ impl Drop for Mock {
     }
 }
 
+fn with_oauth(vars: &[(&'static str, String)]) -> AuthAdminConfig {
+    AuthAdminConfig {
+        oauth: oauth_from(vars),
+        ..settings()
+    }
+}
+
 impl Mock {
-    /// Starts the provider and points the Claude variables at it.
+    /// Starts the provider. [`Mock::vars`] points the engine at it.
     async fn start() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -82,33 +89,44 @@ impl Mock {
                 let _ = serve(&mut socket, &shared).await;
             }
         });
-        for (key, value) in [
+        let mock = Self {
+            base,
+            signer: TestSigner::generate(),
+            state,
+            task,
+        };
+        mock.publish(rsa_jwk(Some("RS256")));
+        mock
+    }
+
+    /// The Claude variables.
+    fn vars(&self) -> Vars {
+        let base = &self.base;
+        vec![
             ("VITRAL_OAUTH_CLAUDE_CLIENT_ID", CLIENT_ID.to_string()),
             ("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET", CLIENT_SECRET.to_string()),
             ("VITRAL_OAUTH_CLAUDE_REDIRECT_URI", REDIRECT.to_string()),
             ("VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL", format!("{base}/authorize")),
             ("VITRAL_OAUTH_CLAUDE_TOKEN_URL", format!("{base}/token")),
             ("VITRAL_OAUTH_CLAUDE_JWKS_URL", format!("{base}/jwks")),
-        ] {
-            set_var(key, &value);
-        }
-        let mock = Self { base, signer: TestSigner::generate(), state, task };
-        mock.publish(rsa_jwk(Some("RS256")));
-        mock
+        ]
+    }
+
+    /// `start` with Claude at this provider.
+    async fn serve(&self, methods: &[&str]) -> (Scene, TestServer) {
+        start_with(Some(methods), with_oauth(&self.vars())).await
     }
 
     /// Google on the same server, for the cases that compare both providers.
-    fn install_google(&self) {
-        for (key, value) in [
+    fn google_vars(&self) -> Vars {
+        vec![
             ("VITRAL_OAUTH_GOOGLE_CLIENT_ID", GOOGLE_ID.to_string()),
             ("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET", "vitral-test-secret-google".to_string()),
             ("VITRAL_OAUTH_GOOGLE_REDIRECT_URI", REDIRECT.to_string()),
             ("VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL", format!("{}/authorize", self.base)),
             ("VITRAL_OAUTH_GOOGLE_TOKEN_URL", format!("{}/token", self.base)),
             ("VITRAL_OAUTH_GOOGLE_JWKS_URL", format!("{}/jwks", self.base)),
-        ] {
-            set_var(key, &value);
-        }
+        ]
     }
 
     /// The key set: the P-256 key of the signer and that RSA key.
@@ -318,10 +336,8 @@ async fn sessions_of(pool: &sqlx::PgPool, user: &str) -> i64 {
 
 #[tokio::test]
 async fn claude_signs_up_with_es256_or_rs256() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(METHODS)).await;
+    let (_scene, server) = mock.serve(METHODS).await;
     let base = http_base(&server);
     let pool = server.pool();
 
@@ -392,10 +408,8 @@ async fn claude_signs_up_with_es256_or_rs256() {
 
 #[tokio::test]
 async fn an_id_token_that_does_not_check_out_is_rejected() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(METHODS)).await;
+    let (_scene, server) = mock.serve(METHODS).await;
     let base = http_base(&server);
     let before = written(server.pool()).await;
 
@@ -440,11 +454,9 @@ async fn an_id_token_that_does_not_check_out_is_rejected() {
 
 #[tokio::test]
 async fn the_callback_checks_state_pkce_nonce_and_the_issuer_before_the_exchange() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    mock.install_google();
-    let (_scene, server) = start(Some(&["claude", "google"])).await;
+    let vars = [mock.vars(), mock.google_vars()].concat();
+    let (_scene, server) = start_with(Some(&["claude", "google"]), with_oauth(&vars)).await;
     let base = http_base(&server);
 
     let ticket = begin(&base, "claude").await;
@@ -495,10 +507,8 @@ async fn the_callback_checks_state_pkce_nonce_and_the_issuer_before_the_exchange
 
 #[tokio::test]
 async fn only_a_verified_email_creates_or_links() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(METHODS)).await;
+    let (_scene, server) = mock.serve(METHODS).await;
     let base = http_base(&server);
     let pool = server.pool();
     seed_password_user(&server, "usr_ana", "ana@x.test").await;
@@ -547,10 +557,8 @@ async fn only_a_verified_email_creates_or_links() {
 
 #[tokio::test]
 async fn a_linked_account_signs_in_when_the_email_is_not_verified() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(METHODS)).await;
+    let (_scene, server) = mock.serve(METHODS).await;
     let base = http_base(&server);
     let pool = server.pool();
     seed_password_user(&server, "usr_kim", "kim@x.test").await;
@@ -605,10 +613,8 @@ async fn a_linked_account_signs_in_when_the_email_is_not_verified() {
 
 #[tokio::test]
 async fn an_active_totp_still_asks_for_the_second_factor() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(METHODS)).await;
+    let (_scene, server) = mock.serve(METHODS).await;
     let base = http_base(&server);
     let pool = server.pool();
     let access = access_of(&mock.sign_in(&base, "sub-ana", "ana@x.test", |_| {}).await);
@@ -649,10 +655,8 @@ async fn an_active_totp_still_asks_for_the_second_factor() {
 
 #[tokio::test]
 async fn the_routes_stay_closed_without_the_method_or_the_variables() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    let (_scene, server) = start(Some(&["password"])).await;
+    let (_scene, server) = mock.serve(&["password"]).await;
     let base = http_base(&server);
     let body = json!({"code": "c", "state": "s", "codeVerifier": "v", "nonce": "n", "iss": ISSUER});
     assert_eq!(error_of(&start_route(&base, "claude").await), "method unavailable");
@@ -660,21 +664,17 @@ async fn the_routes_stay_closed_without_the_method_or_the_variables() {
     server.shutdown().await;
 
     // One variable missing, an override that is not HTTPS, and nothing at all.
-    let closed: [fn(); 3] = [
-        || remove_var("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET"),
-        || {
-            set_var("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET", CLIENT_SECRET);
-            set_var("VITRAL_OAUTH_CLAUDE_TOKEN_URL", "http://claude.example/token");
-        },
-        || {
-            for name in ["CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "AUTHORIZE_URL", "TOKEN_URL", "JWKS_URL"] {
-                remove_var(&format!("VITRAL_OAUTH_CLAUDE_{name}"));
-            }
-        },
-    ];
-    for close in closed {
-        close();
-        let (_scene, server) = start(Some(METHODS)).await;
+    let mut no_secret = mock.vars();
+    no_secret.retain(|(name, _)| *name != "VITRAL_OAUTH_CLAUDE_CLIENT_SECRET");
+    let mut not_https = mock.vars();
+    not_https.retain(|(name, _)| *name != "VITRAL_OAUTH_CLAUDE_TOKEN_URL");
+    not_https.push((
+        "VITRAL_OAUTH_CLAUDE_TOKEN_URL",
+        "http://claude.example/token".to_string(),
+    ));
+    assert_eq!((no_secret.len(), not_https.len()), (5, 6));
+    for vars in [no_secret, not_https, Vars::new()] {
+        let (_scene, server) = start_with(Some(METHODS), with_oauth(&vars)).await;
         let base = http_base(&server);
         assert_eq!(error_of(&start_route(&base, "claude").await), "oauth is not configured");
         assert_eq!(error_of(&callback_to(&base, "claude", &body).await), "oauth is not configured");
@@ -685,14 +685,14 @@ async fn the_routes_stay_closed_without_the_method_or_the_variables() {
 
 #[tokio::test]
 async fn google_and_github_keep_their_rules() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let mock = Mock::start().await;
-    mock.install_google();
-    let _github = GithubMock::start(4242, "octo@x.test").await;
+    let github = GithubMock::start(4242, "octo@x.test").await;
+    let vars = [mock.vars(), mock.google_vars(), github.vars()].concat();
     let config = crate::support::config(Some(&["google", "github", "claude"]));
     let scene = Scene::write(&config);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, with_oauth(&vars))
+        .await
+        .unwrap();
     let base = http_base(&server);
     let google = async |iss: Option<Value>, edit: fn(&mut Value)| {
         let ticket = begin(&base, "google").await;

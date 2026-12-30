@@ -34,8 +34,10 @@ without it.
 Most integration tests are modules of one binary, `tests/it/main.rs`: a new test file goes in
 `tests/it/` with a `mod` line in `main.rs`, and `cargo test --test it <file>::` runs just that file.
 A test that writes the process environment (`std::env::set_var`) or global engine state that
-another test reads needs its own process: it goes in its own file in `tests/`, or in a group that
-shares that environment and one lock (`tests/it_auth`, `tests/it_admin_data`, `tests/it_admin_off`).
+another test reads needs its own process: it goes in its own file in `tests/`. The auth and admin
+settings (admin token, master key, switches, proxies, OAuth) need no variable: give them to the server
+with `TestServer::start_with_config`, as the groups `tests/it_auth`, `tests/it_admin_data` and
+`tests/it_admin_off` do. Their tests run in parallel, so none of them writes the environment.
 The doc comment of each `main.rs` says what its tests may share.
 
 ## Sign your commits (DCO)

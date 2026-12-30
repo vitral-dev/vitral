@@ -158,6 +158,7 @@ struct ProviderCfg {
     emails_url: String,
 }
 
+#[derive(Clone)]
 enum Slot {
     Off,
     Closed,
@@ -165,6 +166,7 @@ enum Slot {
 }
 
 /// Configuration read at startup. `Debug` does not show the secret.
+#[derive(Clone)]
 pub struct Settings {
     google: Slot,
     github: Slot,

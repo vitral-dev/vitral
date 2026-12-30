@@ -7,9 +7,9 @@ use vitral::harness::{self, TestServer, WsClient};
 use vitral::jobs::JobTick;
 
 use crate::support::{
-    EnvGuard, GithubMock, Reply, Scene, config, count, env_lock, get, github_sign_in_with,
-    http_base, notices, now_step, post, refresh, seed_password_user, send, sign_in_from, start,
-    start_native,
+    GithubMock, Reply, Scene, config, count, get, github_sign_in_with, http_base, notices,
+    now_step, post, refresh, seed_password_user, send, settings, sign_in_from, start_native,
+    start_with,
 };
 
 const EMAIL: &str = "ana@x.test";
@@ -94,8 +94,6 @@ async fn post_from(url: &str, user_agent: &str, body: Value) -> Reply {
 
 #[tokio::test]
 async fn a_session_keeps_the_summary_and_nothing_else_of_the_user_agent() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -130,8 +128,6 @@ async fn a_session_keeps_the_summary_and_nothing_else_of_the_user_agent() {
 
 #[tokio::test]
 async fn the_list_has_the_device_the_last_use_and_the_current_session() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     seed_password_user(&server, "ana", EMAIL).await;
@@ -185,8 +181,6 @@ async fn backdate(pool: &sqlx::PgPool, sid: &str, secs: i64) {
 
 #[tokio::test]
 async fn last_seen_is_written_once_per_window() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -253,8 +247,6 @@ async fn last_seen_is_written_once_per_window() {
 
 #[tokio::test]
 async fn closing_the_other_sessions_keeps_this_one_and_cuts_their_subscriptions() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -348,8 +340,6 @@ async fn closing_the_other_sessions_keeps_this_one_and_cuts_their_subscriptions(
 /// Without the check under the lock, each request would close the other's session.
 #[tokio::test]
 async fn two_sessions_closing_each_other_leave_one_open() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     seed_password_user(&server, "ana", EMAIL).await;
     for _ in 0..10 {
@@ -381,8 +371,6 @@ async fn two_sessions_closing_each_other_leave_one_open() {
 
 #[tokio::test]
 async fn signing_out_and_expiring_clear_the_metadata() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -418,8 +406,6 @@ async fn signing_out_and_expiring_clear_the_metadata() {
 
 #[tokio::test]
 async fn only_a_summary_no_other_open_session_has_is_a_new_device() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -491,10 +477,12 @@ async fn only_a_summary_no_other_open_session_has_is_a_new_device() {
 
 #[tokio::test]
 async fn every_sign_in_method_reports_a_new_device() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    let _mock = GithubMock::start(91, EMAIL).await;
-    let (_scene, server) = start(Some(&["password", "totp", "github", "magic", "otp"])).await;
+    let mock = GithubMock::start(91, EMAIL).await;
+    let (_scene, server) = start_with(
+        Some(&["password", "totp", "github", "magic", "otp"]),
+        mock.settings(),
+    )
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     seed_password_user(&server, "ana", EMAIL).await;
@@ -566,8 +554,6 @@ async fn every_sign_in_method_reports_a_new_device() {
 /// `auth_notice`.
 #[tokio::test]
 async fn a_send_email_that_throws_does_not_affect_the_sign_in() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
     let broken = r#"
 internalAction("email:sendAuthEmail", {
   args: { email: v.string(), template: v.string(), device: v.optional(v.string()) },
@@ -575,7 +561,9 @@ internalAction("email:sendAuthEmail", {
 });
 "#;
     let scene = Scene::write_source(&config(Some(&["password"])), broken);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     seed_password_user(&server, "ana", EMAIL).await;
     enter(&base, CHROME_MAC).await;

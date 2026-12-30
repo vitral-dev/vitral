@@ -1,42 +1,18 @@
 //! `POST /admin/data/tables/{table}/writes` and `GET /admin/data/audit`.
 //!
-//! Runs in CI (Postgres 17). This binary shares the token, the semaphore and the env vars, so
-//! the tests run serially.
+//! Runs in CI (Postgres 17).
 
 use std::time::Duration;
 
+use crate::support::{ADMIN, settings, write_settings};
 use serde_json::{Value, json};
+use vitral::databrowse::TestHooks;
 use vitral::harness::{TestServer, WsClient};
-use crate::support::{ADMIN, init, lock};
 
 const SECRET: &str = "VALOR-SECRETO-991";
 
 fn dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data_writes")
-}
-
-struct EnvSet {
-    key: &'static str,
-    prev: Option<String>,
-}
-
-impl EnvSet {
-    fn set(key: &'static str, value: &str) -> Self {
-        let prev = std::env::var(key).ok();
-        unsafe { std::env::set_var(key, value) };
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvSet {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.prev {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
 }
 
 fn http_base(server: &TestServer) -> String {
@@ -82,16 +58,18 @@ fn insert_body(title: &str, note: Option<&str>, status: &str) -> Value {
     json!({ "ops": [{ "op": "insert", "document": document }] })
 }
 
+/// With the writes on.
 async fn start() -> TestServer {
-    TestServer::start(&dir(), false).await.unwrap()
+    TestServer::start_with_config(&dir(), false, write_settings())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn off_denies_and_catalog_does_not_advertise_writes() {
-    let _guard = lock().lock().await;
-    init();
-    unsafe { std::env::remove_var("VITRAL_DATA_BROWSER_WRITES") };
-    let server = start().await;
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let (status, body) = post(&http, &format!("{base}/admin/data/tables/deals/writes"), &insert_body("a", None, "open")).await;
@@ -106,9 +84,6 @@ async fn off_denies_and_catalog_does_not_advertise_writes() {
 
 #[tokio::test]
 async fn read_key_cannot_write_and_revoked_key_is_401() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -133,9 +108,6 @@ async fn read_key_cannot_write_and_revoked_key_is_401() {
 
 #[tokio::test]
 async fn insert_patch_replace_delete_leave_audit_without_values() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -288,9 +260,6 @@ async fn assert_no_secret(server: &TestServer, audit_id: &str) {
 
 #[tokio::test]
 async fn second_version_conflicts_and_bad_batch_writes_nothing() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -344,9 +313,6 @@ async fn second_version_conflicts_and_bad_batch_writes_nothing() {
 
 #[tokio::test]
 async fn indexes_search_and_subscriptions_follow_the_write() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -420,9 +386,6 @@ async fn search_hit(server: &TestServer, id: &str, word: &str) -> bool {
 
 #[tokio::test]
 async fn protected_tables_schemaless_vector_and_schema() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -488,9 +451,6 @@ async fn protected_tables_schemaless_vector_and_schema() {
 
 #[tokio::test]
 async fn caps_id_race_audit_actor_and_injection() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -515,7 +475,10 @@ async fn caps_id_race_audit_actor_and_injection() {
     assert_eq!(catalog["capabilities"]["writeOps"].as_array().map(Vec::len), Some(4));
 
     {
-        let _fixed = EnvSet::set("VITRAL_DATA_BROWSER_TEST_INSERT_ID", "race-id-1");
+        server.set_browser_hooks(TestHooks {
+            insert_id: Some("race-id-1".into()),
+            ..Default::default()
+        });
         let race = insert_body("race", None, "open");
         let one = post(&http, &url, &race);
         let two = post(&http, &url, &race);
@@ -529,6 +492,7 @@ async fn caps_id_race_audit_actor_and_injection() {
         assert_eq!(exists, 1, "{s1} {b1} {s2} {b2}");
         assert_ne!(s1, 500);
         assert_ne!(s2, 500);
+        server.set_browser_hooks(TestHooks::default());
     }
     let raced: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE id = 'race-id-1'")
         .fetch_one(server.pool())
@@ -744,13 +708,10 @@ async fn page_audit(http: &reqwest::Client, base: &str) {
 
 #[tokio::test]
 async fn write_semaphore_returns_429() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
-    let permit = vitral::databrowse::test_hold_write_permit().await;
+    let permit = vitral::databrowse::test_hold_write_permit(&server.engine).await;
     let (status, body) = post(&http, &format!("{base}/admin/data/tables/deals/writes"), &insert_body("busy", None, "open")).await;
     drop(permit);
     assert_eq!(status, 429, "{body}");
@@ -761,9 +722,6 @@ async fn write_semaphore_returns_429() {
 
 #[tokio::test]
 async fn declared_membership_table_is_protected() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();
@@ -824,9 +782,6 @@ async fn declared_membership_table_is_protected() {
 
 #[tokio::test]
 async fn declared_protected_table_rejects_writes() {
-    let _guard = lock().lock().await;
-    init();
-    let _writes = EnvSet::set("VITRAL_DATA_BROWSER_WRITES", "1");
     let server = start().await;
     let base = http_base(&server);
     let http = client();

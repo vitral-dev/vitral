@@ -1,6 +1,7 @@
-//! `/admin/data/*` and the `vak_` keys: they share the admin token, the data browser semaphores
-//! and their limit variables, all of which are process-wide. Every test takes `support::lock` and
-//! runs serially. The 404 without a token lives in `it_admin_off`, and the 429 in `tests/admin_data_busy.rs`.
+//! `/admin/data/*` and the `vak_` keys. The tests run in parallel: each one gives its server the admin
+//! token and the writes switch (`support::settings`), and each engine has its own data browser
+//! semaphores and test hooks. No test here writes the process environment. The 404 without a token
+//! lives in `it_admin_off`, and the 429 of the reads in `tests/admin_data_busy.rs`.
 //!
 //! Each module keeps its file name: `cargo test --test it_admin_data <file>::`.
 

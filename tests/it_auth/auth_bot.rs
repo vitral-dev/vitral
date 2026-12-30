@@ -1,6 +1,5 @@
 //! Bot protection on sign-up and recovery, against a local HTTP verifier.
 //! Never prints tokens, passwords or codes.
-#![allow(clippy::await_holding_lock)]
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +15,6 @@ use vitral::harness::TestServer;
 
 const SECRET: &str = "bot-secret-for-tests-0123456789";
 const GOOD: &str = "good-bot-token";
-const SECRET_VAR: &str = "VITRAL_BOT_PROTECTION_SECRET";
 
 /// The fields of one request to the verifier.
 type Form = Vec<(String, String)>;
@@ -109,9 +107,19 @@ fn bot_scene(bot: Value) -> Scene {
     Scene::write(&value.to_string())
 }
 
-async fn start_with_bot(bot: Value) -> (Scene, TestServer) {
+/// [`settings`] with that value of `VITRAL_BOT_PROTECTION_SECRET`.
+fn bot_settings(secret: Option<&str>) -> AuthAdminConfig {
+    AuthAdminConfig {
+        bot_secret: AuthAdminConfig::bot_secret_from(secret.map(str::to_string)),
+        ..settings()
+    }
+}
+
+async fn start_with_bot(bot: Value, secret: Option<&str>) -> (Scene, TestServer) {
     let scene = bot_scene(bot);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, bot_settings(secret))
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -154,11 +162,8 @@ fn assert_error(reply: &Reply, status: u16, text: &str) {
 
 #[tokio::test]
 async fn off_by_default() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    // The variable alone does not turn it on.
-    set_var(SECRET_VAR, SECRET);
-    let (_scene, server) = start(Some(&["password"])).await;
+    // The secret alone does not turn it on.
+    let (_scene, server) = start_with(Some(&["password"]), bot_settings(Some(SECRET))).await;
     let base = http_base(&server);
     seed_password_user(&server, "usr_a", "ana@x.test").await;
     for (path, email) in [(SIGN_UP, "new@x.test"), (RECOVERY, "ana@x.test")] {
@@ -173,11 +178,8 @@ async fn off_by_default() {
 
 #[tokio::test]
 async fn on_it_asks_for_a_valid_token_in_sign_up_and_recovery() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var(SECRET_VAR, SECRET);
     let verifier = Verifier::start().await;
-    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url}), Some(SECRET)).await;
     let base = http_base(&server);
     seed_password_user(&server, "usr_a", "ana@x.test").await;
 
@@ -225,12 +227,9 @@ async fn on_it_asks_for_a_valid_token_in_sign_up_and_recovery() {
 
 #[tokio::test]
 async fn it_fails_closed() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var(SECRET_VAR, SECRET);
     let verifier = Verifier::start().await;
     let elsewhere = Verifier::start().await;
-    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url}), Some(SECRET)).await;
     let base = http_base(&server);
     let ok = json!({"success": true}).to_string();
     let moods = [
@@ -266,11 +265,7 @@ async fn it_fails_closed() {
         (Some("  "), RECOVERY, 0),
         (None, SIGN_UP, 0),
     ] {
-        match secret {
-            Some(secret) => set_var(SECRET_VAR, secret),
-            None => remove_var(SECRET_VAR),
-        }
-        let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+        let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url}), secret).await;
         let base = http_base(&server);
         let reply = call(&base, path, body_for(path, "ana@x.test", Some(json!(GOOD))), &[]).await;
         assert_error(&reply, 503, "bot check unavailable");
@@ -279,8 +274,11 @@ async fn it_fails_closed() {
         server.shutdown().await;
     }
 
-    set_var(SECRET_VAR, SECRET);
-    let (_scene, server) = start_with_bot(json!({"verifyUrl": "http://127.0.0.1:1/siteverify"})).await;
+    let (_scene, server) = start_with_bot(
+        json!({"verifyUrl": "http://127.0.0.1:1/siteverify"}),
+        Some(SECRET),
+    )
+    .await;
     let base = http_base(&server);
     let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), &[]).await;
     assert_error(&reply, 503, "bot check unavailable");
@@ -289,10 +287,8 @@ async fn it_fails_closed() {
 
 #[tokio::test]
 async fn the_client_ip_goes_out_only_from_a_trusted_proxy() {
-    let _env = env_lock().lock().await;
-    // Explicit settings: this test does not touch the environment.
     let settings = |trusted_proxy: TrustedProxy| AuthAdminConfig {
-        master_key: vitral::envvars::parse_key(TEST_MASTER_KEY).map(Some),
+        master_key: test_master_key(),
         bot_secret: Some(SECRET.into()),
         trusted_proxy,
         ..Default::default()
@@ -312,7 +308,7 @@ async fn the_client_ip_goes_out_only_from_a_trusted_proxy() {
     assert_eq!(remote_ip(verifier.take()), None, "a header from anyone is not an address");
     server.shutdown().await;
 
-    let proxy = TrustedProxy::parse("127.0.0.1", "x-forwarded-for").unwrap();
+    let proxy = local_proxy();
     let server = TestServer::start_with_config(&scene.path, false, settings(proxy)).await.unwrap();
     let base = http_base(&server);
     let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), forwarded).await;

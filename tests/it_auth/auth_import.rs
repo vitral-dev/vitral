@@ -1,6 +1,5 @@
 //! User import: v1 format, reasons, idempotency, dry-run, lock, CLI and HTTP.
 //! Each test opens its own schema. Never prints passwords, hashes or secrets.
-#![allow(clippy::await_holding_lock)]
 
 use crate::support;
 
@@ -9,6 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use support::*;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth_import::{self, Actor, ImportErr, Mode, Report};
 use vitral::harness::TestServer;
 
@@ -128,10 +128,8 @@ async fn main_records() -> Vec<Value> {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn import_creates_and_is_idempotent() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    let _github = GithubMock::start(583231, "gh@x.test").await;
-    let (_scene, server) = start_native().await;
+    let github = GithubMock::start(583231, "gh@x.test").await;
+    let (_scene, server) = start_native_with(github.settings()).await;
     let base = http_base(&server);
     let pool = server.pool();
     seed_existing(&server).await;
@@ -260,8 +258,6 @@ async fn import_creates_and_is_idempotent() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn each_reason_and_format() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     seed_existing(&server).await;
     for bad in [
@@ -338,8 +334,6 @@ async fn each_reason_and_format() {
 
 #[tokio::test]
 async fn abort_lock_and_exit_codes() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let pool = server.pool();
     let clean = file(&[json!({"userId": "usr_1", "verifiedEmails": ["one@x.test"]})]);
@@ -419,8 +413,6 @@ async fn abort_lock_and_exit_codes() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn import_over_http() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let body = file(&[json!({"userId": "usr_h", "verifiedEmails": ["h@x.test"]})]);
 
     // The switch is read at startup: one engine without it and another with it.
@@ -432,8 +424,11 @@ async fn import_over_http() {
     assert_eq!(off.code(), "import_disabled");
     closed.shutdown().await;
 
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     let (key_id, auth_key) = admin_key(&server, "auth-console", "auth:admin").await;
@@ -455,7 +450,7 @@ async fn import_over_http() {
     let big = send_import(url("?dryRun=true"), auth_key.clone(), huge).await;
     assert_eq!(big.status, 413, "{}", big.text);
     {
-        let _slot = vitral::auth_admin::test_hold_import_slot().unwrap();
+        let _slot = vitral::auth_admin::test_hold_import_slot(&server.engine).unwrap();
         let busy = send_import(url("?dryRun=true"), auth_key.clone(), body.clone()).await;
         assert_eq!(busy.status, 429, "{}", busy.text);
         assert_eq!(busy.code(), "busy");
@@ -507,10 +502,11 @@ const UNBLOCK_IMPORT_AUDIT: &str = "ALTER TABLE auth_audit DROP CONSTRAINT test_
 
 #[tokio::test]
 async fn failed_audit_is_flagged_in_report() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     sqlx::query(BLOCK_IMPORT_AUDIT).execute(pool).await.unwrap();
@@ -577,10 +573,10 @@ async fn partial_upload(base: &str, body: &[u8], sent: usize) -> tokio::net::Tcp
 }
 
 /// Waits, with a deadline, until `want` import handlers are inside the body read.
-async fn wait_uploads_reading(want: usize) {
+async fn wait_uploads_reading(server: &TestServer, want: usize) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let now = vitral::auth_admin::test_import_uploads_reading();
+        let now = vitral::auth_admin::test_import_uploads_reading(&server.engine);
         if now == want {
             return;
         }
@@ -603,10 +599,11 @@ async fn read_reply(stream: &mut tokio::net::TcpStream) -> String {
 #[tokio::test]
 async fn slow_upload_does_not_take_import_slot() {
     use tokio::io::AsyncWriteExt;
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     let slow_body = file(&[json!({"userId": "usr_slow", "verifiedEmails": ["slow@x.test"]})]);
     let half = slow_body.len() / 2;
@@ -614,24 +611,34 @@ async fn slow_upload_does_not_take_import_slot() {
     // An upload that sends half the body and then waits. The test continues only once
     // its handler is inside the body read: if the slot were taken before reading, the
     // slot would already be busy here.
-    assert_eq!(vitral::auth_admin::test_import_uploads_reading(), 0);
+    assert_eq!(
+        vitral::auth_admin::test_import_uploads_reading(&server.engine),
+        0
+    );
     let mut slow = partial_upload(&base, &slow_body, half).await;
-    wait_uploads_reading(1).await;
-    assert!(vitral::auth_admin::test_hold_import_slot().is_some(), "the slow upload took the slot");
+    wait_uploads_reading(&server, 1).await;
+    assert!(
+        vitral::auth_admin::test_hold_import_slot(&server.engine).is_some(),
+        "the slow upload took the slot"
+    );
 
     // Another import in the same process runs meanwhile.
     let other = file(&[json!({"userId": "usr_fast", "verifiedEmails": ["fast@x.test"]})]);
     let fast = send("POST", &format!("{base}/admin/auth/import?dryRun=false"), Some(ADMIN), Some(other), &[]).await;
     assert_eq!(fast.status, 200, "{}", fast.text);
     assert_eq!(fast.body["totals"]["created"], 1);
-    assert_eq!(vitral::auth_admin::test_import_uploads_reading(), 1, "the slow one is still reading");
+    assert_eq!(
+        vitral::auth_admin::test_import_uploads_reading(&server.engine),
+        1,
+        "the slow one is still reading"
+    );
 
     // The slow upload finishes and runs with the slot it takes after reading.
     slow.write_all(&slow_body[half..]).await.unwrap();
     slow.flush().await.unwrap();
     let text = read_reply(&mut slow).await;
     assert!(text.starts_with("HTTP/1.1 200"), "{}", text.lines().next().unwrap_or(""));
-    wait_uploads_reading(0).await;
+    wait_uploads_reading(&server, 0).await;
     assert_eq!(count(server.pool(), "SELECT count(*) FROM auth_users WHERE user_id IN ('usr_slow', 'usr_fast')").await, 2);
     server.shutdown().await;
 }
@@ -639,10 +646,11 @@ async fn slow_upload_does_not_take_import_slot() {
 #[tokio::test]
 async fn import_uploads_are_capped() {
     use tokio::io::AsyncWriteExt;
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     assert_eq!(vitral::auth_admin::MAX_IMPORT_UPLOADS, 2);
     let body_a = file(&[json!({"userId": "usr_cap_a", "verifiedEmails": ["cap-a@x.test"]})]);
@@ -651,7 +659,7 @@ async fn import_uploads_are_capped() {
     // Two half-finished uploads fill the read slots.
     let slow_a = partial_upload(&base, &body_a, body_a.len() / 2).await;
     let mut slow_b = partial_upload(&base, &body_b, body_b.len() / 2).await;
-    wait_uploads_reading(2).await;
+    wait_uploads_reading(&server, 2).await;
 
     // The third sends only the headers: if the handler read the body, the response would
     // never arrive. It gets 429 `uploads_busy`, distinct from the slot's `busy`, with `no-store`.
@@ -660,8 +668,16 @@ async fn import_uploads_are_capped() {
     let text = read_reply(&mut third).await;
     assert!(text.starts_with("HTTP/1.1 429"), "{}", text.lines().next().unwrap_or(""));
     assert!(text.contains("\"uploads_busy\""), "{text}");
-    assert!(text.to_ascii_lowercase().contains("cache-control: no-store"), "{text}");
-    assert_eq!(vitral::auth_admin::test_import_uploads_reading(), 2, "the rejection did not take a read slot");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{text}"
+    );
+    assert_eq!(
+        vitral::auth_admin::test_import_uploads_reading(&server.engine),
+        2,
+        "the rejection did not take a read slot"
+    );
     // Through the HTTP client too, and an oversized `Content-Length` is still 413.
     let busy = send("POST", &format!("{base}/admin/auth/import?dryRun=false"), Some(ADMIN), Some(body_c.clone()), &[]).await;
     assert_eq!(busy.status, 429, "{}", busy.text);
@@ -674,20 +690,28 @@ async fn import_uploads_are_capped() {
 
     // An upload that is cut off releases its read slot.
     drop(slow_a);
-    wait_uploads_reading(1).await;
+    wait_uploads_reading(&server, 1).await;
     // The other one finishes and runs.
     slow_b.write_all(&body_b[body_b.len() / 2..]).await.unwrap();
     slow_b.flush().await.unwrap();
     let text = read_reply(&mut slow_b).await;
     assert!(text.starts_with("HTTP/1.1 200"), "{}", text.lines().next().unwrap_or(""));
-    wait_uploads_reading(0).await;
+    wait_uploads_reading(&server, 0).await;
 
     // With the read slots free, uploads go through again.
     let again = send("POST", &format!("{base}/admin/auth/import?dryRun=false"), Some(ADMIN), Some(body_c), &[]).await;
     assert_eq!(again.status, 200, "{}", again.text);
     assert_eq!(again.body["totals"]["created"], 1);
-    assert_eq!(vitral::auth_admin::test_import_uploads_reading(), 0);
-    let users = "SELECT count(*) FROM auth_users WHERE user_id IN ('usr_cap_a', 'usr_cap_b', 'usr_cap_c')";
-    assert_eq!(count(server.pool(), users).await, 2, "the cut-off upload did not run");
+    assert_eq!(
+        vitral::auth_admin::test_import_uploads_reading(&server.engine),
+        0
+    );
+    let users =
+        "SELECT count(*) FROM auth_users WHERE user_id IN ('usr_cap_a', 'usr_cap_b', 'usr_cap_c')";
+    assert_eq!(
+        count(server.pool(), users).await,
+        2,
+        "the cut-off upload did not run"
+    );
     server.shutdown().await;
 }

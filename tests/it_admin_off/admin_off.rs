@@ -1,14 +1,14 @@
 //! Without `VITRAL_ADMIN_TOKEN`, `/admin/keys` and `/admin/export` do not exist (404), like `/admin/env`.
-//! Kept out of the binaries that set the token (`tests/admin.rs` sets it): env vars are process-wide.
 use serde_json::json;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::harness::{self, TestServer};
 
 #[tokio::test]
 async fn admin_routes_do_not_exist_without_token() {
-    unsafe { std::env::remove_var("VITRAL_ADMIN_TOKEN") };
-    let server = TestServer::start(&harness::scenes_dir(), false)
-        .await
-        .unwrap();
+    let server =
+        TestServer::start_with_config(&harness::scenes_dir(), false, AuthAdminConfig::default())
+            .await
+            .unwrap();
     let base = server
         .url
         .replacen("ws://", "http://", 1)

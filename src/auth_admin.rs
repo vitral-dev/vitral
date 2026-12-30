@@ -1340,45 +1340,54 @@ async fn audit_list(State(engine): State<Arc<Engine>>, caller: AuthAdminCaller, 
 // ---------------------------------------------------------------------------------------------
 // HTTP import
 
-/// One import at a time in this process. The advisory lock covers other processes and the CLI.
-static IMPORT_BUSY: AtomicBool = AtomicBool::new(false);
+/// What the HTTP import holds while it runs, per engine (a process runs one; tests run several).
+#[derive(Default)]
+pub(crate) struct ImportState {
+    /// One import at a time in this process. The advisory lock covers other processes and the CLI.
+    busy: Arc<AtomicBool>,
+    /// Import requests reading their body, up to [`MAX_IMPORT_UPLOADS`]. Taken before reading and
+    /// released when the read ends (successfully, with an error, on the cap or on the deadline) or
+    /// if the request is dropped.
+    uploads: Arc<AtomicUsize>,
+}
 
-struct ImportSlot;
+struct ImportSlot(Arc<AtomicBool>);
 
 impl ImportSlot {
-    fn take() -> Option<Self> {
-        IMPORT_BUSY
+    fn take(state: &ImportState) -> Option<Self> {
+        state
+            .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self)
+            .map(|_| Self(state.busy.clone()))
     }
 }
 
 impl Drop for ImportSlot {
     fn drop(&mut self) {
-        IMPORT_BUSY.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
-/// Takes this process's import slot, as an in-flight request would.
+/// Takes this engine's import slot, as an in-flight request would.
 #[doc(hidden)]
-pub fn test_hold_import_slot() -> Option<impl Drop> {
-    ImportSlot::take()
+pub fn test_hold_import_slot(engine: &Engine) -> Option<impl Drop + use<>> {
+    ImportSlot::take(engine.import_state())
 }
 
-/// Import requests reading their body in this process, up to
-/// [`MAX_IMPORT_UPLOADS`]. Taken before reading and released when the read ends (successfully, with
-/// an error, on the cap or on the deadline) or if the request is dropped.
-static IMPORT_UPLOADS: AtomicUsize = AtomicUsize::new(0);
-
-struct UploadPermit;
+struct UploadPermit(Arc<AtomicUsize>);
 
 impl UploadPermit {
-    fn take() -> Option<Self> {
-        let mut now = IMPORT_UPLOADS.load(Ordering::Acquire);
+    fn take(state: &ImportState) -> Option<Self> {
+        let mut now = state.uploads.load(Ordering::Acquire);
         while now < MAX_IMPORT_UPLOADS {
-            match IMPORT_UPLOADS.compare_exchange_weak(now, now + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self),
+            match state.uploads.compare_exchange_weak(
+                now,
+                now + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(state.uploads.clone())),
                 Err(seen) => now = seen,
             }
         }
@@ -1388,15 +1397,15 @@ impl UploadPermit {
 
 impl Drop for UploadPermit {
     fn drop(&mut self) {
-        IMPORT_UPLOADS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// How many import handlers are reading the body right now. Only a test reads it;
+/// How many import handlers of this engine are reading the body right now. Only a test reads it;
 /// it changes nothing.
 #[doc(hidden)]
-pub fn test_import_uploads_reading() -> usize {
-    IMPORT_UPLOADS.load(Ordering::Acquire)
+pub fn test_import_uploads_reading(engine: &Engine) -> usize {
+    engine.import_state().uploads.load(Ordering::Acquire)
 }
 
 /// `POST /admin/auth/import?dryRun=true|false`. Off unless `VITRAL_AUTH_IMPORT` is on.
@@ -1430,7 +1439,7 @@ async fn import(
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "body exceeds 16 MiB");
     }
     // At most [`MAX_IMPORT_UPLOADS`] bodies being read at once. When full, 429 without reading the body.
-    let Some(permit) = UploadPermit::take() else {
+    let Some(permit) = UploadPermit::take(engine.import_state()) else {
         return fail(StatusCode::TOO_MANY_REQUESTS, "uploads_busy", "too many import uploads at once");
     };
     // The body is read before taking the slot: a slow upload does not block another import in this
@@ -1445,7 +1454,7 @@ async fn import(
         Ok(Err(BodyFail::Bad)) => return invalid("invalid body"),
         Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "body_timeout", "body took too long"),
     };
-    let Some(slot) = ImportSlot::take() else {
+    let Some(slot) = ImportSlot::take(engine.import_state()) else {
         return fail(StatusCode::TOO_MANY_REQUESTS, "busy", "an import is already running in this process");
     };
     let master = match engine.auth_admin_config().master_key {

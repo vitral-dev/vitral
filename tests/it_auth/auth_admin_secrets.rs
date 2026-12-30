@@ -3,7 +3,7 @@
 //! `auth_admin::ROUTES`, every route of the redacted view and the import (live, dry-run and
 //! invalid lines that carry sentinels). Neither the body nor any header may carry a sentinel.
 //! The two reveal responses may carry the addresses and nothing else.
-#![allow(clippy::await_holding_lock, clippy::too_many_lines)]
+#![allow(clippy::too_many_lines)]
 
 use crate::support;
 
@@ -15,6 +15,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use support::*;
+use vitral::auth_config::AuthAdminConfig;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 use webauthn_rs::prelude::{CreationChallengeResponse, Url};
@@ -110,11 +111,12 @@ fn body(value: Value) -> Option<Vec<u8>> {
 
 #[tokio::test]
 async fn no_route_returns_secrets() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let _github = GithubMock::start(GITHUB_ACCOUNT, "gh-unused@example.com").await;
-    let (_scene, server) = start_native().await;
+    let github = GithubMock::start(GITHUB_ACCOUNT, "gh-unused@example.com").await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..github.settings()
+    })
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     let mut s = Sentinels::default();

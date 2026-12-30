@@ -1,5 +1,5 @@
-//! 429 `busy`. Separate binary: `VITRAL_DATA_BROWSER_CONCURRENCY` is read once per process,
-//! when the semaphore is created.
+//! 429 `busy`. Separate binary: it writes `VITRAL_DATA_BROWSER_CONCURRENCY`, which each engine reads
+//! when it starts.
 use std::time::Duration;
 
 use serde_json::Value;
@@ -19,7 +19,7 @@ async fn single_held_permit_returns_429() {
         .replacen("ws://", "http://", 1)
         .trim_end_matches('/')
         .to_string();
-    let permit = vitral::databrowse::test_hold_permit().await;
+    let permit = vitral::databrowse::test_hold_permit(&server.engine).await;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()

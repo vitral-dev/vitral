@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -2063,91 +2063,133 @@ const ROWS_TIMEOUT_MS: u64 = 5_000;
 const COUNT_TIMEOUT_MS: u64 = 3_000;
 const ROW_TIMEOUT_MS: u64 = 2_000;
 
-fn browser_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| {
-        let n = crate::limits::env_usize("VITRAL_DATA_BROWSER_CONCURRENCY", 2).clamp(1, 64);
-        Arc::new(Semaphore::new(n))
-    })
+/// Debug-only overrides for the tests: a release binary ignores them (CI runs `cargo test` without
+/// `--release`, so `debug_assertions` stays on; see .github/workflows/ci.yml).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestHooks {
+    /// `VITRAL_DATA_BROWSER_STATEMENT_MS`: `statement_timeout` of the reads, 1 to 60 000.
+    pub statement_ms: Option<u64>,
+    /// `VITRAL_DATA_BROWSER_TEST_SLEEP_MS`: `SELECT pg_sleep` after `SET ROLE`, in the same
+    /// transaction, to map SQLSTATE 57014 without depending on a query that cannot be bounded.
+    pub sleep_ms: Option<u64>,
+    /// `VITRAL_DATA_BROWSER_TEST_INSERT_ID`: the id of every inserted document.
+    pub insert_id: Option<String>,
 }
 
-/// Holds a semaphore permit. Used by the 429 test: with
-/// `VITRAL_DATA_BROWSER_CONCURRENCY=1`, the next request waits 2 s and responds `busy`.
-pub async fn test_hold_permit() -> OwnedSemaphorePermit {
-    browser_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("the browser semaphore is closed")
-}
-
-async fn acquire_permit() -> Result<OwnedSemaphorePermit, ApiError> {
-    match tokio::time::timeout(BUSY_WAIT, browser_semaphore().clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(ApiError::new(ErrorCode::Busy, "the server is busy").retry_after(1)),
-    }
-}
-
-fn write_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| {
-        let n = crate::limits::env_usize("VITRAL_DATA_BROWSER_WRITE_CONCURRENCY", 1).clamp(1, 64);
-        Arc::new(Semaphore::new(n))
-    })
-}
-
-/// Holds a write-semaphore permit. With the default (1), the next request
-/// waits 2 s and responds `busy`.
-pub async fn test_hold_write_permit() -> OwnedSemaphorePermit {
-    write_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("the write semaphore is closed")
-}
-
-async fn acquire_write_permit() -> Result<OwnedSemaphorePermit, ApiError> {
-    match tokio::time::timeout(BUSY_WAIT, write_semaphore().clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(ApiError::new(ErrorCode::Busy, "the server is busy").retry_after(1)),
-    }
-}
-
-fn statement_ms(default_ms: u64) -> u64 {
-    // Test hook. A release binary ignores it: CI runs `cargo test` without `--release`
-    // (`debug_assertions` stays on; see .github/workflows/ci.yml).
+impl TestHooks {
+    /// The hooks with the variables coming from `get`. A value that is not valid counts as not set.
     #[cfg(debug_assertions)]
-    {
-        match std::env::var("VITRAL_DATA_BROWSER_STATEMENT_MS") {
-            Ok(value) => value
-                .parse::<u64>()
-                .ok()
-                .filter(|ms| (1..=60_000).contains(ms))
-                .unwrap_or(default_ms),
-            Err(_) => default_ms,
+    fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let ms = |name: &str| get(name).and_then(|value| value.parse::<u64>().ok());
+        Self {
+            statement_ms: ms("VITRAL_DATA_BROWSER_STATEMENT_MS"),
+            sleep_ms: ms("VITRAL_DATA_BROWSER_TEST_SLEEP_MS"),
+            insert_id: get("VITRAL_DATA_BROWSER_TEST_INSERT_ID"),
         }
     }
-    #[cfg(not(debug_assertions))]
-    {
-        default_ms
+
+    fn statement_ms(&self, default_ms: u64) -> u64 {
+        if !cfg!(debug_assertions) {
+            return default_ms;
+        }
+        self.statement_ms
+            .filter(|ms| (1..=60_000).contains(ms))
+            .unwrap_or(default_ms)
+    }
+
+    fn sleep_secs(&self) -> Option<f64> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        self.sleep_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms as f64 / 1000.0)
+    }
+
+    fn insert_id(&self) -> Option<&str> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        self.insert_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && !has_nul(id))
     }
 }
 
-fn test_sleep_secs() -> Option<f64> {
-    // Test hook. `SELECT pg_sleep` after `SET ROLE`, in the same transaction,
-    // to map SQLSTATE 57014 without depending on a query that cannot be bounded.
-    // Release ignores it, just like [`statement_ms`].
-    #[cfg(debug_assertions)]
-    {
-        let Ok(value) = std::env::var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS") else {
-            return None;
+/// What the routes of one engine share: the read and write semaphores, sized at startup, and the
+/// test hooks. A process runs one engine; tests run several, and none waits behind another.
+pub struct DataBrowser {
+    reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    hooks: Mutex<TestHooks>,
+}
+
+impl DataBrowser {
+    /// `VITRAL_DATA_BROWSER_CONCURRENCY` (2) and `VITRAL_DATA_BROWSER_WRITE_CONCURRENCY` (1), 1 to 64.
+    pub(crate) fn from_env() -> Self {
+        let sized = |name: &str, default: usize| {
+            Arc::new(Semaphore::new(
+                crate::limits::env_usize(name, default).clamp(1, 64),
+            ))
         };
-        let ms: u64 = value.parse().ok()?;
-        if ms == 0 { None } else { Some(ms as f64 / 1000.0) }
+        #[cfg(debug_assertions)]
+        let hooks = TestHooks::from_lookup(&|name| std::env::var(name).ok());
+        #[cfg(not(debug_assertions))]
+        let hooks = TestHooks::default();
+        Self {
+            reads: sized("VITRAL_DATA_BROWSER_CONCURRENCY", 2),
+            writes: sized("VITRAL_DATA_BROWSER_WRITE_CONCURRENCY", 1),
+            hooks: Mutex::new(hooks),
+        }
     }
-    #[cfg(not(debug_assertions))]
-    {
-        None
+
+    fn hooks(&self) -> TestHooks {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_hooks(&self, hooks: TestHooks) {
+        *self.hooks.lock().unwrap_or_else(|err| err.into_inner()) = hooks;
+    }
+}
+
+/// Holds a read permit of this engine. Used by the 429 test: with
+/// `VITRAL_DATA_BROWSER_CONCURRENCY=1`, the next request waits 2 s and responds `busy`.
+#[doc(hidden)]
+pub async fn test_hold_permit(engine: &Engine) -> OwnedSemaphorePermit {
+    hold(&engine.data_browser().reads).await
+}
+
+/// Holds a write permit of this engine. With the default (1), the next request
+/// waits 2 s and responds `busy`.
+#[doc(hidden)]
+pub async fn test_hold_write_permit(engine: &Engine) -> OwnedSemaphorePermit {
+    hold(&engine.data_browser().writes).await
+}
+
+async fn hold(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the data browser semaphore is closed")
+}
+
+async fn acquire_permit(engine: &Engine) -> Result<OwnedSemaphorePermit, ApiError> {
+    acquire(&engine.data_browser().reads).await
+}
+
+async fn acquire_write_permit(engine: &Engine) -> Result<OwnedSemaphorePermit, ApiError> {
+    acquire(&engine.data_browser().writes).await
+}
+
+async fn acquire(semaphore: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    match tokio::time::timeout(BUSY_WAIT, semaphore.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(ApiError::new(ErrorCode::Busy, "the server is busy").retry_after(1)),
     }
 }
 
@@ -2188,13 +2230,14 @@ async fn begin_browser<'a>(
     pool: &PgPool,
     browser: &sqlread::BrowserRole,
     timeout_ms: u64,
+    hooks: &TestHooks,
 ) -> Result<Transaction<'a, Postgres>, BrowseFail> {
     let mut tx = pool.begin().await.map_err(sql_fail)?;
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await
         .map_err(sql_fail)?;
-    let ms = statement_ms(timeout_ms);
+    let ms = hooks.statement_ms(timeout_ms);
     sqlx::query(&format!("SET LOCAL statement_timeout = '{ms}ms'"))
         .execute(&mut *tx)
         .await
@@ -2214,7 +2257,7 @@ async fn begin_browser<'a>(
     .execute(&mut *tx)
     .await
     .map_err(sql_fail)?;
-    if let Some(secs) = test_sleep_secs() {
+    if let Some(secs) = hooks.sleep_secs() {
         sqlx::query("SELECT pg_sleep($1)")
             .bind(secs)
             .execute(&mut *tx)
@@ -2794,18 +2837,19 @@ async fn query_scanned(
     Ok(page)
 }
 
-/// A page. Used by the route and by the cloud-role test.
+/// A page. Used by the route and by the cloud-role test. `hooks`: the engine's (default without one).
 pub async fn query_rows(
     pool: &PgPool,
     registry: &Registry,
     table: &str,
     req: &RowsRequest,
+    hooks: &TestHooks,
 ) -> Result<RowsResponse, BrowseFail> {
     reject_nul_rows(req)?;
     let started = Instant::now();
     let browser = ready(pool, registry).await?;
     let view = resolve_view(pool, registry, browser.as_ref(), table).await?;
-    let mut tx = begin_browser(pool, browser.as_ref(), ROWS_TIMEOUT_MS).await?;
+    let mut tx = begin_browser(pool, browser.as_ref(), ROWS_TIMEOUT_MS, hooks).await?;
     let page = if id_index_page(&view, req)? {
         query_indexed(&mut tx, &view, req, browser.as_ref(), started).await?
     } else {
@@ -2821,6 +2865,7 @@ pub async fn query_row(
     registry: &Registry,
     table: &str,
     id: &str,
+    hooks: &TestHooks,
 ) -> Result<RowResponse, BrowseFail> {
     if has_nul(id) {
         return Err(invalid("the text contains a null byte").into());
@@ -2828,7 +2873,7 @@ pub async fn query_row(
     let browser = ready(pool, registry).await?;
     let view = resolve_view(pool, registry, browser.as_ref(), table).await?;
     let built = row_sql(&view, &browser.engine_schema, id)?;
-    let mut tx = begin_browser(pool, browser.as_ref(), ROW_TIMEOUT_MS).await?;
+    let mut tx = begin_browser(pool, browser.as_ref(), ROW_TIMEOUT_MS, hooks).await?;
     let rows = fetch_all(&mut tx, &built.sql, &built.params).await?;
     tx.commit().await.map_err(sql_fail)?;
     if rows.len() > 1 {
@@ -2866,6 +2911,7 @@ pub async fn query_count(
     registry: &Registry,
     table: &str,
     req: &CountRequest,
+    hooks: &TestHooks,
 ) -> Result<CountResponse, BrowseFail> {
     reject_nul_count(req)?;
     let browser = ready(pool, registry).await?;
@@ -2891,7 +2937,8 @@ pub async fn query_count(
             })
         }
         CountPlan::Exact(built) => {
-            let mut tx = match begin_browser(pool, browser.as_ref(), COUNT_TIMEOUT_MS).await {
+            let mut tx = match begin_browser(pool, browser.as_ref(), COUNT_TIMEOUT_MS, hooks).await
+            {
                 Err(err) if is_timeout(&err) => return Ok(count_timed_out()),
                 other => other?,
             };
@@ -3217,7 +3264,7 @@ fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ApiError>
 pub async fn http_tables(State(engine): State<Arc<Engine>>, headers: HeaderMap, caller: DataCaller) -> Response {
     let started = Instant::now();
     let actor = actor_of(&headers);
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, "-", "sort=- filters=-", None, started, err.code().as_str());
@@ -3297,7 +3344,7 @@ pub async fn http_rows(
         .collect::<Vec<_>>()
         .join(",");
     let detail = format!("sort={sort} filters={filters}");
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, &table, &detail, None, started, err.code().as_str());
@@ -3308,7 +3355,16 @@ pub async fn http_rows(
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
         Ok(true) => crate::auth_redacted::rows(&engine, &table, &req).await,
-        Ok(false) => query_rows(engine.pool(), &registry, &table, &req).await,
+        Ok(false) => {
+            query_rows(
+                engine.pool(),
+                &registry,
+                &table,
+                &req,
+                &engine.data_browser().hooks(),
+            )
+            .await
+        }
     };
     drop(permit);
     match outcome {
@@ -3337,7 +3393,7 @@ pub async fn http_row(
 ) -> Response {
     let started = Instant::now();
     let actor = actor_of(&headers);
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, &table, "sort=- filters=-", None, started, err.code().as_str());
@@ -3348,7 +3404,16 @@ pub async fn http_row(
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
         Ok(true) => crate::auth_redacted::row(&engine, &table, &id).await,
-        Ok(false) => query_row(engine.pool(), &registry, &table, &id).await,
+        Ok(false) => {
+            query_row(
+                engine.pool(),
+                &registry,
+                &table,
+                &id,
+                &engine.data_browser().hooks(),
+            )
+            .await
+        }
     };
     drop(permit);
     match outcome {
@@ -3391,7 +3456,7 @@ pub async fn http_count(
             return error_response(&err);
         }
     };
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, &table, "sort=- filters=-", None, started, err.code().as_str());
@@ -3402,7 +3467,16 @@ pub async fn http_count(
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
         Ok(true) => crate::auth_redacted::count(&engine, &table, &req).await,
-        Ok(false) => query_count(engine.pool(), &registry, &table, &req).await,
+        Ok(false) => {
+            query_count(
+                engine.pool(),
+                &registry,
+                &table,
+                &req,
+                &engine.data_browser().hooks(),
+            )
+            .await
+        }
     };
     drop(permit);
     match outcome {
@@ -3475,7 +3549,7 @@ pub async fn http_reveal(
             return error_response(&err);
         }
     };
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, &table, "reveal", None, started, err.code().as_str());
@@ -3550,7 +3624,7 @@ pub async fn http_writes(
         log_request(&actor, &caller, &table, "sort=- filters=-", None, started, err.code().as_str());
         return error_response(&err);
     }
-    let permit = match acquire_write_permit().await {
+    let permit = match acquire_write_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, &table, "sort=- filters=-", None, started, err.code().as_str());
@@ -3558,7 +3632,7 @@ pub async fn http_writes(
         }
     };
     let fields: Vec<Vec<String>> = request.ops.iter().map(field_names).collect();
-    let ops = direct_ops(&request);
+    let ops = direct_ops(&request, &engine.data_browser().hooks());
     let stamp = AuditStamp {
         key_kind: caller.kind().as_str().to_string(),
         key_id: caller.key_id().map(str::to_string),
@@ -3673,15 +3747,20 @@ fn field_names(op: &WriteOp) -> Vec<String> {
     }
 }
 
-fn direct_ops(request: &WriteRequest) -> Vec<DirectOp> {
+fn direct_ops(request: &WriteRequest, hooks: &TestHooks) -> Vec<DirectOp> {
     request
         .ops
         .iter()
         .map(|op| match op {
             WriteOp::Insert { document } => {
                 let mut document = document.clone();
-                document.insert("id".into(), serde_json::Value::String(new_document_id()));
-                DirectOp::Insert { document: serde_json::Value::Object(document) }
+                document.insert(
+                    "id".into(),
+                    serde_json::Value::String(new_document_id(hooks)),
+                );
+                DirectOp::Insert {
+                    document: serde_json::Value::Object(document),
+                }
             }
             WriteOp::Patch {
                 id,
@@ -3712,15 +3791,11 @@ fn direct_ops(request: &WriteRequest) -> Vec<DirectOp> {
 }
 
 /// The same generator as `ctx.newId` (uppercase `ulid`). In debug, a fixed test id.
-fn new_document_id() -> String {
-    #[cfg(debug_assertions)]
-    if let Ok(fixed) = std::env::var("VITRAL_DATA_BROWSER_TEST_INSERT_ID")
-        && !fixed.is_empty()
-        && !fixed.as_bytes().contains(&0)
-    {
-        return fixed;
+fn new_document_id(hooks: &TestHooks) -> String {
+    match hooks.insert_id() {
+        Some(fixed) => fixed.to_string(),
+        None => ulid::Ulid::new().to_string(),
     }
-    ulid::Ulid::new().to_string()
 }
 
 fn write_outcome(err: &WriteErr) -> &'static str {
@@ -3937,7 +4012,7 @@ pub(crate) async fn http_audit(
         log_request(&actor, &caller, "-", "sort=- filters=-", None, started, err.code().as_str());
         return error_response(&err);
     }
-    let permit = match acquire_permit().await {
+    let permit = match acquire_permit(&engine).await {
         Ok(permit) => permit,
         Err(err) => {
             log_request(&actor, &caller, "-", "sort=- filters=-", None, started, err.code().as_str());
@@ -5452,48 +5527,43 @@ mod tests {
         assert_eq!(strip_controls("sort=a\nb/asc"), "sort=a_b/asc");
     }
 
+    /// The variables come from a table, not from the environment: other tests read it meanwhile.
     #[cfg(debug_assertions)]
     #[test]
     fn timing_hooks_are_read_in_debug() {
-        let prev_stmt = std::env::var("VITRAL_DATA_BROWSER_STATEMENT_MS").ok();
-        let prev_sleep = std::env::var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS").ok();
-        unsafe {
-            std::env::set_var("VITRAL_DATA_BROWSER_STATEMENT_MS", "200");
-            std::env::set_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS", "1500");
+        let hooks = |statement: &str, sleep: &str| {
+            TestHooks::from_lookup(&|name| match name {
+                "VITRAL_DATA_BROWSER_STATEMENT_MS" => Some(statement.to_string()),
+                "VITRAL_DATA_BROWSER_TEST_SLEEP_MS" => Some(sleep.to_string()),
+                _ => None,
+            })
+        };
+        let set = hooks("200", "1500");
+        assert_eq!(set.statement_ms(5_000), 200);
+        assert_eq!(set.sleep_secs(), Some(1.5));
+        for (statement, sleep) in [("0", "no"), ("60001", "0")] {
+            let invalid = hooks(statement, sleep);
+            assert_eq!(invalid.statement_ms(5_000), 5_000);
+            assert_eq!(invalid.sleep_secs(), None);
         }
-        assert_eq!(statement_ms(5_000), 200);
-        assert_eq!(test_sleep_secs(), Some(1.5));
-        unsafe {
-            std::env::set_var("VITRAL_DATA_BROWSER_STATEMENT_MS", "0");
-            std::env::set_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS", "no");
-        }
-        assert_eq!(statement_ms(5_000), 5_000);
-        assert_eq!(test_sleep_secs(), None);
-        unsafe {
-            match prev_stmt {
-                Some(value) => std::env::set_var("VITRAL_DATA_BROWSER_STATEMENT_MS", value),
-                None => std::env::remove_var("VITRAL_DATA_BROWSER_STATEMENT_MS"),
-            }
-            match prev_sleep {
-                Some(value) => std::env::set_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS", value),
-                None => std::env::remove_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS"),
-            }
-        }
+        let unset = TestHooks::from_lookup(&|_| None);
+        assert_eq!(unset, TestHooks::default());
+        assert_eq!(unset.statement_ms(5_000), 5_000);
+        assert_eq!(unset.sleep_secs(), None);
+        assert_eq!(unset.insert_id(), None);
     }
 
     #[cfg(not(debug_assertions))]
     #[test]
     fn timing_hooks_are_ignored_in_release() {
-        unsafe {
-            std::env::set_var("VITRAL_DATA_BROWSER_STATEMENT_MS", "200");
-            std::env::set_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS", "1500");
-        }
-        assert_eq!(statement_ms(5_000), 5_000);
-        assert_eq!(test_sleep_secs(), None);
-        unsafe {
-            std::env::remove_var("VITRAL_DATA_BROWSER_STATEMENT_MS");
-            std::env::remove_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS");
-        }
+        let hooks = TestHooks {
+            statement_ms: Some(200),
+            sleep_ms: Some(1500),
+            insert_id: Some("x".into()),
+        };
+        assert_eq!(hooks.statement_ms(5_000), 5_000);
+        assert_eq!(hooks.sleep_secs(), None);
+        assert_eq!(hooks.insert_id(), None);
     }
 
     #[test]
