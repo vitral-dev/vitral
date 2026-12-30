@@ -9,6 +9,8 @@ use sqlx::{Connection, PgConnection, PgPool};
 use vitral::extwrites::Config;
 use vitral::harness::{self, TestServer, WsClient};
 
+mod common;
+
 const ADMIN: &str = "hint-test-admin-token-0123456789";
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -166,10 +168,21 @@ async fn quiesce(server: &TestServer, c: &WsClient) {
     harness::settle_fanout(&server.engine, c).await;
 }
 
-/// Long enough for the sequencer's tick (a second) to have numbered and delivered anything that
-/// was going to be.
-async fn a_while() {
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+/// Announces a change to a table and tenant nobody reads, and waits until the engine has numbered,
+/// reconciled and delivered it. Numbers follow the order of the commits, and the reconciler and
+/// the fan-out follow the numbers: whatever an earlier write had recorded has been through both.
+async fn fence(server: &TestServer, c: &WsClient) {
+    let out = hint(server, json!({"table": "fence", "tenantId": "fence"})).await;
+    let passed = format!(
+        "SELECT count(*) FROM ext_reconcile_state \
+         WHERE cursor >= (SELECT num FROM commits WHERE id = {})",
+        out["commit"].as_i64().unwrap()
+    );
+    common::wait_until("the reconciler passed the fence", || async {
+        count(server.pool(), &passed).await == 1
+    })
+    .await;
+    harness::settle_fanout(&server.engine, c).await;
 }
 
 #[tokio::test]
@@ -254,10 +267,11 @@ async fn a_write_made_with_the_triggers_off_is_invisible_until_the_hint_names_it
     run(&mut psql, &gadget_sql("o1", "A")).await;
     run(&mut psql, &gadget_sql("o2", "A")).await;
 
-    a_while().await;
+    fence(&server, &c).await;
     assert_eq!(c.results("o1").len(), 1, "nothing re-ran");
     assert!(c.results("o1")[0]["result"].is_null());
-    assert_eq!(count(server.pool(), "SELECT count(*) FROM commits").await, 0);
+    let recorded = "SELECT count(*) FROM commits WHERE tenants <> '{fence}'";
+    assert_eq!(count(server.pool(), recorded).await, 0);
 
     let out = hint(&server, json!({"table": "gadgets", "tenantId": "A", "ids": ["o1"]})).await;
     assert_eq!(out["scope"], "rows");
@@ -295,7 +309,7 @@ async fn a_tenant_hint_re_runs_that_tenant_only() {
     let mut psql = raw_without_triggers(&server).await;
     run(&mut psql, &order_sql("a1", "A")).await;
     run(&mut psql, &order_sql("b1", "B")).await;
-    a_while().await;
+    fence(&server, &c).await;
     assert_eq!((c.results("a").len(), c.results("b").len()), (1, 1));
 
     let out = hint(&server, json!({"table": "orders", "tenantId": "A"})).await;
@@ -354,7 +368,7 @@ async fn a_table_outside_the_allowlist_can_be_announced() {
          ('gadgets', 'g1', 'A', '{\"id\":\"g1\",\"tenantId\":\"A\"}', 1)",
     )
     .await;
-    a_while().await;
+    fence(&server, &c).await;
     assert_eq!(c.results("g").len(), 1, "the capture does not watch this table");
     hint(&server, json!({"table": "gadgets", "tenantId": "A"})).await;
     wait_ids(&c, "g", &["g1"]).await;
@@ -437,7 +451,7 @@ async fn a_hint_rebuilds_the_index_and_search_entries_of_what_it_names() {
 
     // A row nothing recorded has no entries: the index and the search see nothing.
     run(&mut psql, &item_sql("i1", "A", "x", "manzana roja")).await;
-    a_while().await;
+    fence(&server, &c).await;
     assert_eq!(count(pool, ENTRIES).await, 0);
 
     hint(&server, json!({"table": "items", "tenantId": "A", "ids": ["i1"]})).await;
@@ -462,7 +476,7 @@ async fn a_hint_rebuilds_the_index_and_search_entries_of_what_it_names() {
         .unwrap();
     assert_eq!(note.0, "ext-notify");
     quiesce(&server, &c).await;
-    a_while().await;
+    fence(&server, &c).await;
     assert!(ids(c.results("y").last().unwrap()).is_empty(), "stale: the index still says `x`");
     assert_eq!(ids(c.results("x").last().unwrap()), ["i1"]);
 
@@ -526,7 +540,7 @@ async fn a_rows_hint_re_runs_every_reader_of_that_tenant_and_no_other() {
     sub_get(&c, "get-b", "items", "other", "B").await;
     let mut psql = raw_without_triggers(&server).await;
     run(&mut psql, &item_sql("i1", "A", "x", "uno")).await;
-    a_while().await;
+    fence(&server, &c).await;
 
     // No rebuild: only the re-runs are in question.
     let out = hint(
