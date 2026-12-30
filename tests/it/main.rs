@@ -17,6 +17,8 @@
 //! Whatever needs its own process stays outside: the standalone files in `tests/` and the
 //! `it_auth`, `it_admin_data` and `it_admin_off` groups.
 
+#[path = "../common/mod.rs"]
+mod common;
 mod support;
 
 mod access;

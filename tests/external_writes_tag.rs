@@ -15,6 +15,8 @@ use vitral::harness::{self, TestServer, WsClient};
 use vitral::limits::ADVISORY_LOCK_KEY;
 use vitral::metrics::{Counter, counter};
 
+mod common;
+
 async fn raw(server: &TestServer) -> PgConnection {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let opts = vitral::db::options_for(&url, server.schema())
@@ -47,6 +49,37 @@ async fn unnumbered(pool: &PgPool) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+/// Sequencer steps of this engine that wait for the held lock.
+async fn blocked_steps(server: &TestServer) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
+           AND (l.classid::bigint << 32) | l.objid::bigint = $1 \
+           AND position($2 IN a.application_name) > 0",
+    )
+    .bind(ADVISORY_LOCK_KEY)
+    .bind(server.schema())
+    .fetch_one(server.pool())
+    .await
+    .unwrap()
+}
+
+/// Waits until the query has seen an unnumbered commit and its own step is blocked on the held
+/// sequencer, or until it has answered (the caller asserts that it has not). The background loop
+/// runs one step at a time, so a second blocked step is the query's.
+async fn wait_blocked(
+    server: &TestServer,
+    saw_before: u64,
+    query: &tokio::task::JoinHandle<serde_json::Value>,
+) {
+    common::wait_until("the query waits for the sequencer", || async {
+        query.is_finished()
+            || (counter(Counter::QuerySawUnnumbered) > saw_before
+                && blocked_steps(server).await >= 2)
+    })
+    .await;
 }
 
 async fn subscribe_a(url: &str, id: &str) -> tokio::task::JoinHandle<serde_json::Value> {
@@ -86,7 +119,7 @@ async fn a_tenant_scoped_query_tag_never_skips_a_table_wide_external_commit() {
     assert_eq!(unnumbered(&pool).await, 1, "held: nothing numbers it");
     let saw_before = counter(Counter::QuerySawUnnumbered);
     let query = subscribe_a(&server.url, "p1").await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_blocked(&server, saw_before, &query).await;
     assert!(
         !query.is_finished(),
         "the query must wait for the number of a table-wide commit it can see; without the \
@@ -135,8 +168,9 @@ async fn a_tenant_scoped_query_tag_never_skips_a_table_wide_external_commit() {
     .await
     .unwrap();
     let rereads = counter(Counter::QueryRereadUnnumbered);
+    let saw_before = counter(Counter::QuerySawUnnumbered);
     let query = subscribe_a(&server.url, "p2").await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_blocked(&server, saw_before, &query).await;
     assert!(!query.is_finished(), "the query waits for V's number");
     // W commits while the query waits for the sequencer; then the step numbers W and V together,
     // W first (lower id).

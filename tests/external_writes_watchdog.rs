@@ -479,6 +479,8 @@ async fn interval_zero_starts_no_watchdog() {
         counter(Counter::ExtWatchdogRepairs),
     );
     run(&mut psql, "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins").await;
+    // A watchdog that does not run leaves no event to wait for: this has to span more than two
+    // rounds of the shortest interval (a second), by the wall clock.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(enabled_triggers(pool).await, 4, "nobody put it back");
     assert_eq!(counter(Counter::ExtWatchdogChecks), checks);

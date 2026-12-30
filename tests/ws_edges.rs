@@ -40,6 +40,14 @@ async fn until_closed(socket: &mut Socket, within: Duration) -> Option<(u16, Str
     }
 }
 
+/// Returns once an authentication deadline that started after this call has run out: the server
+/// closes a socket that never authenticates. A deadline that was already running is over too.
+async fn deadline_runs_out(url: &str) {
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let frame = until_closed(&mut socket, Duration::from_secs(10)).await;
+    assert_eq!(frame, Some((1008, "not authenticated".to_string())));
+}
+
 /// The next text message, as JSON.
 async fn next_json(socket: &mut Socket) -> Value {
     loop {
@@ -85,13 +93,13 @@ async fn authenticated_socket_stays_open_after_deadline() {
     set_timeout();
     let server = TestServer::start(&dir(), false).await.unwrap();
     let client = WsClient::connect(&server.url).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    deadline_runs_out(&server.url).await;
     // `sync` is not a known type: a reply still arrives if the socket is alive.
     let reply = client.sync().await.unwrap();
     assert_eq!(reply["type"], "error", "{reply}");
     // Signing out does not re-arm the deadline.
     client.authenticate(None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    deadline_runs_out(&server.url).await;
     let reply = client.sync().await.unwrap();
     assert_eq!(reply["type"], "error", "{reply}");
     server.shutdown().await;
