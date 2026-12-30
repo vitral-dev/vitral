@@ -90,6 +90,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.154
       # The Node worker tests (`cargo test --lib node::`) start real `node` processes and need Node 22.21 or newer.
       - uses: actions/setup-node@v4
         with:
@@ -107,12 +111,18 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       # The integration tests are a few binaries (tests/it, the tests/it_* groups and the files
       # left in tests/ because they need their own process), not one per file: they link in
-      # parallel without filling the disk. Default test threads (one per core), as before.
+      # parallel without filling the disk. nextest runs each test in its own process, one per core
+      # at a time across all binaries; .config/nextest.toml has the `ci` profile and the tests that
+      # cannot run next to others. It does not run doctests, hence the separate `cargo test --doc`,
+      # which runs even if nextest fails; the step fails if either did.
       - name: Test
         run: |
-          cargo test --locked --no-fail-fast
+          status=0
+          cargo nextest run --locked --profile ci || status=$?
+          cargo test --doc --locked || status=$?
           df -h .
           du -sh target 2>/dev/null || true
+          exit $status
       # The bun tests start `target/debug/vitral` (see client/test/spawn-engine.ts). The Build
       # step already left it compiled; do not use `cargo run --quiet` here (it may relink after
       # `cargo test` with no output and miss the 60s start timeout).
