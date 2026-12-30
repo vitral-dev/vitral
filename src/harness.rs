@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::auth_config::AuthAdminConfig;
 use crate::db;
 use crate::node::runtime::NodeRuntime;
 use crate::server;
@@ -50,7 +51,7 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
-        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off()).await
+        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off(), None).await
     }
 
     /// Push mode with the Node tier configured (never read from the environment).
@@ -62,6 +63,7 @@ impl TestServer {
             crate::deploy::ScenesSource::Push,
             None,
             node,
+            None,
         )
         .await
     }
@@ -77,6 +79,22 @@ impl TestServer {
             crate::deploy::ScenesSource::Dir,
             Some(ext),
             NodeRuntime::off(),
+            None,
+        )
+        .await
+    }
+
+    /// `start` with the auth and admin settings given: the admin token, the master key, the switches,
+    /// the proxies and OAuth do not come from the environment.
+    pub async fn start_with_config(dir: &Path, worker: bool, config: AuthAdminConfig) -> Result<Self, String> {
+        Self::start_inner(
+            dir,
+            worker,
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Dir,
+            None,
+            NodeRuntime::off(),
+            Some(config),
         )
         .await
     }
@@ -88,6 +106,7 @@ impl TestServer {
         source: crate::deploy::ScenesSource,
         ext: Option<crate::extwrites::Config>,
         node: NodeRuntime,
+        config: Option<AuthAdminConfig>,
     ) -> Result<Self, String> {
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
@@ -123,7 +142,7 @@ impl TestServer {
         };
         let booted = match ext {
             Ok(ext) => {
-                Engine::boot_with_node(
+                Engine::boot_with_config(
                     pool,
                     dir,
                     worker,
@@ -132,6 +151,7 @@ impl TestServer {
                     source,
                     ext,
                     node,
+                    config.unwrap_or_else(AuthAdminConfig::from_env),
                 )
                 .await
             }

@@ -23,7 +23,10 @@ fn names(body: &Value) -> Vec<String> {
 async fn redacted_view() {
     let _env = env_lock().lock().await;
     let _guard = EnvGuard::take();
+    // Read at startup. The writes below are refused with the switch on.
+    set_var("VITRAL_DATA_BROWSER_WRITES", "1");
     let (_scene, server) = start_native().await;
+    remove_var("VITRAL_DATA_BROWSER_WRITES");
     let base = http_base(&server);
     let pool = server.pool();
     let (key_id, auth_key) = admin_key(&server, "auth-console", "auth:admin").await;
@@ -132,7 +135,6 @@ async fn redacted_view() {
     assert_eq!(counted.body["value"], 2);
 
     // Writes: 403 `protected_table`, even with the admin token.
-    set_var("VITRAL_DATA_BROWSER_WRITES", "1");
     for token in [ADMIN, auth_key.as_str()] {
         let write = post(
             &format!("{base}/admin/data/tables/_auth.users/writes"),
@@ -144,7 +146,6 @@ async fn redacted_view() {
         let expected = if token == ADMIN { "protected_table" } else { "read_only_key" };
         assert_eq!(write.code(), expected);
     }
-    remove_var("VITRAL_DATA_BROWSER_WRITES");
 
     // Reveal: audit first, and only `email` from `_auth.users`.
     let reveal_url = format!("{base}/admin/data/tables/_auth.users/reveal");

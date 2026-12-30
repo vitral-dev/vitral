@@ -10,6 +10,8 @@ use crate::support;
 use serde_json::{Value, json};
 use support::*;
 use vitral::auth::AuthConfig;
+use vitral::auth_config::AuthAdminConfig;
+use vitral::auth_limits::TrustedProxy;
 use vitral::harness::TestServer;
 
 const SECRET: &str = "bot-secret-for-tests-0123456789";
@@ -101,10 +103,14 @@ impl Verifier {
     }
 }
 
-async fn start_with_bot(bot: Value) -> (Scene, TestServer) {
+fn bot_scene(bot: Value) -> Scene {
     let mut value: Value = serde_json::from_str(&config(Some(&["password"]))).unwrap();
     value["native"]["botProtection"] = bot;
-    let scene = Scene::write(&value.to_string());
+    Scene::write(&value.to_string())
+}
+
+async fn start_with_bot(bot: Value) -> (Scene, TestServer) {
+    let scene = bot_scene(bot);
     let server = TestServer::start(&scene.path, false).await.unwrap();
     (scene, server)
 }
@@ -247,25 +253,31 @@ async fn it_fails_closed() {
         assert!(!silent || started.elapsed() >= Duration::from_secs(2), "it did not wait for the verifier");
     }
     assert!(elsewhere.take().is_empty(), "the secret followed a redirect");
-
-    // A verifier that does not accept the secret, no secret at all, and nobody listening.
-    verifier.set(Mood::Honest);
-    verifier.take();
-    set_var(SECRET_VAR, "another-secret");
-    let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), &[]).await;
-    assert_error(&reply, 503, "bot check unavailable");
-    verifier.take();
-    for blank in ["", "  "] {
-        set_var(SECRET_VAR, blank);
-        let reply = call(&base, RECOVERY, body_for(RECOVERY, "ana@x.test", Some(json!(GOOD))), &[]).await;
-        assert_error(&reply, 503, "bot check unavailable");
-    }
-    remove_var(SECRET_VAR);
-    let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), &[]).await;
-    assert_error(&reply, 503, "bot check unavailable");
-    assert!(verifier.take().is_empty());
     assert_eq!(effects(&server).await, 0);
     server.shutdown().await;
+
+    // A verifier that does not accept the secret, no secret at all, and nobody listening. The
+    // secret is read at startup: one engine per value.
+    verifier.set(Mood::Honest);
+    verifier.take();
+    for (secret, path, asked) in [
+        (Some("another-secret"), SIGN_UP, 1),
+        (Some(""), RECOVERY, 0),
+        (Some("  "), RECOVERY, 0),
+        (None, SIGN_UP, 0),
+    ] {
+        match secret {
+            Some(secret) => set_var(SECRET_VAR, secret),
+            None => remove_var(SECRET_VAR),
+        }
+        let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+        let base = http_base(&server);
+        let reply = call(&base, path, body_for(path, "ana@x.test", Some(json!(GOOD))), &[]).await;
+        assert_error(&reply, 503, "bot check unavailable");
+        assert_eq!(verifier.take().len(), asked, "{secret:?}");
+        assert_eq!(effects(&server).await, 0);
+        server.shutdown().await;
+    }
 
     set_var(SECRET_VAR, SECRET);
     let (_scene, server) = start_with_bot(json!({"verifyUrl": "http://127.0.0.1:1/siteverify"})).await;
@@ -278,8 +290,13 @@ async fn it_fails_closed() {
 #[tokio::test]
 async fn the_client_ip_goes_out_only_from_a_trusted_proxy() {
     let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    set_var(SECRET_VAR, SECRET);
+    // Explicit settings: this test does not touch the environment.
+    let settings = |trusted_proxy: TrustedProxy| AuthAdminConfig {
+        master_key: vitral::envvars::parse_key(TEST_MASTER_KEY).map(Some),
+        bot_secret: Some(SECRET.into()),
+        trusted_proxy,
+        ..Default::default()
+    };
     let verifier = Verifier::start().await;
     let remote_ip = |forms: Vec<Form>| {
         assert_eq!(forms.len(), 1);
@@ -287,16 +304,16 @@ async fn the_client_ip_goes_out_only_from_a_trusted_proxy() {
     };
     let forwarded = &[("x-forwarded-for", "6.6.6.6, 198.51.100.9")][..];
 
-    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+    let scene = bot_scene(json!({"verifyUrl": verifier.url}));
+    let server = TestServer::start_with_config(&scene.path, false, settings(TrustedProxy::none())).await.unwrap();
     let base = http_base(&server);
     let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), forwarded).await;
     assert_eq!(reply.status, 200, "{}", reply.text);
     assert_eq!(remote_ip(verifier.take()), None, "a header from anyone is not an address");
     server.shutdown().await;
 
-    set_var("VITRAL_TRUSTED_PROXIES", "127.0.0.1");
-    set_var("VITRAL_TRUSTED_PROXY_HEADER", "x-forwarded-for");
-    let (_scene, server) = start_with_bot(json!({"verifyUrl": verifier.url})).await;
+    let proxy = TrustedProxy::parse("127.0.0.1", "x-forwarded-for").unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings(proxy)).await.unwrap();
     let base = http_base(&server);
     let reply = call(&base, SIGN_UP, body_for(SIGN_UP, "ana@x.test", Some(json!(GOOD))), forwarded).await;
     assert_eq!(reply.status, 200, "{}", reply.text);

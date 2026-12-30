@@ -20,8 +20,13 @@ use crate::subscribe::Engine;
 pub const TOKEN_VAR: &str = "VITRAL_ADMIN_TOKEN";
 
 /// With a token configured (16 characters or more), the `/admin/*` routes are mounted.
-pub fn enabled() -> bool {
-    std::env::var(TOKEN_VAR).is_ok_and(|t| t.len() >= 16)
+pub fn enabled(engine: &Engine) -> bool {
+    configured_token(engine).is_some()
+}
+
+/// The token this engine started with. A short one is treated as not configured.
+fn configured_token(engine: &Engine) -> Option<&str> {
+    engine.auth_admin_config().admin_token.as_deref().filter(|token| token.len() >= 16)
 }
 
 /// Public development value of `VITRAL_ADMIN_TOKEN`. The engine refuses to start
@@ -56,15 +61,12 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) fn allowed(headers: &HeaderMap) -> Result<(), Box<Response>> {
+pub(crate) fn allowed(engine: &Engine, headers: &HeaderMap) -> Result<(), Box<Response>> {
     use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
-    let Ok(token) = std::env::var(TOKEN_VAR) else {
+    let Some(token) = configured_token(engine) else {
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     };
-    if token.len() < 16 {
-        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
-    }
     let given = bearer_token(headers);
     // The SHA-256 digests are compared (always the same length), so timing does not reveal the token length.
     let (want, got) = (Sha256::digest(token.as_bytes()), Sha256::digest(given.as_bytes()));
@@ -83,7 +85,7 @@ fn fail(status: StatusCode, message: &str) -> Response {
 
 /// `GET /admin/env`: names, source and date. Never values.
 pub async fn env_list(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::envvars::list(engine.pool()).await {
@@ -101,7 +103,7 @@ pub async fn env_get(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     if let Err(err) = crate::envvars::validate_name(&name) {
@@ -124,7 +126,7 @@ pub async fn env_put(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let bytes = match crate::http_api::read_limited(&headers, body).await {
@@ -159,7 +161,7 @@ pub async fn env_delete(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     if let Err(err) = crate::envvars::validate_name(&name) {
@@ -231,7 +233,7 @@ pub async fn logs(
     headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<LogsParams>,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let mut filter = match logs_filter(&params) {
@@ -325,7 +327,7 @@ fn key_error(what: &str, err: &str) -> Response {
 
 /// `GET /admin/keys`: what `apikeys::list` returns (active and revoked). Never the hash or the plaintext.
 pub async fn keys_list(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::apikeys::list(engine.pool()).await {
@@ -342,7 +344,7 @@ pub async fn keys_list(State(engine): State<Arc<Engine>>, headers: HeaderMap) ->
 /// `POST /admin/keys` with `{"name": "...", "tenant"?: "..."}`: 201 with the key plaintext, which
 /// is shown only this once (like `vitral keys create NAME [--tenant T]`).
 pub async fn keys_create(State(engine): State<Arc<Engine>>, headers: HeaderMap, body: Body) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let bytes = match crate::http_api::read_limited(&headers, body).await {
@@ -385,7 +387,7 @@ pub async fn keys_revoke(
     Path(name_or_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::apikeys::revoke(engine.pool(), &name_or_id).await {
@@ -423,7 +425,7 @@ fn admin_key_error(what: &str, err: &str) -> Response {
 
 /// `GET /admin/admin-keys`: active and revoked. Never the hash or the plaintext. Admin token only.
 pub async fn admin_keys_list(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::adminkeys::list(engine.pool()).await {
@@ -447,7 +449,7 @@ pub async fn admin_keys_create(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let bytes = match crate::http_api::read_limited(&headers, body).await {
@@ -496,7 +498,7 @@ pub async fn admin_keys_revoke(
     Path(name_or_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::adminkeys::revoke(engine.pool(), &name_or_id).await {
@@ -566,7 +568,7 @@ fn string_list(value: Option<&serde_json::Value>) -> Result<Option<Vec<String>>,
 
 /// `GET /admin/sql-readers`: the SQL readers (see `docs/operations/sql-read.md`). Never passwords.
 pub async fn sql_readers_list(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let rows = match crate::sqlread::list_readers(engine.pool()).await {
@@ -584,7 +586,7 @@ pub async fn sql_readers_list(State(engine): State<Arc<Engine>>, headers: Header
 /// `POST /admin/sql-readers` with `{"name", "tenants"?, "allowedIps"?, "connections"?}`: 201 with the
 /// password, which is shown only this once (like `vitral sql readers create`).
 pub async fn sql_readers_create(State(engine): State<Arc<Engine>>, headers: HeaderMap, body: Body) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let value = match read_json(&headers, body).await {
@@ -637,7 +639,7 @@ pub async fn sql_readers_allow(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let value = match read_json(&headers, body).await {
@@ -659,7 +661,7 @@ pub async fn sql_readers_revoke(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     match crate::sqlread::revoke_reader(engine.pool(), &name).await {
@@ -710,7 +712,7 @@ pub async fn export(
     headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<ExportParams>,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     let tenant = params.tenant.filter(|t| !t.is_empty());
@@ -788,7 +790,7 @@ pub async fn external_write(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(res) = allowed(&headers) {
+    if let Err(res) = allowed(&engine, &headers) {
         return *res;
     }
     if !engine.ext_enabled() {

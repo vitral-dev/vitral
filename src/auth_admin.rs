@@ -200,8 +200,8 @@ impl AuthAdminCaller {
 }
 
 /// Resolves the `/admin/auth/*` credential. The rejection is already the response.
-pub async fn resolve_auth_admin(pool: &PgPool, headers: &HeaderMap) -> Result<AuthAdminCaller, Response> {
-    let admin = match crate::admin::allowed(headers) {
+pub async fn resolve_auth_admin(engine: &Engine, headers: &HeaderMap) -> Result<AuthAdminCaller, Response> {
+    let admin = match crate::admin::allowed(engine, headers) {
         Ok(()) => true,
         Err(res) if res.status() == StatusCode::UNAUTHORIZED => false,
         Err(_) => return Err(no_store(StatusCode::NOT_FOUND.into_response())),
@@ -210,7 +210,7 @@ pub async fn resolve_auth_admin(pool: &PgPool, headers: &HeaderMap) -> Result<Au
         AuthAdminCaller::AdminToken
     } else {
         let presented = crate::admin::bearer_token(headers);
-        let key = match crate::adminkeys::authenticate(pool, presented).await {
+        let key = match crate::adminkeys::authenticate(engine.pool(), presented).await {
             Ok(key) => key,
             Err(crate::adminkeys::AuthError::Unauthorized) => {
                 return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized", "not authorized"));
@@ -236,7 +236,7 @@ impl FromRequestParts<Arc<Engine>> for AuthAdminCaller {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &Arc<Engine>) -> Result<Self, Self::Rejection> {
-        resolve_auth_admin(state.pool(), &parts.headers).await
+        resolve_auth_admin(state, &parts.headers).await
     }
 }
 
@@ -256,14 +256,14 @@ fn log(caller: &AuthAdminCaller, route: &str, outcome: &str) {
 /// A `userId` coming from outside (path, `?userId=`): the raw id or its `~u.` handle
 /// ([`user_ref`]). This is the only place where an admin route opens the handle. A handle that
 /// does not decrypt stays as an id (and does not exist: 404). `None` if the resulting id is invalid.
-fn user_input(raw: &str) -> Option<String> {
-    let user = resolve_user_ref(raw);
+fn user_input(keys: &HandleKeys, raw: &str) -> Option<String> {
+    let user = resolve_user_ref(keys, raw);
     valid_user(&user).then_some(user)
 }
 
-fn user_param(path: Result<Path<String>, PathRejection>) -> Result<String, Response> {
+fn user_param(engine: &Engine, path: Result<Path<String>, PathRejection>) -> Result<String, Response> {
     match path {
-        Ok(Path(raw)) => user_input(&raw).ok_or_else(|| invalid("invalid userId")),
+        Ok(Path(raw)) => user_input(engine.handle_keys(), &raw).ok_or_else(|| invalid("invalid userId")),
         Err(_) => Err(invalid("invalid userId")),
     }
 }
@@ -404,7 +404,7 @@ fn email_shape(text: &str) -> bool {
 // JSON gets `userId: null` and `userIdMasked` with the email mask (`•••` if it does not look
 // like an email). A cursor or row id that has to name it carries an opaque handle
 // ([`user_ref`]), encrypted with a key derived from `VITRAL_MASTER_KEY` (without it, a
-// per-process key). Next to `userIdMasked` comes `userRef`, that same handle, to open the user
+// per-engine random key). Next to `userIdMasked` comes `userRef`, that same handle, to open the user
 // from the API. Routes that receive an id (path or `?userId=`) accept the raw id or the handle
 // ([`user_input`]).
 
@@ -423,12 +423,12 @@ pub(crate) fn user_id_preview(id: &str) -> String {
 /// `userId` (or `null` if hidden) and, if hidden, `userIdMasked` and `userRef` (the handle
 /// from [`user_ref`], which routes accept in place of the id). An id that is not hidden has no
 /// `userRef`: the `userId` already works in the path.
-pub(crate) fn put_user_id(out: &mut Map<String, Value>, id: Option<&str>) {
+pub(crate) fn put_user_id(keys: &HandleKeys, out: &mut Map<String, Value>, id: Option<&str>) {
     match id {
         Some(id) if user_id_hidden(id) => {
             out.insert("userId".into(), Value::Null);
             out.insert("userIdMasked".into(), Value::String(user_id_preview(id)));
-            out.insert("userRef".into(), Value::String(user_ref(id)));
+            out.insert("userRef".into(), Value::String(user_ref(keys, id)));
         }
         Some(id) => {
             out.insert("userId".into(), Value::String(id.to_string()));
@@ -442,36 +442,33 @@ pub(crate) fn put_user_id(out: &mut Map<String, Value>, id: Option<&str>) {
 /// Handle prefix. A real id that starts like this and does not decrypt is treated as an id.
 const HANDLE_PREFIX: &str = "~u.";
 
-struct HandleKeys {
+/// The keys of the user handles. The engine derives them at boot ([`Engine::handle_keys`]).
+pub(crate) struct HandleKeys {
     mac: [u8; 32],
     enc: [u8; 32],
 }
 
-fn handle_keys() -> &'static HandleKeys {
-    use sha2::{Digest, Sha256};
-    static KEYS: std::sync::OnceLock<HandleKeys> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| {
-        // With the master key, every process in the deployment opens the same handle.
-        let base: [u8; 32] = match crate::envvars::master_key() {
-            Ok(Some(key)) => key,
-            _ => rand::random(),
-        };
+impl HandleKeys {
+    /// With the master key, every process in the deployment opens the same handle. Without it
+    /// (`None`), a random key: only this engine opens its handles.
+    pub(crate) fn new(master: Option<[u8; 32]>) -> Self {
+        use sha2::{Digest, Sha256};
+        let base = master.unwrap_or_else(rand::random);
         let derive = |label: &[u8]| -> [u8; 32] {
             let mut hasher = Sha256::new();
             hasher.update(label);
             hasher.update(base);
             hasher.finalize().into()
         };
-        HandleKeys { mac: derive(b"vitral:auth-admin:user-handle:mac\0"), enc: derive(b"vitral:auth-admin:user-handle:enc\0") }
-    })
+        Self { mac: derive(b"vitral:auth-admin:user-handle:mac\0"), enc: derive(b"vitral:auth-admin:user-handle:enc\0") }
+    }
 }
 
 /// Opaque, stable handle for an id: the nonce comes from an HMAC of the id, so the same id gives the
 /// same handle (it only reveals whether two rows are the same user).
-fn seal_user_id(id: &str) -> Option<String> {
+fn seal_user_id(keys: &HandleKeys, id: &str) -> Option<String> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use hmac::{Hmac, Mac};
-    let keys = handle_keys();
     let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&keys.mac).ok()?;
     mac.update(id.as_bytes());
     let tag = mac.finalize().into_bytes();
@@ -483,7 +480,7 @@ fn seal_user_id(id: &str) -> Option<String> {
     Some(format!("{HANDLE_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
 }
 
-fn open_user_id(text: &str) -> Option<String> {
+fn open_user_id(keys: &HandleKeys, text: &str) -> Option<String> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     let body = text.strip_prefix(HANDLE_PREFIX)?;
     if body.len() > 1024 {
@@ -494,7 +491,6 @@ fn open_user_id(text: &str) -> Option<String> {
         return None;
     }
     let (nonce, ct) = raw.split_at(12);
-    let keys = handle_keys();
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&keys.enc));
     let plain = cipher
         .decrypt(chacha20poly1305::Nonce::from_slice(nonce), Payload { msg: ct, aad: HANDLE_PREFIX.as_bytes() })
@@ -503,18 +499,18 @@ fn open_user_id(text: &str) -> Option<String> {
 }
 
 /// The id as is, or its handle if hidden. For cursors and row ids.
-pub(crate) fn user_ref(id: &str) -> String {
+pub(crate) fn user_ref(keys: &HandleKeys, id: &str) -> String {
     if user_id_hidden(id) {
         // Encryption does not fail with a 32-byte key; if it did, the mask leaks nothing.
-        seal_user_id(id).unwrap_or_else(|| user_id_preview(id))
+        seal_user_id(keys, id).unwrap_or_else(|| user_id_preview(id))
     } else {
         id.to_string()
     }
 }
 
 /// The reverse of [`user_ref`]: a handle is opened; any other text is the id.
-pub(crate) fn resolve_user_ref(text: &str) -> String {
-    open_user_id(text).unwrap_or_else(|| text.to_string())
+pub(crate) fn resolve_user_ref(keys: &HandleKeys, text: &str) -> String {
+    open_user_id(keys, text).unwrap_or_else(|| text.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -609,9 +605,9 @@ fn stamp_opt(at: Option<DateTime<Utc>>) -> Value {
     at.map(|at| Value::String(stamp(at))).unwrap_or(Value::Null)
 }
 
-fn summary_json(row: &UserRow) -> Map<String, Value> {
+fn summary_json(keys: &HandleKeys, row: &UserRow) -> Map<String, Value> {
     let mut out = Map::new();
-    put_user_id(&mut out, Some(row.user_id.as_str()));
+    put_user_id(keys, &mut out, Some(row.user_id.as_str()));
     out.insert(
         "email".into(),
         row.primary_email.as_deref().and_then(mask_email).map(Value::String).unwrap_or(Value::Null),
@@ -632,11 +628,11 @@ fn summary_json(row: &UserRow) -> Map<String, Value> {
 }
 
 /// `{"after": id}`. An id with `@` goes as a handle ([`user_ref`]): the cursor never carries it raw.
-fn encode_cursor(after: &str) -> String {
-    URL_SAFE_NO_PAD.encode(json!({ "after": user_ref(after) }).to_string())
+fn encode_cursor(keys: &HandleKeys, after: &str) -> String {
+    URL_SAFE_NO_PAD.encode(json!({ "after": user_ref(keys, after) }).to_string())
 }
 
-fn decode_cursor(raw: &str) -> Option<String> {
+fn decode_cursor(keys: &HandleKeys, raw: &str) -> Option<String> {
     if raw.len() > MAX_CURSOR {
         return None;
     }
@@ -646,19 +642,19 @@ fn decode_cursor(raw: &str) -> Option<String> {
     if map.len() != 1 {
         return None;
     }
-    let after = resolve_user_ref(map.get("after")?.as_str()?);
+    let after = resolve_user_ref(keys, map.get("after")?.as_str()?);
     valid_user(&after).then_some(after)
 }
 
 type UsersParams = (i64, Option<String>, Option<String>, Option<String>);
 
-fn users_params(pairs: &[(String, String)]) -> Result<UsersParams, Response> {
+fn users_params(keys: &HandleKeys, pairs: &[(String, String)]) -> Result<UsersParams, Response> {
     only_known(pairs, &["limit", "cursor", "email", "userId"])?;
     let limit = limit_param(single(pairs, "limit")?, DEFAULT_USERS_PAGE, MAX_USERS_PAGE)?;
     let cursor = match single(pairs, "cursor")? {
         None => None,
         Some(raw) => {
-            Some(decode_cursor(&raw).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_cursor", "invalid cursor"))?)
+            Some(decode_cursor(keys, &raw).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_cursor", "invalid cursor"))?)
         }
     };
     let email = match single(pairs, "email")? {
@@ -667,7 +663,7 @@ fn users_params(pairs: &[(String, String)]) -> Result<UsersParams, Response> {
     };
     let user_id = match single(pairs, "userId")? {
         None => None,
-        Some(raw) => Some(user_input(&raw).ok_or_else(|| invalid("invalid userId"))?),
+        Some(raw) => Some(user_input(keys, &raw).ok_or_else(|| invalid("invalid userId"))?),
     };
     Ok((limit, cursor, email, user_id))
 }
@@ -677,7 +673,7 @@ async fn users_list(State(engine): State<Arc<Engine>>, caller: AuthAdminCaller, 
     if let Err(res) = require_native(&engine) {
         return res;
     }
-    let (limit, cursor, email, user_id) = match users_params(&query_pairs(raw)) {
+    let (limit, cursor, email, user_id) = match users_params(engine.handle_keys(), &query_pairs(raw)) {
         Ok(parts) => parts,
         Err(res) => return res,
     };
@@ -701,9 +697,9 @@ async fn users_list(State(engine): State<Arc<Engine>>, caller: AuthAdminCaller, 
     };
     let more = rows.len() as i64 > limit;
     rows.truncate(usize::try_from(limit).unwrap_or(0));
-    let next = if more { rows.last().map(|row| encode_cursor(&row.user_id)) } else { None };
+    let next = if more { rows.last().map(|row| encode_cursor(engine.handle_keys(), &row.user_id)) } else { None };
     log(&caller, "users", "ok");
-    let users: Vec<Value> = rows.iter().map(|row| Value::Object(summary_json(row))).collect();
+    let users: Vec<Value> = rows.iter().map(|row| Value::Object(summary_json(engine.handle_keys(), row))).collect();
     ok(&json!({ "users": users, "nextCursor": next }))
 }
 
@@ -783,7 +779,7 @@ async fn users_lookup(
         Err(res) => return res,
     };
     log(&caller, "users_lookup", "ok");
-    let users: Vec<Value> = rows.iter().map(|row| Value::Object(summary_json(row))).collect();
+    let users: Vec<Value> = rows.iter().map(|row| Value::Object(summary_json(engine.handle_keys(), row))).collect();
     ok(&json!({ "users": users, "nextCursor": null }))
 }
 
@@ -825,7 +821,7 @@ async fn user_get(
     if let Err(res) = require_native(&engine) {
         return res;
     }
-    let user = match user_param(path) {
+    let user = match user_param(&engine, path) {
         Ok(user) => user,
         Err(res) => return res,
     };
@@ -843,7 +839,7 @@ async fn user_get_lookup_id(State(engine): State<Arc<Engine>>, caller: AuthAdmin
 }
 
 async fn detail_response(engine: &Engine, caller: &AuthAdminCaller, user: &str) -> Response {
-    match user_detail(engine.pool(), user).await {
+    match user_detail(engine, user).await {
         Ok(Some(body)) => {
             log(caller, "user", "ok");
             ok(&body)
@@ -853,9 +849,9 @@ async fn detail_response(engine: &Engine, caller: &AuthAdminCaller, user: &str) 
     }
 }
 
-async fn user_detail(pool: &PgPool, user: &str) -> Result<Option<Value>, sqlx::Error> {
+async fn user_detail(engine: &Engine, user: &str) -> Result<Option<Value>, sqlx::Error> {
     // A read-only transaction: the summary and the detail see the same snapshot.
-    let mut tx = pool.begin().await?;
+    let mut tx = engine.pool().begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
@@ -901,7 +897,7 @@ async fn user_detail(pool: &PgPool, user: &str) -> Result<Option<Value>, sqlx::E
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut body = summary_json(row);
+    let mut body = summary_json(engine.handle_keys(), row);
     body.insert(
         "emails".into(),
         Value::Array(
@@ -995,7 +991,7 @@ async fn user_sessions(
     if let Err(res) = require_native(&engine) {
         return res;
     }
-    let user = match user_param(path) {
+    let user = match user_param(&engine, path) {
         Ok(user) => user,
         Err(res) => return res,
     };
@@ -1089,7 +1085,7 @@ async fn user_action_prelude(
     body: Body,
 ) -> Result<String, Response> {
     require_native(engine)?;
-    let user = user_param(path)?;
+    let user = user_param(engine, path)?;
     empty_body(headers, body).await?;
     match user_exists(engine.pool(), &user).await {
         Ok(true) => Ok(user),
@@ -1271,12 +1267,12 @@ struct AuditRow {
 
 type AuditParams = (i64, Option<String>, Option<&'static str>, Option<i64>);
 
-fn audit_params(pairs: &[(String, String)]) -> Result<AuditParams, Response> {
+fn audit_params(keys: &HandleKeys, pairs: &[(String, String)]) -> Result<AuditParams, Response> {
     only_known(pairs, &["userId", "event", "before", "limit"])?;
     let limit = limit_param(single(pairs, "limit")?, DEFAULT_AUDIT_PAGE, MAX_AUDIT_PAGE)?;
     let user = match single(pairs, "userId")? {
         None => None,
-        Some(raw) => Some(user_input(&raw).ok_or_else(|| invalid("invalid userId"))?),
+        Some(raw) => Some(user_input(keys, &raw).ok_or_else(|| invalid("invalid userId"))?),
     };
     let event = match single(pairs, "event")? {
         None => None,
@@ -1300,7 +1296,7 @@ async fn audit_list(State(engine): State<Arc<Engine>>, caller: AuthAdminCaller, 
     if let Err(res) = require_native(&engine) {
         return res;
     }
-    let (limit, user, event, before) = match audit_params(&query_pairs(raw)) {
+    let (limit, user, event, before) = match audit_params(engine.handle_keys(), &query_pairs(raw)) {
         Ok(parts) => parts,
         Err(res) => return res,
     };
@@ -1332,7 +1328,7 @@ async fn audit_list(State(engine): State<Arc<Engine>>, caller: AuthAdminCaller, 
             out.insert("id".into(), json!(row.id));
             out.insert("at".into(), json!(stamp(row.at)));
             out.insert("event".into(), json!(row.event));
-            put_user_id(&mut out, row.user_id.as_deref());
+            put_user_id(engine.handle_keys(), &mut out, row.user_id.as_deref());
             out.insert("sessionId".into(), json!(row.session_id));
             out.insert("meta".into(), row.meta.0);
             Value::Object(out)
@@ -1403,15 +1399,7 @@ pub fn test_import_uploads_reading() -> usize {
     IMPORT_UPLOADS.load(Ordering::Acquire)
 }
 
-/// `VITRAL_AUTH_IMPORT`: `1`, `true`, `on` or `yes`. Off by default.
-pub fn import_enabled() -> bool {
-    match std::env::var("VITRAL_AUTH_IMPORT") {
-        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-        Err(_) => false,
-    }
-}
-
-/// `POST /admin/auth/import?dryRun=true|false`
+/// `POST /admin/auth/import?dryRun=true|false`. Off unless `VITRAL_AUTH_IMPORT` is on.
 async fn import(
     State(engine): State<Arc<Engine>>,
     caller: AuthAdminCaller,
@@ -1422,7 +1410,7 @@ async fn import(
     if let Err(res) = require_native(&engine) {
         return res;
     }
-    if !import_enabled() {
+    if !engine.auth_admin_config().auth_import {
         return fail(StatusCode::FORBIDDEN, "import_disabled", "HTTP import is disabled");
     }
     let pairs = query_pairs(raw);
@@ -1460,7 +1448,7 @@ async fn import(
     let Some(slot) = ImportSlot::take() else {
         return fail(StatusCode::TOO_MANY_REQUESTS, "busy", "an import is already running in this process");
     };
-    let master = match crate::envvars::master_key() {
+    let master = match engine.auth_admin_config().master_key {
         Ok(master) => master,
         Err(_) => {
             eprintln!("vitral: auth admin: import: invalid VITRAL_MASTER_KEY");
@@ -1535,50 +1523,54 @@ mod tests {
 
     #[test]
     fn cursor_is_opaque_and_strict() {
-        let raw = encode_cursor("usr_1");
-        assert_eq!(decode_cursor(&raw).as_deref(), Some("usr_1"));
-        assert!(decode_cursor("no-base64!").is_none());
-        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode(r#"{"after":"a","x":1}"#)).is_none());
-        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode(r#"{"after":"with space"}"#)).is_none());
-        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode(r#"[1]"#)).is_none());
+        let keys = &HandleKeys::new(None);
+        let raw = encode_cursor(keys, "usr_1");
+        assert_eq!(decode_cursor(keys, &raw).as_deref(), Some("usr_1"));
+        assert!(decode_cursor(keys, "no-base64!").is_none());
+        assert!(decode_cursor(keys, &URL_SAFE_NO_PAD.encode(r#"{"after":"a","x":1}"#)).is_none());
+        assert!(decode_cursor(keys, &URL_SAFE_NO_PAD.encode(r#"{"after":"with space"}"#)).is_none());
+        assert!(decode_cursor(keys, &URL_SAFE_NO_PAD.encode(r#"[1]"#)).is_none());
     }
 
     #[test]
     fn user_id_with_at_sign_is_hidden_and_its_handle_round_trips() {
+        let keys = &HandleKeys::new(Some([7; 32]));
         let id = "ana.id@example.com";
         assert!(user_id_hidden(id));
         assert!(!user_id_hidden("usr_1"));
         let mut out = Map::new();
-        put_user_id(&mut out, Some(id));
+        put_user_id(keys, &mut out, Some(id));
         assert_eq!(out["userId"], Value::Null);
         assert_eq!(out["userIdMasked"], "a\u{2022}\u{2022}\u{2022}@e\u{2022}\u{2022}\u{2022}.com");
-        assert_eq!(out["userRef"], user_ref(id));
-        assert_eq!(user_input(out["userRef"].as_str().unwrap()).as_deref(), Some(id));
-        assert_eq!(user_input("usr_1").as_deref(), Some("usr_1"));
-        assert_eq!(user_input("with space"), None);
+        assert_eq!(out["userRef"], user_ref(keys, id));
+        assert_eq!(user_input(keys, out["userRef"].as_str().unwrap()).as_deref(), Some(id));
+        assert_eq!(user_input(keys, "usr_1").as_deref(), Some("usr_1"));
+        assert_eq!(user_input(keys, "with space"), None);
         let mut odd = Map::new();
-        put_user_id(&mut odd, Some("a@b"));
+        put_user_id(keys, &mut odd, Some("a@b"));
         assert_eq!(odd["userIdMasked"], BULLETS);
         let mut plain = Map::new();
-        put_user_id(&mut plain, Some("usr_1"));
+        put_user_id(keys, &mut plain, Some("usr_1"));
         assert_eq!(plain, json!({"userId": "usr_1"}).as_object().unwrap().clone());
 
-        let handle = user_ref(id);
+        let handle = user_ref(keys, id);
         assert!(handle.starts_with(HANDLE_PREFIX) && !handle.contains('@'));
-        assert_eq!(user_ref(id), handle, "the handle is stable");
-        assert_eq!(resolve_user_ref(&handle), id);
-        assert_eq!(user_ref("usr_1"), "usr_1");
-        assert_eq!(resolve_user_ref("usr_1"), "usr_1");
+        assert_eq!(user_ref(keys, id), handle, "the handle is stable");
+        assert_eq!(user_ref(&HandleKeys::new(Some([7; 32])), id), handle, "the same master key gives the same handle");
+        assert_eq!(resolve_user_ref(&HandleKeys::new(None), &handle), handle, "another key does not open it");
+        assert_eq!(resolve_user_ref(keys, &handle), id);
+        assert_eq!(user_ref(keys, "usr_1"), "usr_1");
+        assert_eq!(resolve_user_ref(keys, "usr_1"), "usr_1");
         // A tampered handle does not open: it is just another id.
         let mut forged = handle.clone();
         forged.pop();
         forged.push(if handle.ends_with('A') { 'B' } else { 'A' });
-        assert_eq!(resolve_user_ref(&forged), forged);
+        assert_eq!(resolve_user_ref(keys, &forged), forged);
         // The list cursor does not carry the raw id and decodes back to the id.
-        let cursor = encode_cursor(id);
+        let cursor = encode_cursor(keys, id);
         let inside = String::from_utf8(URL_SAFE_NO_PAD.decode(&cursor).unwrap()).unwrap();
         assert!(!inside.contains(id));
-        assert_eq!(decode_cursor(&cursor).as_deref(), Some(id));
+        assert_eq!(decode_cursor(keys, &cursor).as_deref(), Some(id));
     }
 
     #[test]

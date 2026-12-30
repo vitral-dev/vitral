@@ -940,7 +940,7 @@ async fn take_checked(
     take_one(engine, scope, SubjectKind::Ip, &client_ip(engine, peer, headers)).await?;
     if let Some(bot) = engine.auth().bot_protection() {
         let remote = auth_limits::forwarded_ip_from_headers(peer, engine.auth_proxy(), headers);
-        bot.check(value.get("botToken"), remote)
+        bot.check(engine.auth_admin_config().bot_secret.as_deref(), value.get("botToken"), remote)
             .await
             .map_err(|fail| Box::new(error(fail.status(), fail.message())))?;
     }

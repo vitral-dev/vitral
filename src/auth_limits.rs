@@ -343,11 +343,13 @@ pub struct TrustedProxy {
     nets: Vec<ipnet::IpNet>,
     header: Option<String>,
     peer_only_warning: bool,
+    /// Why the settings of the environment were rejected (nobody is trusted then).
+    rejected: Option<&'static str>,
 }
 
 impl TrustedProxy {
     pub fn none() -> Self {
-        Self { nets: Vec::new(), header: None, peer_only_warning: false }
+        Self { nets: Vec::new(), header: None, peer_only_warning: false, rejected: None }
     }
 
     /// Both parts, without logging. A malformed list or header is an error.
@@ -359,7 +361,7 @@ impl TrustedProxy {
         Ok(trust)
     }
 
-    /// `None` or empty counts as absent. Does not log: [`from_env`] does that.
+    /// `None` or empty counts as absent. Does not log: [`note_closed`](Self::note_closed) does that.
     pub fn from_settings(proxies: Option<&str>, header: Option<&str>) -> Result<Self, &'static str> {
         let proxies = nonempty(proxies);
         let header = nonempty(header);
@@ -370,32 +372,32 @@ impl TrustedProxy {
                 nets: parse_nets(proxies)?,
                 header: None,
                 peer_only_warning: true,
+                rejected: None,
             }),
             (Some(proxies), Some(header)) => Ok(Self {
                 nets: parse_nets(proxies)?,
                 header: Some(parse_header(header)?),
                 peer_only_warning: false,
+                rejected: None,
             }),
         }
     }
 
     /// `VITRAL_TRUSTED_PROXIES` and `VITRAL_TRUSTED_PROXY_HEADER`. If either is missing or invalid,
-    /// no header is read. A malformed list fails closed (nobody is trusted).
+    /// no header is read. A malformed list fails closed (nobody is trusted). Does not log.
     pub fn from_env() -> Self {
         let proxies = std::env::var("VITRAL_TRUSTED_PROXIES").ok();
         let header = std::env::var("VITRAL_TRUSTED_PROXY_HEADER").ok();
-        match Self::from_settings(proxies.as_deref(), header.as_deref()) {
-            Ok(trust) if trust.peer_only_warning => {
-                eprintln!(
-                    "vitral: auth proxy: trusted proxies are set but no header is; using the peer IP"
-                );
-                trust
-            }
-            Ok(trust) => trust,
-            Err(reason) => {
-                eprintln!("vitral: auth proxy: {reason}");
-                Self::none()
-            }
+        Self::from_settings(proxies.as_deref(), header.as_deref())
+            .unwrap_or_else(|reason| Self { rejected: Some(reason), ..Self::none() })
+    }
+
+    /// Startup notice when the settings are incomplete or invalid.
+    pub fn note_closed(&self) {
+        if let Some(reason) = self.rejected {
+            eprintln!("vitral: auth proxy: {reason}");
+        } else if self.peer_only_warning {
+            eprintln!("vitral: auth proxy: trusted proxies are set but no header is; using the peer IP");
         }
     }
 

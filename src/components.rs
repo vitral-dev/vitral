@@ -1062,7 +1062,7 @@ type TimesRow = (String, DateTime<Utc>, DateTime<Utc>);
 /// declared variable is set (never its value), when each one was installed and last updated, and
 /// the capabilities this engine announces. Same auth as `GET /admin/functions`.
 pub async fn http_components(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = crate::admin::allowed(&headers) {
+    if let Err(res) = crate::admin::allowed(&engine, &headers) {
         return *res;
     }
     let live = engine.live_components();
