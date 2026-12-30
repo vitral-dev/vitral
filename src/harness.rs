@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::auth_config::AuthAdminConfig;
 use crate::clock::{self, Clock, ManualClock};
 use crate::db;
 use crate::node::runtime::NodeRuntime;
@@ -51,7 +52,7 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
-        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off(), clock::system()).await
+        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off(), clock::system(), None).await
     }
 
     /// Push mode with the Node tier configured (never read from the environment).
@@ -64,6 +65,7 @@ impl TestServer {
             None,
             node,
             clock::system(),
+            None,
         )
         .await
     }
@@ -90,10 +92,28 @@ impl TestServer {
             ext,
             NodeRuntime::off(),
             clock,
+            None,
         )
         .await
     }
 
+    /// `start` with the auth and admin settings given: the admin token, the master key, the switches,
+    /// the proxies and OAuth do not come from the environment.
+    pub async fn start_with_config(dir: &Path, worker: bool, config: AuthAdminConfig) -> Result<Self, String> {
+        Self::start_inner(
+            dir,
+            worker,
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Dir,
+            None,
+            NodeRuntime::off(),
+            clock::system(),
+            Some(config),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start_inner(
         dir: &Path,
         worker: bool,
@@ -102,6 +122,7 @@ impl TestServer {
         ext: Option<crate::extwrites::Config>,
         node: NodeRuntime,
         clock: Arc<dyn Clock>,
+        config: Option<AuthAdminConfig>,
     ) -> Result<Self, String> {
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
@@ -137,7 +158,7 @@ impl TestServer {
         };
         let booted = match ext {
             Ok(ext) => {
-                Engine::boot_with_node(
+                Engine::boot_with_config(
                     pool,
                     dir,
                     worker,
@@ -147,6 +168,7 @@ impl TestServer {
                     ext,
                     node,
                     clock,
+                    config.unwrap_or_else(AuthAdminConfig::from_env),
                 )
                 .await
             }

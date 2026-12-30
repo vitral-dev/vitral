@@ -37,8 +37,7 @@ answers.
   `Sec-Fetch-Site` other than `none`) is **403** `forbidden`, checked after the credential.
   There is no CORS, and `allowedOrigins` does not apply. Every response carries
   `Cache-Control: no-store`: a layer on the `/admin/auth/*` routes sets it, so it also covers
-  axum's **405** for a wrong method on a listed path and the **404** when
-  `VITRAL_ADMIN_TOKEN` is removed after boot. A path under `/admin/auth/` that is not in
+  axum's **405** for a wrong method on a listed path. A path under `/admin/auth/` that is not in
   `ROUTES` (also a nested one, such as `/admin/auth/users/{userId}/x`) hits a catch-all
   route (`auth_admin::UNKNOWN_ROUTE`, `/admin/auth/{*rest}`) inside the same layer: the same
   empty **404** as the server's fallback, with `no-store`, and no credential check. A listed
@@ -46,7 +45,8 @@ answers.
   0.8 it also happens to carry `no-store`, because the layer wraps the default fallback that
   the merge keeps; `/admin/auth/` does not rely on that).
 - Without `VITRAL_ADMIN_TOKEN` (or with fewer than 16 characters) the routes are not mounted:
-  **404**.
+  **404**. The token, `VITRAL_MASTER_KEY` and `VITRAL_AUTH_IMPORT` are read once at boot:
+  changing one takes a restart.
 - With native auth off (no `native.applicationID`, or no `VITRAL_MASTER_KEY`), every route is
   **400** `native_off` (`native auth is off`), after the credential check.
 - There is no other switch for reading, revoking, disabling, or revealing: minting an

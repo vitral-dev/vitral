@@ -682,6 +682,8 @@ fn assert_hidden(label: &str, reply: &support::Reply, id: &str) {
 async fn user_id_with_at_sign_never_leaks_raw() {
     let _env = env_lock().lock().await;
     let _guard = EnvGuard::take();
+    // For the import at the end: the switch is read at startup.
+    set_var("VITRAL_AUTH_IMPORT", "1");
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -845,7 +847,6 @@ async fn user_id_with_at_sign_never_leaks_raw() {
     assert_eq!(forged.status, 404, "{}", forged.text);
 
     // Nor does the import: a conflict on that id does not quote it.
-    set_var("VITRAL_AUTH_IMPORT", "1");
     let body = format!(
         "{{\"format\":\"vitral-auth-import\",\"version\":1}}\n{}\n",
         json!({"userId": at, "verifiedEmails": ["before@x.test"]})
@@ -903,19 +904,31 @@ async fn not_found_and_method_not_allowed_do_not_store() {
     // The catch-all does not shadow a real route.
     let real = get(&format!("{base}/admin/auth/users"), &auth_key).await;
     assert_eq!(real.status, 200, "{}", real.text);
-    // The 404 from `resolve_auth_admin`: the routes were mounted and the token is gone.
-    remove_var("VITRAL_ADMIN_TOKEN");
-    for (method, path) in vitral::auth_admin::ROUTES {
-        let path = path.replace("{user_id}", "usr_a").replace("{session_id}", "sid1");
-        let body = (*method == "POST").then(|| b"{}".to_vec());
-        let reply = send(method, &format!("{base}{path}"), Some(&auth_key), body, &[]).await;
-        assert_eq!(reply.status, 404, "{method} {path}");
-        assert_eq!(reply.header("cache-control").as_deref(), Some("no-store"), "{method} {path}");
-    }
-    for (method, path) in unknown {
-        let reply = send(method, &format!("{base}{path}"), Some(&auth_key), None, &[]).await;
-        assert_eq!(reply.status, 404, "{method} {path}");
-        assert_eq!(reply.header("cache-control").as_deref(), Some("no-store"), "{method} {path}");
-    }
     server.shutdown().await;
+
+    // An engine that started without the token: nothing is mounted, so everything is 404.
+    remove_var("VITRAL_ADMIN_TOKEN");
+    let (_scene, closed) = start_native().await;
+    let base = http_base(&closed);
+    let (_, closed_key) = admin_key(&closed, "auth-console", "auth:admin").await;
+    for token in [closed_key.as_str(), ADMIN] {
+        for (method, path) in vitral::auth_admin::ROUTES {
+            let path = path.replace("{user_id}", "usr_a").replace("{session_id}", "sid1");
+            let body = (*method == "POST").then(|| b"{}".to_vec());
+            let reply = send(method, &format!("{base}{path}"), Some(token), body, &[]).await;
+            assert_eq!(reply.status, 404, "{method} {path}");
+            assert!(reply.text.is_empty(), "{method} {path}: {}", reply.text);
+        }
+        for (method, path) in unknown {
+            let reply = send(method, &format!("{base}{path}"), Some(token), None, &[]).await;
+            assert_eq!(reply.status, 404, "{method} {path}");
+        }
+        // The credential check refuses on its own too, with a 404 that is not stored.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let refused = vitral::auth_admin::resolve_auth_admin(&closed.engine, &headers).await.unwrap_err();
+        assert_eq!(refused.status(), 404);
+        assert_eq!(refused.headers()["cache-control"], "no-store");
+    }
+    closed.shutdown().await;
 }

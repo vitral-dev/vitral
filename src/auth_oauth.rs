@@ -199,11 +199,23 @@ impl Slot {
     }
 }
 
+/// No provider, as with no variable set.
+impl Default for Settings {
+    fn default() -> Self {
+        Self { google: Slot::Off, github: Slot::Off, claude: Slot::Off }
+    }
+}
+
 impl Settings {
     /// Reads the environment once. A partial or malformed provider stays closed and the
     /// process continues. It does not log the values.
     pub fn from_env() -> Self {
-        Self { google: google_slot(), github: github_slot(), claude: claude_slot() }
+        Self::from_lookup(&env_string)
+    }
+
+    /// [`Self::from_env`] with the `VITRAL_OAUTH_*` values coming from `get` (tests pass their own).
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self { google: google_slot(get), github: github_slot(get), claude: claude_slot(get) }
     }
 
     /// Startup notice. `Off` only if the method is requested. `Closed` always.
@@ -226,44 +238,47 @@ impl Settings {
     }
 }
 
-fn google_slot() -> Slot {
+/// Value of a variable by name. `None`: not set.
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn google_slot(get: Lookup<'_>) -> Slot {
     slot_from(
-        env_string("VITRAL_OAUTH_GOOGLE_CLIENT_ID"),
-        env_string("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET"),
-        env_string("VITRAL_OAUTH_GOOGLE_REDIRECT_URI"),
+        get("VITRAL_OAUTH_GOOGLE_CLIENT_ID"),
+        get("VITRAL_OAUTH_GOOGLE_CLIENT_SECRET"),
+        get("VITRAL_OAUTH_GOOGLE_REDIRECT_URI"),
         &[
-            (env_string("VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL"), GOOGLE_AUTHORIZE),
-            (env_string("VITRAL_OAUTH_GOOGLE_TOKEN_URL"), GOOGLE_TOKEN),
-            (env_string("VITRAL_OAUTH_GOOGLE_JWKS_URL"), GOOGLE_JWKS),
+            (get("VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL"), GOOGLE_AUTHORIZE),
+            (get("VITRAL_OAUTH_GOOGLE_TOKEN_URL"), GOOGLE_TOKEN),
+            (get("VITRAL_OAUTH_GOOGLE_JWKS_URL"), GOOGLE_JWKS),
         ],
         Provider::Google,
     )
 }
 
-fn github_slot() -> Slot {
+fn github_slot(get: Lookup<'_>) -> Slot {
     slot_from(
-        env_string("VITRAL_OAUTH_GITHUB_CLIENT_ID"),
-        env_string("VITRAL_OAUTH_GITHUB_CLIENT_SECRET"),
-        env_string("VITRAL_OAUTH_GITHUB_REDIRECT_URI"),
+        get("VITRAL_OAUTH_GITHUB_CLIENT_ID"),
+        get("VITRAL_OAUTH_GITHUB_CLIENT_SECRET"),
+        get("VITRAL_OAUTH_GITHUB_REDIRECT_URI"),
         &[
-            (env_string("VITRAL_OAUTH_GITHUB_AUTHORIZE_URL"), GITHUB_AUTHORIZE),
-            (env_string("VITRAL_OAUTH_GITHUB_TOKEN_URL"), GITHUB_TOKEN),
-            (env_string("VITRAL_OAUTH_GITHUB_USER_URL"), GITHUB_USER),
-            (env_string("VITRAL_OAUTH_GITHUB_EMAILS_URL"), GITHUB_EMAILS),
+            (get("VITRAL_OAUTH_GITHUB_AUTHORIZE_URL"), GITHUB_AUTHORIZE),
+            (get("VITRAL_OAUTH_GITHUB_TOKEN_URL"), GITHUB_TOKEN),
+            (get("VITRAL_OAUTH_GITHUB_USER_URL"), GITHUB_USER),
+            (get("VITRAL_OAUTH_GITHUB_EMAILS_URL"), GITHUB_EMAILS),
         ],
         Provider::Github,
     )
 }
 
-fn claude_slot() -> Slot {
+fn claude_slot(get: Lookup<'_>) -> Slot {
     slot_from(
-        env_string("VITRAL_OAUTH_CLAUDE_CLIENT_ID"),
-        env_string("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET"),
-        env_string("VITRAL_OAUTH_CLAUDE_REDIRECT_URI"),
+        get("VITRAL_OAUTH_CLAUDE_CLIENT_ID"),
+        get("VITRAL_OAUTH_CLAUDE_CLIENT_SECRET"),
+        get("VITRAL_OAUTH_CLAUDE_REDIRECT_URI"),
         &[
-            (env_string("VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL"), CLAUDE_AUTHORIZE),
-            (env_string("VITRAL_OAUTH_CLAUDE_TOKEN_URL"), CLAUDE_TOKEN),
-            (env_string("VITRAL_OAUTH_CLAUDE_JWKS_URL"), CLAUDE_JWKS),
+            (get("VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL"), CLAUDE_AUTHORIZE),
+            (get("VITRAL_OAUTH_CLAUDE_TOKEN_URL"), CLAUDE_TOKEN),
+            (get("VITRAL_OAUTH_CLAUDE_JWKS_URL"), CLAUDE_JWKS),
         ],
         Provider::Claude,
     )

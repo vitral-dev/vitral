@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use crate::auth_admin::{
-    SessionRow, UserQuery, UserRow, load_users, mask_email, resolve_user_ref, user_id_hidden, user_id_preview, user_ref,
+    HandleKeys, SessionRow, UserQuery, UserRow, load_users, mask_email, resolve_user_ref, user_id_hidden, user_id_preview, user_ref,
 };
 use crate::databrowse::{
     ApiError, BrowseFail, Cell, ColumnInfo, CountRequest, CountResponse, DataRow, Dir, EXACT_COUNT_CAP,
@@ -31,6 +31,7 @@ use crate::databrowse::{
 };
 use crate::databrowse_write::TableAccess;
 use crate::sqlread::VKind;
+use crate::subscribe::Engine;
 
 pub const USERS: &str = "_auth.users";
 pub const SESSIONS: &str = "_auth.sessions";
@@ -145,7 +146,12 @@ struct Where {
     user_id: Option<String>,
 }
 
-fn parse_filters(table: &str, filters: &[Filter], tenant_id: Option<&str>) -> Result<Where, BrowseFail> {
+fn parse_filters(
+    keys: &HandleKeys,
+    table: &str,
+    filters: &[Filter],
+    tenant_id: Option<&str>,
+) -> Result<Where, BrowseFail> {
     if tenant_id.is_some() {
         return Err(invalid("the redacted view has no tenantId"));
     }
@@ -154,7 +160,7 @@ fn parse_filters(table: &str, filters: &[Filter], tenant_id: Option<&str>) -> Re
         let Some(Value::String(value)) = filter.value.as_ref() else {
             return Err(invalid("unsupported filter"));
         };
-        let value = &resolve_user_ref(value);
+        let value = &resolve_user_ref(keys, value);
         if filter.op != FilterOp::Eq || value.is_empty() || value.as_bytes().contains(&0) || value.len() > 256 {
             return Err(invalid("unsupported filter"));
         }
@@ -175,7 +181,7 @@ fn cursor_text(table: &str, dir: Dir, hash: &str, last: &str) -> String {
     URL_SAFE_NO_PAD.encode(json!({ "v": 1, "t": table, "d": dir, "f": hash, "id": last }).to_string())
 }
 
-fn cursor_after(raw: &str, table: &str, dir: Dir, hash: &str) -> Result<String, BrowseFail> {
+fn cursor_after(keys: &HandleKeys, raw: &str, table: &str, dir: Dir, hash: &str) -> Result<String, BrowseFail> {
     let bad = || BrowseFail::Api(ApiError::new(ErrorCode::CursorInvalid, "invalid cursor"));
     if raw.len() > MAX_CURSOR_BYTES {
         return Err(bad());
@@ -197,7 +203,7 @@ fn cursor_after(raw: &str, table: &str, dir: Dir, hash: &str) -> Result<String, 
             "the cursor does not match this query",
         )));
     }
-    Ok(resolve_user_ref(id))
+    Ok(resolve_user_ref(keys, id))
 }
 
 async fn begin(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, BrowseFail> {
@@ -309,9 +315,10 @@ async fn load_sessions(
 }
 
 /// Page of a redacted table. Sorted only by `id`; the cursor belongs to this view.
-pub async fn rows(pool: &PgPool, table: &str, req: &RowsRequest) -> Result<RowsResponse, BrowseFail> {
+pub async fn rows(engine: &Engine, table: &str, req: &RowsRequest) -> Result<RowsResponse, BrowseFail> {
     let started = Instant::now();
-    let filter = parse_filters(table, &req.filters, req.tenant_id.as_deref())?;
+    let (pool, keys) = (engine.pool(), engine.handle_keys());
+    let filter = parse_filters(keys, table, &req.filters, req.tenant_id.as_deref())?;
     if !PAGE_SIZES.contains(&req.limit) {
         return Err(invalid("limit must be 50, 100, 250 or 500"));
     }
@@ -339,7 +346,7 @@ pub async fn rows(pool: &PgPool, table: &str, req: &RowsRequest) -> Result<RowsR
     let hash = filters_hash(&req.filters, None);
     let after = match req.cursor.as_deref() {
         None => None,
-        Some(raw) => Some(cursor_after(raw, table, dir, &hash)?),
+        Some(raw) => Some(cursor_after(keys, raw, table, dir, &hash)?),
     };
     let fetch = i64::from(req.limit) + 1;
     let desc = dir == Dir::Desc;
@@ -356,7 +363,7 @@ pub async fn rows(pool: &PgPool, table: &str, req: &RowsRequest) -> Result<RowsR
             .await
             .map_err(db_fail)?
             .iter()
-            .map(|row| (user_ref(&row.user_id), user_cells(row)))
+            .map(|row| (user_ref(keys, &row.user_id), user_cells(row)))
             .collect()
     } else {
         load_sessions(&mut tx, after.as_deref(), desc, fetch, &filter)
@@ -387,9 +394,10 @@ pub async fn rows(pool: &PgPool, table: &str, req: &RowsRequest) -> Result<RowsR
 
 /// One row. `values` carries the email preview, not the address. `version` is 0:
 /// a redacted row is not editable.
-pub async fn row(pool: &PgPool, table: &str, id: &str) -> Result<RowResponse, BrowseFail> {
+pub async fn row(engine: &Engine, table: &str, id: &str) -> Result<RowResponse, BrowseFail> {
+    let (pool, keys) = (engine.pool(), engine.handle_keys());
     let not_found = || BrowseFail::Api(ApiError::new(ErrorCode::RowNotFound, "the row is not there"));
-    let id: &str = &resolve_user_ref(id);
+    let id: &str = &resolve_user_ref(keys, id);
     if id.is_empty() || id.len() > 256 || id.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(not_found());
     }
@@ -414,13 +422,14 @@ pub async fn row(pool: &PgPool, table: &str, id: &str) -> Result<RowResponse, Br
         values.insert(item.name.to_string(), value);
     }
     // The row id is the same as on the page: a handle if the user id contains `@`.
-    let row_id = if table == USERS { user_ref(id) } else { id.to_string() };
+    let row_id = if table == USERS { user_ref(keys, id) } else { id.to_string() };
     Ok(RowResponse { id: row_id, tenant_id: String::new(), values, bytes: 0, version: 0 })
 }
 
 /// Exact count with the same limit as the rest of the browser. `estimate` counts too.
-pub async fn count(pool: &PgPool, table: &str, req: &CountRequest) -> Result<CountResponse, BrowseFail> {
-    let filter = parse_filters(table, &req.filters, req.tenant_id.as_deref())?;
+pub async fn count(engine: &Engine, table: &str, req: &CountRequest) -> Result<CountResponse, BrowseFail> {
+    let (pool, keys) = (engine.pool(), engine.handle_keys());
+    let filter = parse_filters(keys, table, &req.filters, req.tenant_id.as_deref())?;
     let scan = i64::try_from(EXACT_COUNT_CAP + 1).unwrap_or(i64::MAX);
     let mut tx = begin(pool).await?;
     let counted: i64 = if table == USERS {
@@ -458,11 +467,17 @@ pub async fn count(pool: &PgPool, table: &str, req: &CountRequest) -> Result<Cou
 
 /// `POST …/reveal` with `{"id","column"}`. Only `_auth.users` + `email` (the primary address).
 /// The `admin_action` (`via: data_browser`) is written before responding.
-pub async fn reveal(pool: &PgPool, table: &str, body: &Value, actor: Map<String, Value>) -> Result<Value, BrowseFail> {
+pub async fn reveal(
+    engine: &Engine,
+    table: &str,
+    body: &Value,
+    actor: Map<String, Value>,
+) -> Result<Value, BrowseFail> {
+    let (pool, keys) = (engine.pool(), engine.handle_keys());
     let Some(map) = body.as_object() else {
         return Err(invalid("expected {\"id\",\"column\"}"));
     };
-    let id = map.get("id").and_then(Value::as_str).map(resolve_user_ref);
+    let id = map.get("id").and_then(Value::as_str).map(|id| resolve_user_ref(keys, id));
     let column = map.get("column").and_then(Value::as_str);
     let (Some(id), Some("email")) = (id.as_deref(), column) else {
         return Err(invalid("only email on _auth.users can be revealed"));

@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vitral::adminkeys::{self, Scope};
+use vitral::auth_config::AuthAdminConfig;
 use vitral::databrowse::{self, CallerFail, DataCallerKind};
 use vitral::harness::TestServer;
 use vitral::sqlread::{self, quote_ident};
@@ -153,7 +154,7 @@ async fn create_list_revoke_secret_shown_once_and_name_validated() {
         "{item}"
     );
 
-    let caller = databrowse::resolve_caller(pool, &auth_headers(&key))
+    let caller = databrowse::resolve_caller(&server.engine, &auth_headers(&key))
         .await
         .unwrap();
     assert_eq!(caller.kind(), DataCallerKind::AdminKey);
@@ -163,10 +164,10 @@ async fn create_list_revoke_secret_shown_once_and_name_validated() {
     assert!(caller.allows_read());
     let mut with_actor = auth_headers(&key);
     with_actor.insert("x-vitral-actor", "mallory".parse().unwrap());
-    let caller = databrowse::resolve_caller(pool, &with_actor).await.unwrap();
+    let caller = databrowse::resolve_caller(&server.engine, &with_actor).await.unwrap();
     assert_eq!(caller.key_name(), Some("browser-read"));
     assert_eq!(caller.key_id(), Some(id.as_str()));
-    let admin = databrowse::resolve_caller(pool, &auth_headers(ADMIN))
+    let admin = databrowse::resolve_caller(&server.engine, &auth_headers(ADMIN))
         .await
         .unwrap();
     assert_eq!(admin.kind(), DataCallerKind::AdminToken);
@@ -292,7 +293,7 @@ async fn create_list_revoke_secret_shown_once_and_name_validated() {
     let revoked_at = revoked["revokedAt"].as_str().unwrap().to_string();
     assert!(!revoked.to_string().contains(&key));
     assert!(matches!(
-        databrowse::resolve_caller(pool, &auth_headers(&key)).await,
+        databrowse::resolve_caller(&server.engine, &auth_headers(&key)).await,
         Err(CallerFail::Unauthorized)
     ));
     let (status, missing) = call(
@@ -583,8 +584,13 @@ async fn vak_reads_but_cannot_administer_vtk_cannot_read_and_revoke_is_immediate
 #[allow(clippy::too_many_lines)]
 async fn auth_admin_is_minted_and_opens_neither_documents_nor_writes() {
     let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    // Explicit settings: neither the token nor the writes switch comes from the environment.
+    let config = AuthAdminConfig {
+        admin_token: Some(ADMIN.into()),
+        data_browser_writes: true,
+        ..Default::default()
+    };
+    let server = TestServer::start_with_config(&dir(), false, config).await.unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -678,7 +684,7 @@ async fn auth_admin_is_minted_and_opens_neither_documents_nor_writes() {
     .await;
     assert_eq!(status, 401, "a vak_ key cannot mint keys: {body}");
 
-    let caller = databrowse::resolve_caller(pool, &auth_headers(&key)).await.unwrap();
+    let caller = databrowse::resolve_caller(&server.engine, &auth_headers(&key)).await.unwrap();
     assert!(!caller.allows_read() && !caller.allows_write() && caller.allows_auth_admin());
 
     // Documents: they do not exist for this key. Without native auth it does not see the redacted view either.
@@ -698,7 +704,6 @@ async fn auth_admin_is_minted_and_opens_neither_documents_nor_writes() {
     assert_eq!(body["error"]["code"], "forbidden");
 
     // Writes: with the switch on, `auth:admin` is a read-only key.
-    unsafe { std::env::set_var("VITRAL_DATA_BROWSER_WRITES", "1") };
     let (status, body) = call(
         &http,
         "POST",
@@ -707,7 +712,6 @@ async fn auth_admin_is_minted_and_opens_neither_documents_nor_writes() {
         Some(r#"{"ops":[{"op":"insert","document":{"tenantId":"t1","title":"x"}}]}"#),
     )
     .await;
-    unsafe { std::env::remove_var("VITRAL_DATA_BROWSER_WRITES") };
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "read_only_key");
 

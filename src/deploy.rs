@@ -865,7 +865,7 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Box<Respo
 /// from a browser, push mode, body size, and the units list (`parse_request`). Returns the units
 /// or the response.
 async fn bundle_request(engine: &Engine, headers: &HeaderMap, body: Body) -> Result<Units, Box<Response>> {
-    crate::admin::allowed(headers)?;
+    crate::admin::allowed(engine, headers)?;
     // Both run scene code: a request that looks like it comes from a browser is refused, like
     // `/api/*` with a server key.
     if crate::http_api::is_browser(headers) {
@@ -966,7 +966,7 @@ pub async fn http_codegen(State(engine): State<Arc<Engine>>, headers: HeaderMap,
 /// when it was applied, whether a deploy runs now, and the last failure), plus `dataModel` and
 /// `api` generated from the live registry.
 pub async fn http_functions(State(engine): State<Arc<Engine>>, headers: HeaderMap) -> Response {
-    if let Err(res) = crate::admin::allowed(&headers) {
+    if let Err(res) = crate::admin::allowed(&engine, &headers) {
         return *res;
     }
     ok_json(merged(engine.deploy_status(), registry_json(&engine.registry_snapshot())))

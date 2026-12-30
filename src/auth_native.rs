@@ -56,6 +56,8 @@ pub(super) struct NativeAuth {
     pool: PgPool,
     application_id: String,
     issuer: String,
+    /// The master key this engine started with: rotating and reloading use it too.
+    master: [u8; 32],
     current: Mutex<CurrentKey>,
 }
 
@@ -73,6 +75,7 @@ pub(super) async fn ensure(
         pool: pool.clone(),
         application_id: application_id.to_string(),
         issuer,
+        master: *master,
         current: Mutex::new(current),
     })
 }
@@ -80,12 +83,16 @@ pub(super) async fn ensure(
 /// Rotates in a transaction. It does not reload an `Engine`'s memory: `NativeAuth::rotate` does that.
 /// There is no HTTP route. Rotating the key does not revoke sessions, and the previous key keeps
 /// verifying during the overlap: for a compromised key use [`emergency_rotate_signing_key`].
-/// The master key has to open the current key; otherwise nothing is retired.
+/// The master key (`VITRAL_MASTER_KEY`, read here: the CLI has no engine) has to open the current
+/// key; otherwise nothing is retired.
 pub async fn rotate_signing_key(pool: &PgPool) -> Result<String, String> {
-    let master = require_master()?;
+    rotate_with(pool, &require_master()?).await
+}
+
+async fn rotate_with(pool: &PgPool, master: &[u8; 32]) -> Result<String, String> {
     let mut tx = lock_tx(pool).await?;
-    let previous = checked_current_kid(&mut tx, &master).await?;
-    let issued = generate_key(&master)?;
+    let previous = checked_current_kid(&mut tx, master).await?;
+    let issued = generate_key(master)?;
     sqlx::query("UPDATE auth_signing_keys SET retired_at = now() WHERE retired_at IS NULL")
         .execute(&mut *tx)
         .await
@@ -151,7 +158,7 @@ pub struct EmergencyRotation {
 pub async fn emergency_rotate_signing_key(pool: &PgPool) -> Result<EmergencyRotation, String> {
     let mut actor = Map::new();
     actor.insert("actor".into(), Value::String("cli".into()));
-    let mut done = emergency_rotate(pool, &actor, None).await?;
+    let mut done = emergency_rotate(pool, &require_master()?, &actor, None).await?;
     let kick = crate::sequence::Kick::new();
     for id in &done.commits {
         if kick.settle(pool, *id).await.is_err() {
@@ -169,12 +176,12 @@ pub async fn emergency_rotate_signing_key(pool: &PgPool) -> Result<EmergencyRota
 /// `admin_action` row. The caller numbers `commits`.
 async fn emergency_rotate(
     pool: &PgPool,
+    master: &[u8; 32],
     actor: &Map<String, Value>,
     action: Option<&str>,
 ) -> Result<EmergencyRotation, String> {
-    let master = require_master()?;
     for attempt in 1..=EMERGENCY_ATTEMPTS {
-        match emergency_attempt(pool, &master, actor, action).await {
+        match emergency_attempt(pool, master, actor, action).await {
             Ok(done) => return Ok(done),
             Err(StepErr::Internal(message)) => return Err(message),
             Err(StepErr::Retry | StepErr::Conflict) => {
@@ -379,7 +386,7 @@ impl NativeAuth {
     }
 
     pub(super) async fn rotate(&self) -> Result<String, String> {
-        let kid = rotate_signing_key(&self.pool).await?;
+        let kid = rotate_with(&self.pool, &self.master).await?;
         if let Err(err) = self.reload_current().await {
             eprintln!(
                 "vitral: native auth: the rotation was saved (kid {kid}); this process did not reload the key ({err})"
@@ -394,7 +401,7 @@ impl NativeAuth {
         actor: &Map<String, Value>,
         action: &str,
     ) -> Result<(EmergencyRotation, Vec<i64>), String> {
-        let mut done = emergency_rotate(&self.pool, actor, Some(action)).await?;
+        let mut done = emergency_rotate(&self.pool, &self.master, actor, Some(action)).await?;
         if let Err(err) = self.reload_current().await {
             // Not fatal: `signer` compares the `kid` with the table before every signature.
             eprintln!(
@@ -432,7 +439,6 @@ impl NativeAuth {
     }
 
     async fn reload(&self, kid: &str) -> Result<(), String> {
-        let master = require_master()?;
         let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
             "SELECT private_key_nonce, private_key_ciphertext \
              FROM auth_signing_keys WHERE kid = $1 AND retired_at IS NULL",
@@ -444,7 +450,7 @@ impl NativeAuth {
         let Some((nonce, ct)) = row else {
             return Err("native auth: the current key changed".into());
         };
-        let encoding = encoding_from_stored(&master, kid, &nonce, &ct)?;
+        let encoding = encoding_from_stored(&self.master, kid, &nonce, &ct)?;
         let mut guard = self.current.lock().unwrap_or_else(|err| err.into_inner());
         *guard = CurrentKey { kid: kid.to_string(), encoding };
         Ok(())
@@ -617,6 +623,7 @@ fn check_issuer(issuer: &str, providers: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `VITRAL_MASTER_KEY` from the environment. Only for the functions that run without an engine.
 fn require_master() -> Result<[u8; 32], String> {
     match crate::envvars::master_key()? {
         Some(key) => Ok(key),
