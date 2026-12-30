@@ -2,7 +2,8 @@
 #
 # nextest runs every test in its own process, and tests of several binaries at once. The process
 # environment and process-wide counters are never shared. What tests do share is the Postgres
-# server: the overrides below cover the state that spans a schema, the database or the cluster.
+# server and the CPU: the overrides below cover the state that spans a schema, the database or the
+# cluster, and the one test that compares latencies.
 # No retries: a flaky test should fail.
 
 [profile.ci]
@@ -14,12 +15,22 @@ cluster-roles = { max-threads = 1 }
 
 # Custom profiles, `ci` included, inherit the overrides of the default profile.
 
-# Advisory locks span the whole database. These tests hold the engine's locks by hand, or need
-# nobody else to hold them, so each one runs with no other test at the same time.
+# Each test of these binaries runs with no other test at the same time:
+#
+# - tenant_locks, tenant_scope_all and the external_writes_* below: advisory locks span the whole
+#   database. These tests hold the engine's locks by hand, or need nobody else to hold them.
+# - it_admin_data: every engine start runs CREATE INDEX CONCURRENTLY, which waits for the older
+#   transactions of the whole database, whatever their schema, and fails at the 30 s
+#   statement_timeout. `default_page_plan_uses_index` inserts 100,001 rows in one transaction, so
+#   any engine that starts meanwhile can fail. The binary's in-process lock (`support::lock`) used
+#   to run its tests one by one; it does nothing between processes.
+# - noisy_tenant: it compares latencies measured one after the other, so tests that start or end in
+#   between skew the ratio. It is the only test of its binary and ran alone under `cargo test`.
 [[profile.default.overrides]]
 filter = '''
 binary(=tenant_locks) | binary(=tenant_scope_all) | binary(=external_writes_tag)
 | binary(=external_writes_locks) | binary(=external_writes_wide_lock)
+| binary(=it_admin_data) | binary(=noisy_tenant)
 '''
 threads-required = "num-test-threads"
 
