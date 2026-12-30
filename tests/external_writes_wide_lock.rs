@@ -4,15 +4,20 @@
 //! scope lock as before. Engine commits never take the gate. Advisory locks span the whole
 //! database and these tests hold them by hand, so this file is its own binary and its tests take
 //! one lock.
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
+use vitral::clock::ManualClock;
 use vitral::extwrites::{self, Config};
 use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{self, Counter, counter};
 
 const WAIT: Duration = Duration::from_secs(20);
+
+/// The interval of the watchdog, on the test's clock.
+const EVERY: Duration = Duration::from_secs(1);
 
 /// One test at a time: the scope lock, the gate and the gauges are shared by the process.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -30,6 +35,14 @@ fn config(min_ms: u64) -> Config {
 
 async fn start(min_ms: u64) -> TestServer {
     TestServer::start_ext(&dir(), config(min_ms)).await.unwrap()
+}
+
+/// With the watchdog on, checking every [`EVERY`] of the clock returned with the server.
+async fn start_watched(mut cfg: Config) -> (TestServer, Arc<ManualClock>) {
+    cfg.watchdog_secs = EVERY.as_secs();
+    let clock = Arc::new(ManualClock::new());
+    let server = TestServer::start_clock(&dir(), Some(cfg), clock.clone()).await.unwrap();
+    (server, clock)
 }
 
 /// A session as psql would open it: same schema, no engine marker in `application_name`.
@@ -575,9 +588,7 @@ async fn the_watchdog_reports_the_flushes_that_waited_and_who_holds_the_lock() {
     let _one = ONE_AT_A_TIME.lock().await;
     // A minute, so which commit waits does not depend on the clock: the second one sleeps (it is
     // counted before it does) and is cancelled there.
-    let mut cfg = config(60_000);
-    cfg.watchdog_secs = 1;
-    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let (server, clock) = start_watched(config(60_000)).await;
     let mut psql = raw(&server).await;
     run(&mut psql, &wide_sql("w1")).await;
     let (sleeper_pid, sleeper) = spawn_cancellable(&server, wide_sql("w2")).await;
@@ -590,7 +601,7 @@ async fn the_watchdog_reports_the_flushes_that_waited_and_who_holds_the_lock() {
     let deadline = tokio::time::Instant::now() + WAIT;
     while counter(Counter::ExtWideThrottled) != 1 {
         assert!(tokio::time::Instant::now() < deadline, "the gauge was never set");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        harness::turn(&clock, EVERY).await;
     }
 
     // A writer that keeps the scope lock after its flush (`SET CONSTRAINTS ALL IMMEDIATE`, then
@@ -695,9 +706,8 @@ async fn a_long_shared_hold_is_reported_only_while_an_exclusive_request_waits() 
 async fn the_gauge_of_long_holds_rises_and_falls_even_when_the_counter_cannot_be_read() {
     let _one = ONE_AT_A_TIME.lock().await;
     let mut cfg = config(1_000);
-    cfg.watchdog_secs = 1;
     cfg.wide_lock_long_secs = 0;
-    let server = TestServer::start_ext(&dir(), cfg).await.unwrap();
+    let (server, clock) = start_watched(cfg).await;
     let mut psql = raw(&server).await;
     // The sequence exists as far as the watchdog's check of the install goes (a relation of that
     // name), but `SELECT is_called, last_value` on it fails.
@@ -707,11 +717,12 @@ async fn the_gauge_of_long_holds_rises_and_falls_even_when_the_counter_cannot_be
     // one that only a round of this server replaces.
     metrics::set(Counter::ExtWideLockLongHolds, u64::MAX);
     let errors = counter(Counter::ExtWatchdogCheckErrors);
+    let clock = &clock;
     let until = |what: &'static str, want: u64| async move {
         let deadline = tokio::time::Instant::now() + WAIT;
         while counter(Counter::ExtWideLockLongHolds) != want {
             assert!(tokio::time::Instant::now() < deadline, "{what}: the gauge never got to {want}");
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            harness::turn(clock, EVERY).await;
         }
     };
     until("no holder", 0).await;

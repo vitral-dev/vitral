@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::clock::{self, Clock};
 use crate::tenants::Usage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +311,8 @@ struct Inner {
 /// A tenant's limit state (lives in `tenants::Usage`).
 #[derive(Debug)]
 pub struct TenantQuota {
+    /// Refills the buckets and spaces out the warnings.
+    clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
     subs: AtomicU64,
     conns: AtomicU64,
@@ -330,6 +333,7 @@ pub struct TenantQuota {
 impl Default for TenantQuota {
     fn default() -> Self {
         Self {
+            clock: clock::system(),
             inner: Mutex::new(Inner {
                 version: 0,
                 limits: Arc::new(Limits::default()),
@@ -473,7 +477,7 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 fn reject(q: &TenantQuota, tenant: &str, kind: Kind, limit: f64, retry_after_ms: u64) -> Limited {
     q.limited[kind.index()].fetch_add(1, Ordering::Relaxed);
     crate::metrics::bump(crate::metrics::Counter::LimitRejected, 1);
-    let now = START.elapsed().as_secs() + 60;
+    let now = q.clock.now().saturating_duration_since(*START).as_secs() + 60;
     let last = q.last_log.load(Ordering::Relaxed);
     if now >= last + 60
         && q.last_log
@@ -534,7 +538,7 @@ fn try_take(u: &Usage, tenant: &str, rate: Rate, n: f64) -> Result<(), (f64, u64
         return Ok(());
     }
     let b = &mut inner.buckets[rate as usize];
-    let have = refill(b, per_sec, burst, Instant::now());
+    let have = refill(b, per_sec, burst, q.clock.now());
     if have >= n {
         b.tokens -= n;
         return Ok(());
@@ -570,7 +574,7 @@ pub fn job_check(u: &Usage, tenant: &str, pending: u64) -> Result<(), Limited> {
             &mut inner.buckets[Rate::Jobs as usize],
             per_sec,
             burst,
-            Instant::now(),
+            q.clock.now(),
         );
         if have < need {
             drop(inner);
@@ -610,7 +614,7 @@ pub fn jobs_committed(tenants: &[String]) {
         let (per_sec, burst) = limits.rate[Rate::Jobs as usize];
         if per_sec > 0.0 {
             let b = &mut inner.buckets[Rate::Jobs as usize];
-            refill(b, per_sec, burst, Instant::now());
+            refill(b, per_sec, burst, q.clock.now());
             // It can go negative (two transactions saw the same token): the debt is paid off
             // by waiting.
             b.tokens = (b.tokens - 1.0).max(-burst);
@@ -630,17 +634,18 @@ pub async fn permit(tenant: &str, rate: Rate, max_wait: Duration) -> Result<(), 
         return Ok(());
     }
     let u = crate::tenants::usage(tenant);
-    let deadline = Instant::now() + max_wait;
+    let clock = &u.quota.clock;
+    let deadline = clock.now() + max_wait;
     loop {
         match try_take(&u, tenant, rate, 1.0) {
             Ok(()) => return Ok(()),
             Err((max, wait_ms)) => {
                 let wait = Duration::from_millis(wait_ms);
-                if Instant::now() + wait > deadline {
+                if clock.now() + wait > deadline {
                     return Err(reject(&u.quota, tenant, Kind::Rate(rate), max, wait_ms));
                 }
                 crate::metrics::bump(crate::metrics::Counter::LimitWaited, 1);
-                tokio::time::sleep(wait).await;
+                clock.sleep(wait).await;
             }
         }
     }
@@ -960,5 +965,50 @@ mod tests {
         assert_eq!(l.data()["limit"], "mutations");
         assert_eq!(l.retry_after_secs(), 1);
         assert_eq!(q.limited_total(), 1);
+    }
+
+    fn usage_on(clock: &Arc<clock::ManualClock>) -> Usage {
+        let mut u = Usage::default();
+        u.quota.clock = clock.clone();
+        u
+    }
+
+    #[test]
+    fn a_spent_burst_comes_back_with_the_clock() {
+        let clock = Arc::new(clock::ManualClock::new());
+        let u = usage_on(&clock);
+        let (per_sec, burst) = Limits::default().rate[Rate::Mutations as usize];
+        let take_one = || take(&u, "t1", Rate::Mutations, 1.0);
+        for _ in 0..burst as u32 {
+            take_one().unwrap();
+        }
+        let wait = take_one().unwrap_err().retry_after_ms;
+        assert_eq!(wait, wait_ms(1.0, per_sec));
+        clock.advance(Duration::from_millis(wait - 1));
+        assert!(take_one().is_err(), "a millisecond early");
+        clock.advance(Duration::from_millis(1));
+        take_one().unwrap();
+        assert!(take_one().is_err(), "one token came back, not two");
+    }
+
+    #[test]
+    fn the_warning_is_logged_once_a_minute() {
+        // The start comes before the clock, as in the engine.
+        LazyLock::force(&START);
+        let clock = Arc::new(clock::ManualClock::new());
+        let q = usage_on(&clock).quota;
+        // `last_log` changes with each warning.
+        let logged = || {
+            let before = q.last_log.load(Ordering::Relaxed);
+            reject(&q, "t1", Kind::Rate(Rate::Mutations), 50.0, 120);
+            q.last_log.load(Ordering::Relaxed) != before
+        };
+        assert!(logged(), "the first rejection");
+        assert!(!logged());
+        clock.advance(Duration::from_secs(59));
+        assert!(!logged());
+        clock.advance(Duration::from_secs(1));
+        assert!(logged());
+        assert!(!logged());
     }
 }

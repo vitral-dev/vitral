@@ -4,12 +4,15 @@
 //! in the engine's schema, and reports (without repairing) capture objects that another role owns
 //! or may call or write. Its counters and the two gauges are process-wide, so this file is
 //! its own binary and its tests take one lock.
-//! Each test starts its own engine in its own schema with an explicit configuration.
+//! Each test starts its own engine in its own schema with an explicit configuration, and moves the
+//! watchdog's clock by hand: a round runs only when the test asks for it.
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
+use vitral::clock::ManualClock;
 use vitral::extwrites::{Config, FAIL_NEXT_PROBE};
 use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{Counter, counter};
@@ -23,11 +26,25 @@ fn dir() -> std::path::PathBuf {
     harness::fixtures_dir().join("external")
 }
 
-/// The capture on `spec`, checked every `secs` seconds.
-async fn start(spec: &str, secs: u64) -> TestServer {
+/// The interval of the watchdog on the test's clock.
+const EVERY: Duration = Duration::from_secs(1);
+
+/// The capture on `spec`, checked every `secs` seconds of the clock returned with the server.
+async fn start(spec: &str, secs: u64) -> (TestServer, Arc<ManualClock>) {
     let mut cfg = Config::parse(spec).unwrap();
     cfg.watchdog_secs = secs;
-    TestServer::start_ext(&dir(), cfg).await.unwrap()
+    let clock = Arc::new(ManualClock::new());
+    let server = TestServer::start_clock(&dir(), Some(cfg), clock.clone()).await.unwrap();
+    (server, clock)
+}
+
+/// Runs `n` rounds of the watchdog, each one to its end.
+async fn rounds(clock: &ManualClock, n: u64) {
+    let checks = counter(Counter::ExtWatchdogChecks);
+    for _ in 0..n {
+        harness::turn(clock, EVERY).await;
+    }
+    assert_eq!(counter(Counter::ExtWatchdogChecks), checks + n, "one round for each interval");
 }
 
 /// A session as psql would open it: same schema, no engine marker in `application_name`.
@@ -167,9 +184,9 @@ async fn wait_ids(c: &WsClient, id: &str, want: &[&str]) {
         .unwrap_or_else(|err| panic!("{id} never showed {want:?}: {err}"));
 }
 
-/// Waits until `check` holds for the counter (a macro: `Counter` is not `Copy`).
-macro_rules! wait_counter {
-    ($which:ident, $name:expr, $check:expr) => {{
+/// Runs rounds until `check` holds for the counter (a macro: `Counter` is not `Copy`).
+macro_rules! rounds_until {
+    ($clock:expr, $which:ident, $name:expr, $check:expr) => {{
         let check = $check;
         let deadline = tokio::time::Instant::now() + WAIT;
         while !check(counter(Counter::$which)) {
@@ -179,7 +196,7 @@ macro_rules! wait_counter {
                 $name,
                 counter(Counter::$which)
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            rounds(&$clock, 1).await;
         }
     }};
 }
@@ -208,7 +225,7 @@ async fn quiesce(server: &TestServer, c: &WsClient) {
 #[tokio::test]
 async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -231,7 +248,7 @@ async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
 
     // The next round enables it again and announces the table, so the subscriber re-runs and
     // shows the row nobody recorded.
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
     wait_ids(&c, "s", &["o1"]).await;
     assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
@@ -244,6 +261,8 @@ async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
     run(&mut psql, &doc_sql("o2")).await;
     wait_ids(&c, "s", &["o1", "o2"]).await;
     assert_eq!(ext_commits(pool).await, 1);
+    // One more round, which has nothing left to announce.
+    rounds(&clock, 1).await;
     quiesce(&server, &c).await;
     assert_eq!(
         counter(Counter::ExtCommits),
@@ -256,7 +275,7 @@ async fn a_disabled_trigger_is_enabled_again_and_subscribers_re_run() {
 #[tokio::test]
 async fn a_dropped_trigger_is_created_again() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -264,7 +283,7 @@ async fn a_dropped_trigger_is_created_again() {
     let repairs = counter(Counter::ExtWatchdogRepairs);
 
     run(&mut psql, "DROP TRIGGER vitral_ext_upd ON documents").await;
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
     run(&mut psql, &doc_sql("o1")).await;
     run(
@@ -277,7 +296,7 @@ async fn a_dropped_trigger_is_created_again() {
 
     // The trigger that runs at COMMIT sits on another table.
     run(&mut psql, "DROP TRIGGER vitral_ext_flush ON ext_mark").await;
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
     assert_eq!(enabled_triggers(pool).await, 5);
     run(&mut psql, &doc_sql("o2")).await;
     wait_ids(&c, "s", &["o1", "o2"]).await;
@@ -289,7 +308,7 @@ async fn a_dropped_trigger_is_created_again() {
 #[tokio::test]
 async fn a_dropped_hint_function_is_created_again_and_no_change_is_announced() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let mut psql = raw(&server).await;
     let repairs = counter(Counter::ExtWatchdogRepairs);
@@ -297,11 +316,10 @@ async fn a_dropped_hint_function_is_created_again_and_no_change_is_announced() {
                          AND pronamespace = current_schema()::regnamespace";
 
     run(&mut psql, "DROP FUNCTION vitral_ext_hint(text, text, text[], boolean)").await;
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(count(pool, hint_function).await, 1);
     // Two more rounds after the repair: an announcement owed by it would have been made by now.
-    let checks = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+    rounds(&clock, 2).await;
     assert_eq!(hint_commits(pool).await, 0, "no write was missed, so nothing is announced");
     run(&mut psql, "SELECT vitral_ext_hint('orders', 'A')").await;
     assert_eq!(hint_commits(pool).await, 1);
@@ -311,14 +329,13 @@ async fn a_dropped_hint_function_is_created_again_and_no_change_is_announced() {
 #[tokio::test]
 async fn a_dropped_hint_function_does_not_hide_a_fingerprint_that_changed_without_an_install() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let mut psql = raw(&server).await;
     let repairs = counter(Counter::ExtWatchdogRepairs);
 
     // The watchdog has seen its own install recorded (it compares install times with it).
-    let checks = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+    rounds(&clock, 2).await;
 
     // A schema restored from a dump of an older release: every trigger is there, the recorded
     // fingerprint is not ours and is older than our install, and the hint function is missing. One
@@ -330,9 +347,8 @@ async fn a_dropped_hint_function_does_not_hide_a_fingerprint_that_changed_withou
           WHERE name = 'ext_capture'",
     )
     .await;
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
-    let rounds = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= rounds + 2);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds(&clock, 2).await;
     assert_eq!(
         count(pool, "SELECT count(*) FROM pg_proc WHERE proname = 'vitral_ext_hint' \
                       AND pronamespace = current_schema()::regnamespace")
@@ -346,7 +362,7 @@ async fn a_dropped_hint_function_does_not_hide_a_fingerprint_that_changed_withou
 #[tokio::test]
 async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -365,7 +381,7 @@ async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
          ALTER TABLE documents DISABLE TRIGGER vitral_ext_del",
     )
     .await;
-    wait_counter!(ExtWatchdogFailures, "ext_watchdog_failures", |n| n >= failures + 2);
+    rounds_until!(clock, ExtWatchdogFailures, "ext_watchdog_failures", |n| n >= failures + 2);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
     assert_eq!(enabled_triggers(pool).await, 4, "nothing was half installed");
 
@@ -375,7 +391,7 @@ async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
 
     // Once the obstacle is gone, the next round repairs it.
     run(&mut psql, "DROP FUNCTION vitral_ext_coarse(text, text)").await;
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(enabled_triggers(pool).await, 5);
     server.shutdown().await;
 }
@@ -383,7 +399,7 @@ async fn a_repair_that_fails_is_counted_and_the_engine_keeps_running() {
 #[tokio::test]
 async fn a_repair_that_committed_but_failed_its_check_is_still_announced() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -401,15 +417,15 @@ async fn a_repair_that_committed_but_failed_its_check_is_still_announced() {
         &format!("ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins; {}", doc_sql("o1")),
     )
     .await;
-    wait_counter!(ExtWatchdogFailures, "ext_watchdog_failures", |n| n > failures);
+    rounds_until!(clock, ExtWatchdogFailures, "ext_watchdog_failures", |n| n > failures);
     assert_eq!(enabled_triggers(pool).await, 5, "the install had committed");
     assert!(!FAIL_NEXT_PROBE.load(Ordering::SeqCst), "the failure was used up");
 
     // The next round finds the capture healthy and still announces: the subscriber shows the row
     // nobody recorded, once.
+    rounds(&clock, 1).await;
     wait_ids(&c, "s", &["o1"]).await;
-    let checks = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 2);
+    rounds(&clock, 2).await;
     assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
     assert_eq!(counter(Counter::ExtWatchdogFailures), failures + 1);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs, "not counted as a repair");
@@ -419,7 +435,7 @@ async fn a_repair_that_committed_but_failed_its_check_is_still_announced() {
 #[tokio::test]
 async fn a_role_that_can_create_in_the_schema_is_reported_and_nothing_stops() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -441,7 +457,7 @@ async fn a_role_that_can_create_in_the_schema_is_reported_and_nothing_stops() {
         ),
     )
     .await;
-    wait_counter!(ExtSchemaCreateExposed, "ext_schema_create_exposed", |n| n == 1);
+    rounds_until!(clock, ExtSchemaCreateExposed, "ext_schema_create_exposed", |n| n == 1);
 
     // Reported only: the engine neither stops nor takes the privilege back, and the capture works.
     run(&mut psql, &doc_sql("o1")).await;
@@ -464,14 +480,14 @@ async fn a_role_that_can_create_in_the_schema_is_reported_and_nothing_stops() {
         &format!("REVOKE CREATE ON SCHEMA {schema} FROM {role}; DROP ROLE {role}"),
     )
     .await;
-    wait_counter!(ExtSchemaCreateExposed, "ext_schema_create_exposed", |n| n == 0);
+    rounds_until!(clock, ExtSchemaCreateExposed, "ext_schema_create_exposed", |n| n == 0);
     server.shutdown().await;
 }
 
 #[tokio::test]
 async fn interval_zero_starts_no_watchdog() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 0).await;
+    let (server, clock) = start("orders", 0).await;
     let pool = server.pool();
     let mut psql = raw(&server).await;
     let (checks, repairs) = (
@@ -479,7 +495,12 @@ async fn interval_zero_starts_no_watchdog() {
         counter(Counter::ExtWatchdogRepairs),
     );
     run(&mut psql, "ALTER TABLE documents DISABLE TRIGGER vitral_ext_ins").await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Nobody ever sleeps on the clock (a watchdog does as soon as it starts), and an hour of it
+    // brings no round.
+    let sleeper = tokio::time::timeout(Duration::from_millis(500), clock.sleeping()).await;
+    assert!(sleeper.is_err(), "a watchdog is waiting for its interval");
+    clock.advance(Duration::from_secs(3_600));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(enabled_triggers(pool).await, 4, "nobody put it back");
     assert_eq!(counter(Counter::ExtWatchdogChecks), checks);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
@@ -509,7 +530,7 @@ async fn recorded_hash(pool: &PgPool) -> Option<String> {
 #[tokio::test]
 async fn a_process_with_another_configuration_is_reported_and_not_undone() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let mine = recorded_hash(pool).await.expect("installed at start");
     let (repairs, failures, errors, disagreements) = (
@@ -524,12 +545,11 @@ async fn a_process_with_another_configuration_is_reported_and_not_undone() {
     vitral::extwrites::ensure(pool, &other).await.unwrap();
     let theirs = recorded_hash(pool).await.unwrap();
     assert_ne!(theirs, mine);
-    wait_counter!(ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n > disagreements);
+    rounds_until!(clock, ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n > disagreements);
 
     // Several more rounds: this one neither reinstalls its own version nor announces anything, so
     // the two do not keep replacing each other, and the report is made once.
-    let checks = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |n| n >= checks + 3);
+    rounds(&clock, 3).await;
     assert_eq!(recorded_hash(pool).await.as_deref(), Some(theirs.as_str()));
     assert_eq!(enabled_triggers(pool).await, 5);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
@@ -546,7 +566,7 @@ async fn a_process_with_another_configuration_is_reported_and_not_undone() {
     .execute(pool)
     .await
     .unwrap();
-    wait_counter!(ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n
+    rounds_until!(clock, ExtWatchdogDisagreements, "ext_watchdog_disagreements", |n| n
         > disagreements + 1);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
     assert_eq!(hint_commits(pool).await, 0);
@@ -556,7 +576,7 @@ async fn a_process_with_another_configuration_is_reported_and_not_undone() {
 #[tokio::test]
 async fn a_fingerprint_that_is_missing_or_was_changed_without_an_install_is_installed_again() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -572,7 +592,7 @@ async fn a_fingerprint_that_is_missing_or_was_changed_without_an_install_is_inst
         .execute(pool)
         .await
         .unwrap();
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     assert_eq!(recorded_hash(pool).await.as_deref(), Some(mine.as_str()));
     wait_count(pool, "SELECT count(*) FROM commits WHERE origin = 'ext-hint'", 1).await;
 
@@ -581,7 +601,7 @@ async fn a_fingerprint_that_is_missing_or_was_changed_without_an_install_is_inst
         .execute(pool)
         .await
         .unwrap();
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs + 1);
     assert_eq!(recorded_hash(pool).await.as_deref(), Some(mine.as_str()));
     assert_eq!(counter(Counter::ExtWatchdogDisagreements), disagreements);
 
@@ -596,7 +616,7 @@ async fn a_fingerprint_that_is_missing_or_was_changed_without_an_install_is_inst
 async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_one() {
     let _one = ONE_AT_A_TIME.lock().await;
     // A pattern, so no table is named: `items` is matched only by it.
-    let server = start("*", 1).await;
+    let (server, clock) = start("*", 1).await;
     let pool = server.pool();
     let mut psql = raw(&server).await;
     let orders = "SELECT count(*) FROM index_entries WHERE table_name = 'orders'";
@@ -624,24 +644,18 @@ async fn a_repair_rebuilds_the_derived_entries_of_every_table_even_an_emptied_on
     )
     .await;
 
-    wait_counter!(ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
+    rounds_until!(clock, ExtWatchdogRepairs, "ext_watchdog_repairs", |n| n > repairs);
     wait_count(pool, orders, 1).await;
     wait_count(pool, items, 0).await;
     assert_eq!(hint_commits(pool).await, 1, "one announcement, for every table");
     server.shutdown().await;
 }
 
-/// Waits for `n` more rounds, so a reading taken after it is of a state the watchdog has looked at.
-async fn rounds(n: u64) {
-    let checks = counter(Counter::ExtWatchdogChecks);
-    wait_counter!(ExtWatchdogChecks, "ext_watchdog_checks", |c| c >= checks + n);
-}
-
 #[tokio::test]
 async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled_or_stopped() {
     let _one = ONE_AT_A_TIME.lock().await;
     drop_leftovers().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     subscribe_orders(&c, "s").await;
@@ -651,7 +665,7 @@ async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled
         counter(Counter::ExtWatchdogRepairs),
         counter(Counter::ExtWatchdogFailures),
     );
-    rounds(2).await;
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a normal install has nothing to report");
 
     let _cleanup = RoleGuard(role.clone());
@@ -672,7 +686,7 @@ async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled
         ),
     )
     .await;
-    rounds(2).await;
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0);
 
     // Another role owns a function, may write a staging table, and PUBLIC may call another.
@@ -685,8 +699,8 @@ async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
-    rounds(2).await;
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 3);
+    rounds(&clock, 2).await;
 
     // Reported only: no reinstall (it could not change an owner), no failure, no announcement; the
     // engine keeps serving and the capture still works.
@@ -716,7 +730,7 @@ async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
     assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
     server.shutdown().await;
@@ -725,7 +739,7 @@ async fn a_foreign_owner_or_an_extra_grant_is_counted_and_nothing_is_reinstalled
 #[tokio::test]
 async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_reported_only() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let pool = server.pool();
     let mut psql = raw(&server).await;
     let schema = server.schema().to_string();
@@ -733,7 +747,7 @@ async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_r
         counter(Counter::ExtWatchdogRepairs),
         counter(Counter::ExtWatchdogFailures),
     );
-    rounds(2).await;
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0);
 
     // No raw write is made while these are changed: the capture is not exercised in this state.
@@ -743,8 +757,8 @@ async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_r
          ALTER FUNCTION vitral_ext_capture_ins() SET search_path = public",
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
-    rounds(2).await;
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs, "not reinstalled");
     assert_eq!(counter(Counter::ExtWatchdogFailures), failures);
     assert_eq!(enabled_triggers(pool).await, 5);
@@ -757,7 +771,7 @@ async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_r
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
     server.shutdown().await;
 }
 
@@ -770,7 +784,7 @@ async fn a_function_that_is_not_security_definer_or_changed_its_search_path_is_r
 async fn column_privileges_and_pg_write_all_data_are_counted() {
     let _one = ONE_AT_A_TIME.lock().await;
     drop_leftovers().await;
-    let server = start("orders", 1).await;
+    let (server, clock) = start("orders", 1).await;
     let mut psql = raw(&server).await;
     let role = format!("\"ext_wc_{}\"", server.schema());
     let (repairs, failures) = (
@@ -788,15 +802,15 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
         ),
     )
     .await;
-    rounds(2).await;
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0, "a writer's columns on documents are its own");
     assert_eq!(counter(Counter::ExtOwnerWarnings), 0);
 
     // A member of the predefined role: a warning, counted apart, and no problem. The gauge of
     // the problems stays at 0, so a problem that comes later changes it.
     run(&mut psql, &format!("GRANT pg_write_all_data TO {role}")).await;
-    wait_counter!(ExtOwnerWarnings, "ext_owner_warnings", |n| n == 1);
-    rounds(2).await;
+    rounds_until!(clock, ExtOwnerWarnings, "ext_owner_warnings", |n| n == 1);
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 0, "accepting the member leaves the alert resolved");
     // A start-up goes on (the install is unchanged, so no DDL runs): it warns, it does not refuse.
     vitral::extwrites::ensure(server.pool(), &Config::parse("orders").unwrap())
@@ -811,8 +825,8 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
-    rounds(2).await;
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 2);
+    rounds(&clock, 2).await;
     assert_eq!(counter(Counter::ExtOwnerProblems), 2);
     assert_eq!(counter(Counter::ExtOwnerWarnings), 1);
     assert_eq!(counter(Counter::ExtWatchdogRepairs), repairs);
@@ -826,10 +840,10 @@ async fn column_privileges_and_pg_write_all_data_are_counted() {
         ),
     )
     .await;
-    wait_counter!(ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
+    rounds_until!(clock, ExtOwnerProblems, "ext_owner_problems", |n| n == 0);
     assert_eq!(counter(Counter::ExtOwnerWarnings), 1, "the member is still there");
     run(&mut psql, &format!("REVOKE pg_write_all_data FROM {role}")).await;
-    wait_counter!(ExtOwnerWarnings, "ext_owner_warnings", |n| n == 0);
+    rounds_until!(clock, ExtOwnerWarnings, "ext_owner_warnings", |n| n == 0);
     server.shutdown().await;
 }
 

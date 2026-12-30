@@ -12,11 +12,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::clock::Clock;
 use crate::metrics::{self, BUCKETS, Counter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1247,6 +1248,7 @@ pub struct Probe {
     backup_file: Option<PathBuf>,
     db_cores: f64,
     cores: f64,
+    clock: Arc<dyn Clock>,
     start: Instant,
     worker: bool,
     /// Measures database, disk, and backup (shared by every process): only one should do it.
@@ -1285,7 +1287,7 @@ impl Probe {
         let tenants = totals.into_iter().map(|(t, c, b, _)| (t, (c, b))).collect();
         let counts = |h: &metrics::Hist| Some(h.counts());
         Sample {
-            at: self.start.elapsed().as_secs_f64(),
+            at: self.clock.now().saturating_duration_since(self.start).as_secs_f64(),
             calls: metrics::counter(Counter::ClientCalls),
             errors: metrics::counter(Counter::ClientErrors),
             ack: counts(metrics::MUTATION_TOTAL.get(metrics::Path::Client)),
@@ -1321,12 +1323,14 @@ impl Probe {
     }
 }
 
-/// Starts the alert loop (if `from_env` returned a configuration).
+/// Starts the alert loop (if `from_env` returned a configuration). `clock` times the rounds and the
+/// snapshots.
 pub fn spawn(
     cfg: Config,
     pool: &sqlx::PgPool,
     file_root: PathBuf,
     worker: bool,
+    clock: Arc<dyn Clock>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
@@ -1377,7 +1381,8 @@ pub fn spawn(
             backup_file: cfg.backup_file.clone(),
             db_cores: cfg.db_cores.unwrap_or(cores),
             cores,
-            start: Instant::now(),
+            start: clock.now(),
+            clock: clock.clone(),
             worker,
             shared: cfg.shared.unwrap_or(worker),
         };
@@ -1397,7 +1402,7 @@ pub fn spawn(
         };
         ev.eval(first);
         loop {
-            if or_cancel(&mut cancel, tokio::time::sleep(cfg.interval))
+            if or_cancel(&mut cancel, clock.sleep(cfg.interval))
                 .await
                 .is_none()
             {

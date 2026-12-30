@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::clock::{self, Clock, ManualClock};
 use crate::db;
 use crate::node::runtime::NodeRuntime;
 use crate::server;
@@ -50,7 +51,7 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
-        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off()).await
+        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off(), clock::system()).await
     }
 
     /// Push mode with the Node tier configured (never read from the environment).
@@ -62,6 +63,7 @@ impl TestServer {
             crate::deploy::ScenesSource::Push,
             None,
             node,
+            clock::system(),
         )
         .await
     }
@@ -70,13 +72,24 @@ impl TestServer {
     /// engine's sessions carry the marker `application_name` the triggers skip, followed by the
     /// schema name so the engine can still be told apart in `pg_stat_activity`.
     pub async fn start_ext(dir: &Path, ext: crate::extwrites::Config) -> Result<Self, String> {
+        Self::start_clock(dir, Some(ext), clock::system()).await
+    }
+
+    /// `start_ext` (or `start` with no worker, if `ext` is `None`) with the clock that times the
+    /// rounds of the alerts and of the external-writes watchdog: see [`turn`].
+    pub async fn start_clock(
+        dir: &Path,
+        ext: Option<crate::extwrites::Config>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         Self::start_inner(
             dir,
             false,
             crate::access::Mode::Enforce,
             crate::deploy::ScenesSource::Dir,
-            Some(ext),
+            ext,
             NodeRuntime::off(),
+            clock,
         )
         .await
     }
@@ -88,6 +101,7 @@ impl TestServer {
         source: crate::deploy::ScenesSource,
         ext: Option<crate::extwrites::Config>,
         node: NodeRuntime,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
@@ -132,6 +146,7 @@ impl TestServer {
                     source,
                     ext,
                     node,
+                    clock,
                 )
                 .await
             }
@@ -240,6 +255,7 @@ impl TestServer {
             crate::deploy::ScenesSource::Dir,
             ext,
             NodeRuntime::off(),
+            clock::system(),
         )
         .await?;
         let listener = match server::serve(engine.clone(), "127.0.0.1:0").await {
@@ -285,6 +301,20 @@ impl Drop for TestServer {
         }
         let _ = std::fs::remove_dir_all(&file_root);
     }
+}
+
+/// One round of the loop that sleeps `every` on `clock` (the alerts or the watchdog of the engine
+/// started with it). Waits until the loop is asleep, so the advance is not lost on a round still
+/// running, then until it sleeps again: the round is over when this returns.
+pub async fn turn(clock: &ManualClock, every: Duration) {
+    let round = async {
+        clock.sleeping().await;
+        clock.advance(every);
+        clock.sleeping().await;
+    };
+    tokio::time::timeout(Duration::from_secs(30), round)
+        .await
+        .expect("the loop did not go back to sleep");
 }
 
 pub fn scenes_dir() -> PathBuf {
