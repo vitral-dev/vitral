@@ -29,6 +29,7 @@ pub mod auth_session;
 pub mod auth_totp;
 pub mod backup;
 pub mod client;
+pub mod clock;
 pub mod cpu;
 pub mod cmd;
 pub mod codegen;
