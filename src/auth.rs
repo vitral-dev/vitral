@@ -4,7 +4,10 @@
 
 #[path = "auth_native.rs"]
 mod auth_native;
-pub use auth_native::{EmergencyRotation, emergency_rotate_signing_key, rotate_signing_key};
+pub use auth_native::{
+    EmergencyRotation, emergency_rotate_signing_key, emergency_rotate_signing_key_with,
+    rotate_signing_key, rotate_signing_key_with,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -299,7 +302,7 @@ impl AuthConfig {
     }
 
     /// Creates the issuer and the key the first time. Without `VITRAL_MASTER_KEY` native auth stays off
-    /// and the process keeps going. A malformed master key has already failed in `envvars::load`.
+    /// and the process keeps going. A malformed master key has already failed in `envvars::load_as`.
     pub async fn activate_native(
         &mut self,
         pool: &sqlx::PgPool,

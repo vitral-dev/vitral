@@ -1,11 +1,11 @@
 //! `/admin/auth/*`: who gets in, reads, revoke, disable, reveal and the audit log.
 //! Each test opens its own schema. Never prints tokens, passwords or full emails.
-#![allow(clippy::await_holding_lock)]
 
 use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::harness::{self, WsClient};
 
 fn users_url(base: &str) -> String {
@@ -15,8 +15,6 @@ fn users_url(base: &str) -> String {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn credential_matrix() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     seed_password_user(&server, "usr_a", "ana@x.test").await;
@@ -96,8 +94,7 @@ async fn credential_matrix() {
     off.shutdown().await;
 
     // Without `VITRAL_ADMIN_TOKEN` the routes do not exist.
-    remove_var("VITRAL_ADMIN_TOKEN");
-    let (_scene, closed) = start_native().await;
+    let (_scene, closed) = start_native_with(key_settings()).await;
     let base = http_base(&closed);
     let (_, closed_key) = admin_key(&closed, "console", "auth:admin").await;
     for (method, path) in vitral::auth_admin::ROUTES {
@@ -110,8 +107,6 @@ async fn credential_matrix() {
 
 #[tokio::test]
 async fn list_pages_stably_and_email_filter_is_exact() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -219,8 +214,6 @@ fn closed(client: &WsClient, id: &str) -> bool {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn revoke_disable_enable_and_reveal() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -390,8 +383,6 @@ async fn revoke_disable_enable_and_reveal() {
 
 #[tokio::test]
 async fn admin_token_recorded_as_actor() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     seed_password_user(&server, "usr_t", "tomas@x.test").await;
@@ -408,8 +399,6 @@ async fn admin_token_recorded_as_actor() {
 
 #[tokio::test]
 async fn disable_between_check_and_insert_leaves_no_session() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -482,8 +471,6 @@ async fn disable_between_check_and_insert_leaves_no_session() {
 
 #[tokio::test]
 async fn disable_and_revoke_all_return_200_if_sequencing_fails() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -492,7 +479,7 @@ async fn disable_and_revoke_all_return_200_if_sequencing_fails() {
     let (_, _access_b) = seed_session(&server, "usr_n", "refresh-test-sequence-b01").await;
     let tab = subscribed(&server, &access_a, "n").await;
 
-    vitral::subscribe::test_fail_next_admin_settle();
+    server.engine.test_fail_next_admin_settle();
     let all = post(&format!("{base}/admin/auth/users/usr_n/sessions/revoke"), ADMIN, "{}").await;
     assert_eq!(all.status, 200, "{}", all.text);
     assert_eq!(all.body["revoked"], 2);
@@ -514,7 +501,7 @@ async fn disable_and_revoke_all_return_200_if_sequencing_fails() {
     }
 
     let _ = seed_session(&server, "usr_n", "refresh-test-sequence-c01").await;
-    vitral::subscribe::test_fail_next_admin_settle();
+    server.engine.test_fail_next_admin_settle();
     let disabled = post(&format!("{base}/admin/auth/users/usr_n/disable"), ADMIN, "{}").await;
     assert_eq!(disabled.status, 200, "{}", disabled.text);
     assert_eq!(disabled.body["revokedSessions"], 1);
@@ -543,8 +530,6 @@ fn lookup_rows(meta_action: &str) -> String {
 
 #[tokio::test]
 async fn email_lookup_is_audited_and_stays_out_of_the_url() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -680,11 +665,12 @@ fn assert_hidden(label: &str, reply: &support::Reply, id: &str) {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn user_id_with_at_sign_never_leaks_raw() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     // For the import at the end: the switch is read at startup.
-    set_var("VITRAL_AUTH_IMPORT", "1");
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        auth_import: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     let at = "mario.id@example.com";
@@ -860,8 +846,6 @@ async fn user_id_with_at_sign_never_leaks_raw() {
 
 #[tokio::test]
 async fn not_found_and_method_not_allowed_do_not_store() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let (_, auth_key) = admin_key(&server, "auth-console", "auth:admin").await;
@@ -907,8 +891,7 @@ async fn not_found_and_method_not_allowed_do_not_store() {
     server.shutdown().await;
 
     // An engine that started without the token: nothing is mounted, so everything is 404.
-    remove_var("VITRAL_ADMIN_TOKEN");
-    let (_scene, closed) = start_native().await;
+    let (_scene, closed) = start_native_with(key_settings()).await;
     let base = http_base(&closed);
     let (_, closed_key) = admin_key(&closed, "auth-console", "auth:admin").await;
     for token in [closed_key.as_str(), ADMIN] {

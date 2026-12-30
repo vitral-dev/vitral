@@ -1,16 +1,15 @@
 //! Native auth: stable issuer, encrypted ES256 key, JWKS and rotation.
 //! There is no sign-in. A native token only verifies if the session exists: these tests open it
 //! with the internal helper. The test master key is the one from `tests/envvars.rs`.
-#![allow(clippy::await_holding_lock)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use crate::support::{TEST_MASTER_KEY, boot_engine, key_settings};
 use serde_json::{Map, Value, json};
-use vitral::access::Mode;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth::{AuthConfig, AuthFail};
 use vitral::harness::TestServer;
 use vitral::subscribe::Engine;
-use crate::support::{env_lock, set_master_key, TEST_MASTER_KEY};
 
 const PROVIDER_ISS: &str = "https://idp.example";
 const NATIVE_AUD: &str = "native-app";
@@ -34,10 +33,6 @@ const NATIVE_ONLY: &str = r#"{
   "providers": [],
   "allowedOrigins": ["https://app.test"]
 }"#;
-
-fn clear_master_key() {
-    unsafe { std::env::remove_var("VITRAL_MASTER_KEY") };
-}
 
 struct Scene {
     path: PathBuf,
@@ -84,7 +79,13 @@ impl Schema {
     }
 
     async fn boot(&self) -> Result<Arc<Engine>, String> {
-        Engine::boot_with(self.pool.clone(), &self.scene.path, false, self.file_root.clone(), Mode::Enforce).await
+        boot_engine(
+            self.pool.clone(),
+            &self.scene.path,
+            self.file_root.clone(),
+            key_settings(),
+        )
+        .await
     }
 }
 
@@ -231,8 +232,6 @@ fn assert_ciphertext_is_not_pem(key: &KeyMaterial) {
 
 #[tokio::test]
 async fn startup_creates_issuer_and_key_and_second_startup_keeps_them() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let schema = Schema::create(WITH_PROVIDER).await;
     let engine = schema.boot().await.unwrap();
     let first = read_current(&schema.pool).await;
@@ -250,10 +249,17 @@ async fn startup_creates_issuer_and_key_and_second_startup_keeps_them() {
     drop(engine);
 
     let url = std::env::var("DATABASE_URL").unwrap();
-    let (pool2, _) = vitral::db::pool_for_app(&url, &schema.name, &schema.name).await.unwrap();
-    let engine2 = Engine::boot_with(pool2, &schema.scene.path, false, schema.file_root.clone(), Mode::Enforce)
+    let (pool2, _) = vitral::db::pool_for_app(&url, &schema.name, &schema.name)
         .await
         .unwrap();
+    let engine2 = boot_engine(
+        pool2,
+        &schema.scene.path,
+        schema.file_root.clone(),
+        key_settings(),
+    )
+    .await
+    .unwrap();
     let second = read_current(engine2.pool()).await;
     assert_eq!(second.issuer, first.issuer);
     assert_eq!(second.kid, first.kid);
@@ -274,10 +280,10 @@ async fn startup_creates_issuer_and_key_and_second_startup_keeps_them() {
 
 #[tokio::test]
 async fn public_jwks_and_native_token_without_provider() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let scene = Scene::new(WITH_PROVIDER);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let (status, body, cache) = get_jwks(&base).await;
     assert_eq!(status, 200, "{body}");
@@ -331,10 +337,10 @@ async fn public_jwks_and_native_token_without_provider() {
 
 #[tokio::test]
 async fn rotate_keeps_previous_key_during_overlap() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let scene = Scene::new(NATIVE_ONLY);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     let base = http_base(&server.url);
     let profile = Map::new();
     open_session(server.pool(), "ana", "sess-1").await;
@@ -399,8 +405,6 @@ async fn rotate_keeps_previous_key_during_overlap() {
 
 #[tokio::test]
 async fn rotate_with_other_master_key_does_not_touch_current() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let schema = Schema::create(NATIVE_ONLY).await;
     let engine = schema.boot().await.unwrap();
     let before = read_current(&schema.pool).await;
@@ -415,8 +419,10 @@ async fn rotate_with_other_master_key_does_not_touch_current() {
     // 32 valid bytes, different from the key that encrypted the current one.
     const WRONG_MASTER_KEY: &str =
         "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
-    unsafe { std::env::set_var("VITRAL_MASTER_KEY", WRONG_MASTER_KEY) };
-    let err = vitral::auth::rotate_signing_key(&schema.pool).await.unwrap_err();
+    let wrong = vitral::envvars::parse_key(WRONG_MASTER_KEY).unwrap();
+    let err = vitral::auth::rotate_signing_key_with(&schema.pool, &wrong)
+        .await
+        .unwrap_err();
     assert!(err.contains("could not decrypt"), "{err}");
     assert!(!err.contains("BEGIN"), "{err}");
     assert!(!err.contains(TEST_MASTER_KEY), "{err}");
@@ -434,16 +440,15 @@ async fn rotate_with_other_master_key_does_not_touch_current() {
     assert_eq!(after.nonce, before.nonce);
     assert_eq!(after.ciphertext, before.ciphertext);
 
-    set_master_key();
     engine.request_shutdown();
 }
 
 #[tokio::test]
 async fn without_master_key_native_remains_off() {
-    let _env = env_lock().lock().await;
-    clear_master_key();
     let scene = Scene::new(NATIVE_ONLY);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, AuthAdminConfig::default())
+        .await
+        .unwrap();
     assert!(server.engine.auth().native_requested());
     assert!(!server.engine.auth().enabled());
     let base = http_base(&server.url);
@@ -469,8 +474,6 @@ async fn without_master_key_native_remains_off() {
 
 #[tokio::test]
 async fn issuer_equal_to_provider_does_not_start() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let schema = Schema::create(WITH_PROVIDER).await;
     vitral::db::apply_schema(&schema.pool).await.unwrap();
     sqlx::query("INSERT INTO auth_issuer (issuer) VALUES ($1)")
@@ -504,8 +507,6 @@ async fn issuer_equal_to_provider_does_not_start() {
 
 #[tokio::test]
 async fn issuer_with_pipe_does_not_start() {
-    let _env = env_lock().lock().await;
-    set_master_key();
     let schema = Schema::create(WITH_PROVIDER).await;
     vitral::db::apply_schema(&schema.pool).await.unwrap();
     let rejected = sqlx::query("INSERT INTO auth_issuer (issuer) VALUES ('bad|iss')")

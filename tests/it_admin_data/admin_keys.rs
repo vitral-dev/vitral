@@ -3,15 +3,14 @@
 //! A `vtk_` key does not open `/admin/data`.
 use std::time::Duration;
 
+use crate::support::{ADMIN, settings, write_settings};
 use axum::http::{HeaderMap, header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vitral::adminkeys::{self, Scope};
-use vitral::auth_config::AuthAdminConfig;
 use vitral::databrowse::{self, CallerFail, DataCallerKind};
 use vitral::harness::TestServer;
 use vitral::sqlread::{self, quote_ident};
-use crate::support::{ADMIN, init, lock};
 
 fn dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlread")
@@ -74,9 +73,9 @@ async fn call(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn create_list_revoke_secret_shown_once_and_name_validated() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -322,9 +321,9 @@ async fn create_list_revoke_secret_shown_once_and_name_validated() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn vak_reads_but_cannot_administer_vtk_cannot_read_and_revoke_is_immediate() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -583,14 +582,9 @@ async fn vak_reads_but_cannot_administer_vtk_cannot_read_and_revoke_is_immediate
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn auth_admin_is_minted_and_opens_neither_documents_nor_writes() {
-    let _guard = lock().lock().await;
-    // Explicit settings: neither the token nor the writes switch comes from the environment.
-    let config = AuthAdminConfig {
-        admin_token: Some(ADMIN.into()),
-        data_browser_writes: true,
-        ..Default::default()
-    };
-    let server = TestServer::start_with_config(&dir(), false, config).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, write_settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();

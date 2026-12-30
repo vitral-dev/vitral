@@ -2,17 +2,14 @@
 //! Every write in the scene lands its document, its `members` row and its `orgs_audit` row in a
 //! single commit; if the audit fails, nothing remains. Runs against real Postgres with provider JWTs
 //! (with `email` and `email_verified`); the native test uses native auth with refresh (E1).
-//!
-//! Every test takes the same lock: the native one sets `VITRAL_MASTER_KEY` in the process
-//! environment, and no other test may read the environment meanwhile.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use vitral::apikeys;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::harness::{TestServer, WsClient};
-use crate::support::env_lock as lock;
 
 use crate::support as native;
 
@@ -157,11 +154,15 @@ impl Env {
     }
 
     async fn start_with(files: &[(&str, &str)]) -> Result<Self, String> {
+        Self::start_config(files, AuthAdminConfig::default()).await
+    }
+
+    async fn start_config(files: &[(&str, &str)], config: AuthAdminConfig) -> Result<Self, String> {
         let dir = Self::dir();
         for (name, text) in files {
             std::fs::write(dir.join(name), text).unwrap();
         }
-        match TestServer::start(&dir, false).await {
+        match TestServer::start_with_config(&dir, false, config).await {
             Ok(server) => Ok(Self { server, dir }),
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -172,15 +173,18 @@ impl Env {
 
     /// The scene, another scene that uses `requireMember` (`board.ts`), the email hook and the probe.
     async fn start() -> Self {
-        Self::start_with(&[
+        Self::start_full(AuthAdminConfig::default()).await
+    }
+
+    async fn start_full(config: AuthAdminConfig) -> Self {
+        let files = [
             ("orgs.ts", ORGS),
             ("board.ts", BOARD),
             ("orgs_hook.ts", HOOK),
             ("probe.ts", PROBE),
             ("auth.config.json", AUTH_CONFIG),
-        ])
-        .await
-        .unwrap()
+        ];
+        Self::start_config(&files, config).await.unwrap()
     }
 
     async fn project(&self) -> WsClient {
@@ -349,7 +353,6 @@ async fn role_of(env: &Env, org: &str, sub: &str) -> Option<String> {
 /// scene's `requireMember`.
 #[tokio::test]
 async fn each_write_and_its_audit_share_one_commit() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let ana = env.user("ana").await;
 
@@ -465,7 +468,6 @@ async fn each_write_and_its_audit_share_one_commit() {
 /// no members row, no job, and no invitation status change.
 #[tokio::test]
 async fn failed_audit_leaves_nothing() {
-    let _lock = lock().lock().await;
     let env = Env::start_with(&[
         ("orgs.ts", ORGS),
         ("orgs_hook.ts", HOOK),
@@ -529,7 +531,6 @@ async fn failed_audit_leaves_nothing() {
 /// Without the `orgs:sendInvitation` hook, inviting fails (`function not registered`) and writes nothing.
 #[tokio::test]
 async fn invite_without_email_hook_writes_nothing() {
-    let _lock = lock().lock().await;
     let env = Env::start_with(&[("orgs.ts", ORGS), ("auth.config.json", AUTH_CONFIG)])
         .await
         .unwrap();
@@ -547,7 +548,6 @@ async fn invite_without_email_hook_writes_nothing() {
 /// `orgs.ts` alongside `members.ts` fails to start, in either file order.
 #[tokio::test]
 async fn orgs_does_not_load_with_members() {
-    let _lock = lock().lock().await;
     for (first, second) in [("a_members.ts", "b_orgs.ts"), ("b_members.ts", "a_orgs.ts")] {
         let (members_name, orgs_name) = (first, second);
         let err = match Env::start_with(&[
@@ -571,7 +571,6 @@ async fn orgs_does_not_load_with_members() {
 /// change is undone with the project key before the next case.
 #[tokio::test]
 async fn permission_matrix() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let key = env.project().await;
     let ana = env.user("ana").await;
@@ -714,7 +713,6 @@ async fn permission_matrix() {
 /// verified email. The secret lives only in the job args.
 #[tokio::test]
 async fn invitations() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let ana = env.user("ana").await;
     let org = create(&ana, "Acme", "acme").await;
@@ -859,7 +857,6 @@ async fn invitations() {
 /// slug: in each case one wins and the other fails.
 #[tokio::test]
 async fn concurrency_leaves_one_winner() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let ana = env.user("ana").await;
     let org = create(&ana, "Acme", "acme").await;
@@ -917,7 +914,6 @@ async fn concurrency_leaves_one_winner() {
 /// An owner with a composite role counts as another owner.
 #[tokio::test]
 async fn last_owner() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let key = env.project().await;
     let ana = env.user("ana").await;
@@ -957,7 +953,6 @@ async fn last_owner() {
 /// `orgs:get` subscription.
 #[tokio::test]
 async fn subscriptions_follow_membership() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let ana = env.user("ana").await;
     let org = create(&ana, "Acme", "acme").await;
@@ -1001,7 +996,6 @@ async fn subscriptions_follow_membership() {
 /// Input validation, the delete cap and the per-user org cap.
 #[tokio::test]
 async fn inputs_and_caps() {
-    let _lock = lock().lock().await;
     let env = Env::start().await;
     let key = env.project().await;
     let ana = env.user("ana").await;
@@ -1056,14 +1050,14 @@ async fn inputs_and_caps() {
 /// (E1: the verified email stays in the token) and accepts the invitation.
 #[tokio::test]
 async fn native_user_accepts_after_refresh() {
-    let _lock = lock().lock().await;
-    let _env = native::EnvGuard::take();
     let dir = Env::dir();
     std::fs::write(dir.join("auth.config.json"), native::config(Some(&["password"]))).unwrap();
     std::fs::write(dir.join("admin.ts"), native::SCENE).unwrap();
     std::fs::write(dir.join("orgs.ts"), ORGS).unwrap();
     std::fs::write(dir.join("orgs_hook.ts"), HOOK).unwrap();
-    let server = TestServer::start(&dir, false).await.unwrap();
+    let server = TestServer::start_with_config(&dir, false, native::settings())
+        .await
+        .unwrap();
     let env = Env { server, dir };
     let base = native::http_base(&env.server);
 
@@ -1101,7 +1095,6 @@ async fn native_user_accepts_after_refresh() {
 /// A non-boolean `protected` is a load error.
 #[tokio::test]
 async fn non_boolean_protected_fails_to_load() {
-    let _lock = lock().lock().await;
     let scene = r#"defineTable("t", {}, { protected: "yes" });"#;
     let err = Env::start_with(&[("t.ts", scene)]).await.err().expect("should not have loaded");
     assert!(err.contains("protected must be a boolean"), "{err}");
@@ -1119,10 +1112,11 @@ fn forged_hash(org: &str, inv: &str, token: &str) -> String {
 /// the org tables: a hand-written invitation would grant `owner`. The scene can still write.
 #[tokio::test]
 async fn data_write_key_cannot_forge_invitations_or_roles() {
-    let _lock = lock().lock().await;
-    let _env = native::EnvGuard::take();
-    native::set_var("VITRAL_DATA_BROWSER_WRITES", "1");
-    let env = Env::start().await;
+    let env = Env::start_full(AuthAdminConfig {
+        data_browser_writes: true,
+        ..native::settings()
+    })
+    .await;
     let base = native::http_base(&env.server);
     let (_, vak) = native::admin_key(&env.server, "editor", "data:write").await;
     const MALLORY_TOKEN: &str = "MALL0RY0000000000000000000000000";

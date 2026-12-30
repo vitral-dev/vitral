@@ -1,19 +1,18 @@
 //! `/admin/data/*`: catalog, pages, filters, counts, the browser role and the index plan.
 //!
-//! The tests in this binary share the process (token, semaphore, limit variables). They run
-//! serially. The 404 without a token and the 429 live in other binaries.
+//! The 404 without a token and the 429 live in other binaries.
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::support::{ADMIN, settings};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
-use vitral::databrowse::{self, Dir};
+use vitral::databrowse::{self, Dir, TestHooks};
 use vitral::databrowse_write::HIDDEN_TABLE_PREFIX;
 use vitral::harness::{TestServer, WsClient};
-use vitral::sqlread::{self, quote_ident, quote_literal};
 use vitral::sqldoor::{self, Deny, RoleInfo};
-use crate::support::{ADMIN, init, lock};
+use vitral::sqlread::{self, quote_ident, quote_literal};
 
 fn dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlread")
@@ -91,22 +90,12 @@ async fn ids_sql(pool: &PgPool, order: &str) -> Vec<String> {
         .unwrap()
 }
 
-struct EnvReset(&'static [&'static str]);
-
-impl Drop for EnvReset {
-    fn drop(&mut self) {
-        for key in self.0 {
-            unsafe { std::env::remove_var(key) };
-        }
-    }
-}
-
 #[tokio::test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn catalog_pages_filters_row_count_and_isolation() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -637,14 +626,11 @@ async fn catalog_pages_filters_row_count_and_isolation() {
     );
 
     {
-        let _reset = EnvReset(&[
-            "VITRAL_DATA_BROWSER_STATEMENT_MS",
-            "VITRAL_DATA_BROWSER_TEST_SLEEP_MS",
-        ]);
-        unsafe {
-            std::env::set_var("VITRAL_DATA_BROWSER_STATEMENT_MS", "200");
-            std::env::set_var("VITRAL_DATA_BROWSER_TEST_SLEEP_MS", "2000");
-        }
+        server.set_browser_hooks(TestHooks {
+            statement_ms: Some(200),
+            sleep_ms: Some(2000),
+            ..Default::default()
+        });
         let (status, timed, _) = post(&http, &rows_url, &json!({"limit": 50})).await;
         assert_eq!(status, 504, "{timed}");
         assert_eq!(code(&timed), "query_timeout");
@@ -658,6 +644,7 @@ async fn catalog_pages_filters_row_count_and_isolation() {
         assert!(counted["value"].is_null(), "{counted}");
         assert_eq!(counted["exact"], false);
         assert_eq!(counted["capped"], false);
+        server.set_browser_hooks(TestHooks::default());
     }
 
     // Exclusive `LOCK TABLE`: the page SELECT asks for AccessShareLock, waits and fails on
@@ -685,9 +672,9 @@ async fn catalog_pages_filters_row_count_and_isolation() {
 
 #[tokio::test]
 async fn undeclared_table_fails_on_lock_timeout() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -734,9 +721,9 @@ fn ids_of(page: &Value) -> Vec<String> {
 
 #[tokio::test]
 async fn default_page_plan_uses_index() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();
@@ -827,6 +814,9 @@ async fn default_page_plan_uses_index() {
         cell_plan.contains("documents_pkey"),
         "the cell read does not use documents_pkey:\n{cell_plan}"
     );
+    // Before the shutdown: its `DROP SCHEMA` waits for the locks of this transaction, and meanwhile
+    // no other test's server can start (`CREATE INDEX CONCURRENTLY` waits for every open snapshot).
+    tx.rollback().await.unwrap();
     server.shutdown().await;
 }
 
@@ -854,7 +844,6 @@ async fn explain_text(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, query: &da
 
 #[tokio::test]
 async fn browser_role_works_for_non_superuser_createrole_engine() {
-    let _guard = lock().lock().await;
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is required");
     let admin = vitral::db::admin_pool(&url).await.expect("DATABASE_URL is not a superuser");
     let suffix = ulid::Ulid::new().to_string().to_ascii_lowercase();
@@ -959,6 +948,7 @@ async fn createrole_engine(admin: &PgPool, url: &str, dbname: &str, engine_name:
         &registry,
         "appnotes",
         &databrowse::RowsRequest::default(),
+        &TestHooks::default(),
     )
     .await
     .map_err(|err| format!("{err:?}"))?;
@@ -989,9 +979,9 @@ async fn createrole_engine(admin: &PgPool, url: &str, dbname: &str, engine_name:
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn version_rises_with_mutation_and_role_cannot_read_documents() {
-    let _guard = lock().lock().await;
-    init();
-    let server = TestServer::start(&dir(), false).await.unwrap();
+    let server = TestServer::start_with_config(&dir(), false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let http = client();
     let pool = server.pool();

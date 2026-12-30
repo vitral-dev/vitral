@@ -145,7 +145,14 @@ pub async fn env_put(
     if let Err(err) = crate::envvars::validate_name(&name).and_then(|_| crate::envvars::validate_value(&name, &value)) {
         return fail(StatusCode::BAD_REQUEST, &err);
     }
-    if let Err(err) = crate::envvars::set(engine.pool(), &name, &value).await {
+    if let Err(err) = crate::envvars::set_as(
+        engine.pool(),
+        &engine.auth_admin_config().master_key,
+        &name,
+        &value,
+    )
+    .await
+    {
         if crate::envvars::is_limit_error(&err) {
             return fail(StatusCode::BAD_REQUEST, &err);
         }

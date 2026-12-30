@@ -1,6 +1,5 @@
 //! Emergency key rotation: the old keys are gone at once, every session is revoked and the live
 //! subscriptions are cut. Never prints tokens, passwords or key material.
-#![allow(clippy::await_holding_lock)]
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -14,7 +13,6 @@ use vitral::auth::AuthFail;
 use vitral::deploy::ScenesSource;
 use vitral::envvars;
 use vitral::harness::{self, TestServer, WsClient};
-use vitral::subscribe::Engine;
 
 const WRONG_MASTER_KEY: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 
@@ -129,10 +127,10 @@ async fn wait_closed(client: &WsClient, id: &str) {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn emergency_rotation_rejects_old_tokens_and_revokes_everyone() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let scene = scene();
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings())
+        .await
+        .unwrap();
     let base = http_base(&server);
     let pool = server.pool();
     seed_password_user(&server, "usr_a", "ana@x.test").await;
@@ -247,8 +245,6 @@ async fn emergency_rotation_rejects_old_tokens_and_revokes_everyone() {
 
 #[tokio::test]
 async fn emergency_rotation_refusals_change_nothing() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start(Some(&["password"])).await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -274,11 +270,15 @@ async fn emergency_rotation_refusals_change_nothing() {
     assert!(!wrong.dump().contains(WRONG_MASTER_KEY) && !wrong.dump().contains(TEST_MASTER_KEY));
     assert_eq!(stored_secret(pool).await, foreign, "the refused rotation touched the key");
     store_secret(pool, &original).await;
-    // The CLI has no engine: it reads the environment.
-    set_var("VITRAL_MASTER_KEY", WRONG_MASTER_KEY);
-    let err = vitral::auth::emergency_rotate_signing_key(pool).await.unwrap_err();
-    assert!(err.contains("could not decrypt") && !err.contains(WRONG_MASTER_KEY), "{err}");
-    set_master_key();
+    // The CLI has no engine: it brings its own master key.
+    let foreign_key = envvars::parse_key(WRONG_MASTER_KEY).unwrap();
+    let err = vitral::auth::emergency_rotate_signing_key_with(pool, &foreign_key)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("could not decrypt") && !err.contains(WRONG_MASTER_KEY),
+        "{err}"
+    );
 
     assert_eq!(stored_kids(pool).await, before);
     assert_eq!(open_sessions(pool).await, 1);
@@ -291,8 +291,6 @@ async fn emergency_rotation_refusals_change_nothing() {
 /// revocation of thousands of sessions is split into several commits.
 #[tokio::test]
 async fn emergency_rotation_waits_for_sign_ins_in_progress() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let (_scene, server) = start(Some(&["password"])).await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -338,8 +336,6 @@ async fn emergency_rotation_waits_for_sign_ins_in_progress() {
 /// schema, so the test has its own database.
 #[tokio::test]
 async fn cli_rotates_with_and_without_emergency() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
     let url = std::env::var("DATABASE_URL").unwrap();
     let admin = vitral::db::admin_pool(&url).await.unwrap();
     let name = format!("vitral_incident_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
@@ -357,6 +353,7 @@ async fn cli_rotates_with_and_without_emergency() {
                         .args(["auth", "rotate-key"])
                         .args(args)
                         .env("DATABASE_URL", own)
+                        .env("VITRAL_MASTER_KEY", TEST_MASTER_KEY)
                         .output()
                         .unwrap()
                 })
@@ -370,8 +367,12 @@ async fn cli_rotates_with_and_without_emergency() {
     let (pool, _) = vitral::db::pool_for(&own, "public").await.unwrap();
     let files = scene.path.join("files");
     std::fs::create_dir_all(&files).unwrap();
-    let engine = Engine::boot_with(pool.clone(), &scene.path, false, files, Mode::Enforce).await.unwrap();
-    let listener = vitral::server::serve(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let engine = boot_engine(pool.clone(), &scene.path, files, settings())
+        .await
+        .unwrap();
+    let listener = vitral::server::serve(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let ws = format!("ws://127.0.0.1:{}/", listener.port);
     vitral::auth_session::create_session_with(
         &pool,

@@ -1,11 +1,11 @@
 //! Redacted view in the data browser: `_auth.users` and `_auth.sessions`.
 //! Who can see it, masked cells, pagination, rejected filters and sorts, writes, reveal.
-#![allow(clippy::await_holding_lock)]
 
 use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
+use vitral::auth_config::AuthAdminConfig;
 
 const BULLETS: &str = "\u{2022}\u{2022}\u{2022}";
 
@@ -21,12 +21,12 @@ fn names(body: &Value) -> Vec<String> {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn redacted_view() {
-    let _env = env_lock().lock().await;
-    let _guard = EnvGuard::take();
-    // Read at startup. The writes below are refused with the switch on.
-    set_var("VITRAL_DATA_BROWSER_WRITES", "1");
-    let (_scene, server) = start_native().await;
-    remove_var("VITRAL_DATA_BROWSER_WRITES");
+    // The writes below are refused with the switch on.
+    let (_scene, server) = start_native_with(AuthAdminConfig {
+        data_browser_writes: true,
+        ..settings()
+    })
+    .await;
     let base = http_base(&server);
     let pool = server.pool();
     let (key_id, auth_key) = admin_key(&server, "auth-console", "auth:admin").await;

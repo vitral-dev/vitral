@@ -1,14 +1,13 @@
 //! Security notices by email: which change queues which `sendEmail` job, and that a notice that
 //! cannot be queued does not stop the change it reports.
 //! Never prints tokens, codes, or passwords.
-#![allow(clippy::await_holding_lock)]
 
 use serde_json::{Value, json};
 use vitral::harness::TestServer;
 
 use crate::support::{
-    EnvGuard, GithubMock, PASSWORD, Scene, client, config, count, env_lock, github_sign_in,
-    http_base, notices, now_step, seed_password_user, sign_in, sign_in_from, start_native,
+    GithubMock, PASSWORD, Scene, client, config, count, github_sign_in, http_base, notices,
+    now_step, seed_password_user, sign_in, sign_in_from, start_native_with,
 };
 
 const EMAIL: &str = "ana@x.test";
@@ -85,10 +84,8 @@ async fn factor_events(server: &TestServer) -> i64 {
 
 #[tokio::test]
 async fn each_change_queues_its_notice() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    let _mock = GithubMock::start(77, EMAIL).await;
-    let (_scene, server) = start_native().await;
+    let mock = GithubMock::start(77, EMAIL).await;
+    let (_scene, server) = start_native_with(mock.settings()).await;
     let base = http_base(&server);
     let pool = server.pool();
     seed_password_user(&server, "ana", EMAIL).await;
@@ -173,10 +170,8 @@ async fn each_change_queues_its_notice() {
 
 #[tokio::test]
 async fn a_new_oauth_user_gets_no_notice() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    let _mock = GithubMock::start(78, "new@x.test").await;
-    let (_scene, server) = start_native().await;
+    let mock = GithubMock::start(78, "new@x.test").await;
+    let (_scene, server) = start_native_with(mock.settings()).await;
     let created = github_sign_in(&http_base(&server)).await;
     assert_eq!(created.status, 200);
     assert_eq!(
@@ -233,9 +228,7 @@ async fn changes_go_ahead_without_notices(server: &TestServer, case: &str) {
 
 #[tokio::test]
 async fn a_notice_that_cannot_be_queued_does_not_block_the_change() {
-    let _env = env_lock().lock().await;
-    let _restore = EnvGuard::take();
-    let _mock = GithubMock::start(79, EMAIL).await;
+    let mock = GithubMock::start(79, EMAIL).await;
     let methods: &[&str] = &["password", "totp", "github"];
     let without_send = |edit: fn(&mut Value)| {
         let mut value: Value = serde_json::from_str(&config(Some(methods))).unwrap();
@@ -251,7 +244,9 @@ internalAction("email:sendAuthEmail", {
 });
 "#;
     let scene = Scene::write_source(&config(Some(methods)), strict);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, mock.settings())
+        .await
+        .unwrap();
     changes_go_ahead_without_notices(&server, "arguments rejected").await;
     server.shutdown().await;
 
@@ -259,18 +254,22 @@ internalAction("email:sendAuthEmail", {
         native.as_object_mut().unwrap().remove("sendEmail");
     });
     let scene = Scene::write_source(&unset, strict);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, mock.settings())
+        .await
+        .unwrap();
     changes_go_ahead_without_notices(&server, "not configured").await;
     server.shutdown().await;
 
     let missing = without_send(|native| native["sendEmail"] = json!("email:notRegistered"));
     let scene = Scene::write_source(&missing, strict);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, mock.settings())
+        .await
+        .unwrap();
     changes_go_ahead_without_notices(&server, "not registered").await;
     server.shutdown().await;
 
     // The INSERT itself fails. Outside a savepoint it would abort the transaction of the change.
-    let (_scene, server) = start_native().await;
+    let (_scene, server) = start_native_with(mock.settings()).await;
     for sql in [
         "CREATE FUNCTION refuse_job() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'no jobs in this test'; END $$",

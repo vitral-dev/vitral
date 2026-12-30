@@ -179,8 +179,12 @@ pub fn container_vars() -> BTreeMap<String, String> {
     out
 }
 
-/// The `VITRAL_MASTER_KEY` key: 32 bytes in hex (64 characters) or base64.
-pub fn master_key() -> Result<Option<[u8; 32]>, String> {
+/// `VITRAL_MASTER_KEY` as read: `Ok(None)` if it is not set, the error if it is malformed. An engine
+/// keeps the one of its startup in `AuthAdminConfig::master_key`.
+pub type MasterKey = Result<Option<[u8; 32]>, String>;
+
+/// The `VITRAL_MASTER_KEY` key of the environment: 32 bytes in hex (64 characters) or base64.
+pub fn master_key() -> MasterKey {
     let Ok(raw) = std::env::var(KEY_VAR) else { return Ok(None) };
     let raw = raw.trim();
     if raw.is_empty() {
@@ -244,7 +248,7 @@ pub async fn version(pool: &PgPool) -> Result<i64, String> {
 }
 
 /// Reads and decrypts the table. Rows without a key (or with a different key) are an error: starting without those
-/// variables would silently break the scene.
+/// variables would silently break the scene. With the key of the environment: only without an engine.
 pub async fn load_table(pool: &PgPool) -> Result<(BTreeMap<String, String>, i64), String> {
     load_table_with(pool, master_key()?).await
 }
@@ -279,15 +283,34 @@ pub async fn load_table_with(
     Ok((out, version))
 }
 
-/// Container + table, as the scene sees it.
+/// Container + table, as the scene sees it, with the key of the environment. Only for what runs
+/// without an engine (the CLI); an engine uses [`load_as`].
 pub async fn load(pool: &PgPool) -> Result<Snapshot, String> {
-    let (table, version) = load_table(pool).await?;
+    load_as(pool, &master_key()).await
+}
+
+/// `load` with the given master key. A malformed one is its error, before reading the table.
+pub async fn load_as(pool: &PgPool, master: &MasterKey) -> Result<Snapshot, String> {
+    let (table, version) = load_table_with(pool, master.clone()?).await?;
     Ok(compose(container_vars(), table, version))
 }
 
-/// Sets a variable in the table and notifies the replicas (the notice goes out on commit).
+/// Sets a variable in the table and notifies the replicas (the notice goes out on commit). With the
+/// key of the environment: only for what runs without an engine (the CLI); an engine uses [`set_as`].
 pub async fn set(pool: &PgPool, name: &str, value: &str) -> Result<(), String> {
-    let key = master_key()?.ok_or_else(|| format!("missing {KEY_VAR} (generate one with `vitral env keygen`)"))?;
+    set_as(pool, &master_key(), name, value).await
+}
+
+/// `set` with the given master key. Malformed or missing, it is an error before anything else.
+pub async fn set_as(
+    pool: &PgPool,
+    master: &MasterKey,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    let key = master
+        .clone()?
+        .ok_or_else(|| format!("missing {KEY_VAR} (generate one with `vitral env keygen`)"))?;
     set_with(pool, &key, name, value).await
 }
 

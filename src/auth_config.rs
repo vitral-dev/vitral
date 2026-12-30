@@ -1,8 +1,9 @@
 //! Process settings of auth and the admin API, read once at startup and kept on the `Engine`.
 //!
 //! Auth and `/admin` requests use the engine's copy, so two engines in one process (tests) can have
-//! different settings. `envvars.rs` (the `env_vars` table) and the CLI commands that run without an
-//! engine still read `VITRAL_MASTER_KEY` from the environment on their own.
+//! different settings. That covers the `env_vars` table too: the engine reads and writes it with this
+//! `master_key`. The CLI commands that run without an engine read `VITRAL_MASTER_KEY` from the
+//! environment on their own.
 
 use crate::auth_limits::TrustedProxy;
 use crate::auth_oauth::Settings;
@@ -11,11 +12,12 @@ const IMPORT_VAR: &str = "VITRAL_AUTH_IMPORT";
 const DATA_BROWSER_WRITES_VAR: &str = "VITRAL_DATA_BROWSER_WRITES";
 
 /// `Default` is everything off, as with none of the variables set. No `Debug`: it holds secrets.
+#[derive(Clone)]
 pub struct AuthAdminConfig {
     /// `VITRAL_ADMIN_TOKEN` as given. Under 16 characters it counts as not set (`admin.rs`).
     pub admin_token: Option<String>,
     /// `VITRAL_MASTER_KEY`. The error of a malformed key is kept: each caller decides what it means.
-    pub master_key: Result<Option<[u8; 32]>, String>,
+    pub master_key: crate::envvars::MasterKey,
     /// `VITRAL_AUTH_IMPORT`: `POST /admin/auth/import` is on.
     pub auth_import: bool,
     /// `VITRAL_DATA_BROWSER_WRITES`: `POST /admin/data/tables/{table}/writes` is on.
@@ -50,13 +52,16 @@ impl AuthAdminConfig {
             master_key: crate::envvars::master_key(),
             auth_import: switch(IMPORT_VAR),
             data_browser_writes: switch(DATA_BROWSER_WRITES_VAR),
-            bot_secret: std::env::var(crate::auth_bot::SECRET_VAR)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
+            bot_secret: Self::bot_secret_from(std::env::var(crate::auth_bot::SECRET_VAR).ok()),
             trusted_proxy: TrustedProxy::from_env(),
             oauth: Settings::from_env(),
         }
+    }
+
+    /// `bot_secret` for a value of `VITRAL_BOT_PROTECTION_SECRET`: trimmed, and `None` if blank.
+    pub fn bot_secret_from(raw: Option<String>) -> Option<String> {
+        raw.map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     }
 }
 

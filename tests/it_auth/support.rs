@@ -1,16 +1,20 @@
-//! Helpers for the `it_auth` tests: `/admin/auth/*`, import and the redacted view, and the
-//! environment lock that every test in the binary takes.
+//! Helpers for the `it_auth` tests: the settings each test starts its engine with, `/admin/auth/*`,
+//! import and the redacted view. `tests/auth_alerts.rs` and `tests/auth_hash_slots.rs` use them too.
 //! Never prints tokens, passwords, codes or secrets.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vitral::auth_config::AuthAdminConfig;
+use vitral::auth_limits::TrustedProxy;
 use vitral::auth_session::{self, NewSession};
+use vitral::envvars;
 use vitral::harness::TestServer;
+use vitral::subscribe::Engine;
 
 pub const ADMIN: &str = "admin-token-for-tests-m10-0123456789";
 pub const TEST_MASTER_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -52,80 +56,65 @@ mutation("notes:add", {
 });
 "#;
 
-/// One for the whole binary: every test that reads or writes the environment takes it before setting anything.
-pub fn env_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// Variables of one test by name (`VITRAL_OAUTH_*`), instead of the environment of the process.
+pub type Vars = Vec<(&'static str, String)>;
+
+pub fn test_master_key() -> envvars::MasterKey {
+    envvars::parse_key(TEST_MASTER_KEY).map(Some)
 }
 
-pub fn set_var(key: &str, value: &str) {
-    unsafe { std::env::set_var(key, value) };
-}
-
-pub fn set_master_key() {
-    set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
-}
-
-pub fn remove_var(key: &str) {
-    unsafe { std::env::remove_var(key) };
-}
-
-/// Variables an auth-admin test touches. They are restored when the guard is dropped.
-pub struct EnvGuard {
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-const ENV_KEYS: &[&str] = &[
-    "VITRAL_MASTER_KEY",
-    "VITRAL_ADMIN_TOKEN",
-    "VITRAL_AUTH_IMPORT",
-    "VITRAL_DATA_BROWSER_WRITES",
-    "VITRAL_OAUTH_GOOGLE_CLIENT_ID",
-    "VITRAL_OAUTH_GOOGLE_CLIENT_SECRET",
-    "VITRAL_OAUTH_GOOGLE_REDIRECT_URI",
-    "VITRAL_OAUTH_GOOGLE_AUTHORIZE_URL",
-    "VITRAL_OAUTH_GOOGLE_TOKEN_URL",
-    "VITRAL_OAUTH_GOOGLE_JWKS_URL",
-    "VITRAL_OAUTH_CLAUDE_CLIENT_ID",
-    "VITRAL_OAUTH_CLAUDE_CLIENT_SECRET",
-    "VITRAL_OAUTH_CLAUDE_REDIRECT_URI",
-    "VITRAL_OAUTH_CLAUDE_AUTHORIZE_URL",
-    "VITRAL_OAUTH_CLAUDE_TOKEN_URL",
-    "VITRAL_OAUTH_CLAUDE_JWKS_URL",
-    "VITRAL_OAUTH_GITHUB_CLIENT_ID",
-    "VITRAL_OAUTH_GITHUB_CLIENT_SECRET",
-    "VITRAL_OAUTH_GITHUB_REDIRECT_URI",
-    "VITRAL_OAUTH_GITHUB_AUTHORIZE_URL",
-    "VITRAL_OAUTH_GITHUB_TOKEN_URL",
-    "VITRAL_OAUTH_GITHUB_USER_URL",
-    "VITRAL_OAUTH_GITHUB_EMAILS_URL",
-    "VITRAL_BOT_PROTECTION_SECRET",
-    "VITRAL_TRUSTED_PROXIES",
-    "VITRAL_TRUSTED_PROXY_HEADER",
-    "VITRAL_ALERTS",
-    "VITRAL_ALERTS_INTERVAL_SECS",
-    "VITRAL_ALERT_RULES",
-    "VITRAL_ALERT_WEBHOOK_URL",
-];
-
-impl EnvGuard {
-    pub fn take() -> Self {
-        let saved = ENV_KEYS.iter().map(|key| (*key, std::env::var(key).ok())).collect();
-        set_var("VITRAL_MASTER_KEY", TEST_MASTER_KEY);
-        set_var("VITRAL_ADMIN_TOKEN", ADMIN);
-        Self { saved }
+/// Settings with the test master key and everything else off, the admin token included.
+pub fn key_settings() -> AuthAdminConfig {
+    AuthAdminConfig {
+        master_key: test_master_key(),
+        ..Default::default()
     }
 }
 
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                Some(value) => set_var(key, value),
-                None => remove_var(key),
-            }
-        }
+/// [`key_settings`] with the admin token.
+pub fn settings() -> AuthAdminConfig {
+    AuthAdminConfig {
+        admin_token: Some(ADMIN.into()),
+        ..key_settings()
     }
+}
+
+/// The OAuth providers those variables configure, read as the process reads the environment.
+pub fn oauth_from(vars: &[(&'static str, String)]) -> vitral::auth_oauth::Settings {
+    vitral::auth_oauth::Settings::from_lookup(&|name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    })
+}
+
+/// The proxy of the forwarded-address tests: 127.0.0.1 with `x-forwarded-for`.
+pub fn local_proxy() -> TrustedProxy {
+    TrustedProxy::parse("127.0.0.1", "x-forwarded-for").unwrap()
+}
+
+/// An engine with those settings on a pool of the test's own, without a `TestServer`: `enforce`, no
+/// worker, scenes from `dir`.
+pub async fn boot_engine(
+    pool: sqlx::PgPool,
+    dir: &Path,
+    file_root: PathBuf,
+    config: AuthAdminConfig,
+) -> Result<Arc<Engine>, String> {
+    Engine::boot_with_config(
+        pool,
+        dir,
+        false,
+        file_root,
+        vitral::access::Mode::Enforce,
+        vitral::deploy::ScenesSource::Dir,
+        vitral::extwrites::Config::from_env()?,
+        vitral::node::runtime::NodeRuntime::off(),
+        vitral::clock::system(),
+        config,
+        None,
+    )
+    .await
 }
 
 pub struct Scene {
@@ -169,14 +158,29 @@ pub fn config(methods: Option<&[&str]>) -> String {
     value.to_string()
 }
 
+/// With [`settings`].
 pub async fn start(methods: Option<&[&str]>) -> (Scene, TestServer) {
+    start_with(methods, settings()).await
+}
+
+pub async fn start_with(
+    methods: Option<&[&str]>,
+    settings: AuthAdminConfig,
+) -> (Scene, TestServer) {
     let scene = Scene::write(&config(methods));
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings)
+        .await
+        .unwrap();
     (scene, server)
 }
 
+/// With [`settings`].
 pub async fn start_native() -> (Scene, TestServer) {
-    start(Some(&["password", "totp", "github", "passkey"])).await
+    start_native_with(settings()).await
+}
+
+pub async fn start_native_with(settings: AuthAdminConfig) -> (Scene, TestServer) {
+    start_with(Some(&["password", "totp", "github", "passkey"]), settings).await
 }
 
 pub fn http_base(server: &TestServer) -> String {
@@ -406,15 +410,47 @@ impl GithubMock {
                 let _ = socket.shutdown().await;
             }
         });
-        let base = format!("http://127.0.0.1:{port}");
-        set_var("VITRAL_OAUTH_GITHUB_CLIENT_ID", GITHUB_ID);
-        set_var("VITRAL_OAUTH_GITHUB_CLIENT_SECRET", GITHUB_SECRET);
-        set_var("VITRAL_OAUTH_GITHUB_REDIRECT_URI", REDIRECT);
-        set_var("VITRAL_OAUTH_GITHUB_AUTHORIZE_URL", &format!("{base}/github/authorize"));
-        set_var("VITRAL_OAUTH_GITHUB_TOKEN_URL", &format!("{base}/github/token"));
-        set_var("VITRAL_OAUTH_GITHUB_USER_URL", &format!("{base}/github/user"));
-        set_var("VITRAL_OAUTH_GITHUB_EMAILS_URL", &format!("{base}/github/emails"));
-        Self { base, task }
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            task,
+        }
+    }
+
+    /// The GitHub variables that point the engine at this provider.
+    pub fn vars(&self) -> Vars {
+        let base = &self.base;
+        vec![
+            ("VITRAL_OAUTH_GITHUB_CLIENT_ID", GITHUB_ID.to_string()),
+            (
+                "VITRAL_OAUTH_GITHUB_CLIENT_SECRET",
+                GITHUB_SECRET.to_string(),
+            ),
+            ("VITRAL_OAUTH_GITHUB_REDIRECT_URI", REDIRECT.to_string()),
+            (
+                "VITRAL_OAUTH_GITHUB_AUTHORIZE_URL",
+                format!("{base}/github/authorize"),
+            ),
+            (
+                "VITRAL_OAUTH_GITHUB_TOKEN_URL",
+                format!("{base}/github/token"),
+            ),
+            (
+                "VITRAL_OAUTH_GITHUB_USER_URL",
+                format!("{base}/github/user"),
+            ),
+            (
+                "VITRAL_OAUTH_GITHUB_EMAILS_URL",
+                format!("{base}/github/emails"),
+            ),
+        ]
+    }
+
+    /// [`settings`] with this provider.
+    pub fn settings(&self) -> AuthAdminConfig {
+        AuthAdminConfig {
+            oauth: oauth_from(&self.vars()),
+            ..settings()
+        }
     }
 }
 

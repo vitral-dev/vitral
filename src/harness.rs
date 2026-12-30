@@ -23,6 +23,8 @@ pub struct TestServer {
     schema: String,
     admin: PgPool,
     serve: JoinHandle<()>,
+    /// What the engine started with: `boot_again` and `restart_ext` start with the same.
+    config: AuthAdminConfig,
 }
 
 impl TestServer {
@@ -52,7 +54,18 @@ impl TestServer {
         access: crate::access::Mode,
         source: crate::deploy::ScenesSource,
     ) -> Result<Self, String> {
-        Self::start_inner(dir, worker, access, source, None, NodeRuntime::off(), clock::system(), None).await
+        Self::start_inner(
+            dir,
+            worker,
+            access,
+            source,
+            None,
+            NodeRuntime::off(),
+            clock::system(),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Push mode with the Node tier configured (never read from the environment).
@@ -65,6 +78,7 @@ impl TestServer {
             None,
             node,
             clock::system(),
+            None,
             None,
         )
         .await
@@ -93,6 +107,29 @@ impl TestServer {
             NodeRuntime::off(),
             clock,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// `start_with_config` with no worker, and with the alerts and the clock that times their rounds
+    /// given (see [`turn`]): nothing of `VITRAL_ALERT*` is read.
+    pub async fn start_alerts(
+        dir: &Path,
+        config: AuthAdminConfig,
+        alerts: crate::alerts::Config,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            dir,
+            false,
+            crate::access::Mode::Enforce,
+            crate::deploy::ScenesSource::Dir,
+            None,
+            NodeRuntime::off(),
+            clock,
+            Some(config),
+            Some(alerts),
         )
         .await
     }
@@ -109,6 +146,7 @@ impl TestServer {
             NodeRuntime::off(),
             clock::system(),
             Some(config),
+            None,
         )
         .await
     }
@@ -123,7 +161,9 @@ impl TestServer {
         node: NodeRuntime,
         clock: Arc<dyn Clock>,
         config: Option<AuthAdminConfig>,
+        alerts: Option<crate::alerts::Config>,
     ) -> Result<Self, String> {
+        let config = config.unwrap_or_else(AuthAdminConfig::from_env);
         // Tests start HTTP servers on 127.0.0.1; the rest of the internal network stays blocked.
         crate::netguard::allow_loopback(true);
         let database_url =
@@ -168,7 +208,8 @@ impl TestServer {
                     ext,
                     node,
                     clock,
-                    config.unwrap_or_else(AuthAdminConfig::from_env),
+                    config.clone(),
+                    alerts,
                 )
                 .await
             }
@@ -211,6 +252,7 @@ impl TestServer {
             schema,
             admin,
             serve: listener.handle,
+            config,
         })
     }
 
@@ -231,12 +273,18 @@ impl TestServer {
         self.engine.wide_held(table)
     }
 
+    /// Replaces the test hooks of this engine's data browser (`Default`: none).
+    pub fn set_browser_hooks(&self, hooks: crate::databrowse::TestHooks) {
+        self.engine.data_browser().set_hooks(hooks);
+    }
+
     pub async fn tick_job(&self) -> Result<crate::jobs::JobTick, String> {
         self.engine.tick_job().await
     }
 
     /// Boots another engine (no worker, no HTTP server) on this server's schema, with its own pool,
-    /// as a restart would. The schema is not created or dropped here: `shutdown` (or drop) of this
+    /// as a restart would, and with the auth and admin settings this server started with. The schema
+    /// is not created or dropped here: `shutdown` (or drop) of this
     /// `TestServer` still cleans it up. The caller shuts the returned engine down and closes its
     /// pool before that.
     pub async fn boot_again(
@@ -248,7 +296,21 @@ impl TestServer {
         let database_url =
             std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
         let (pool, _opts) = db::pool_for_app(&database_url, &self.schema, &self.schema).await?;
-        Engine::boot_with_source(pool, dir, false, self.file_root.clone(), access, source).await
+        // The rest is what `Engine::boot_with_source` does.
+        Engine::boot_with_config(
+            pool,
+            dir,
+            false,
+            self.file_root.clone(),
+            access,
+            source,
+            crate::extwrites::Config::from_env()?,
+            NodeRuntime::from_env()?,
+            clock::system(),
+            self.config.clone(),
+            None,
+        )
+        .await
     }
 
     /// Restarts the engine on the same schema with the capture configured as given: the running
@@ -256,7 +318,7 @@ impl TestServer {
     /// served at a new `url`. Clients of the old engine are cut off; connect again with
     /// `WsClient::connect(&server.url)`. A test may call `engine.request_shutdown()` first to write
     /// to the database while no engine is running. The new engine enforces access, reads its scenes
-    /// from `dir` and runs no worker, whatever the first one did.
+    /// from `dir` and runs no worker, whatever the first one did. It keeps the auth and admin settings.
     pub async fn restart_ext(&mut self, dir: &Path, ext: crate::extwrites::Config) -> Result<(), String> {
         let database_url =
             std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
@@ -268,7 +330,7 @@ impl TestServer {
         self.engine.pool().close().await;
         let app = format!("{}-{}", crate::extwrites::ENGINE_APP, self.schema);
         let (pool, _opts) = db::pool_for_app(&database_url, &self.schema, &app).await?;
-        let engine = Engine::boot_with_node(
+        let engine = Engine::boot_with_config(
             pool,
             dir,
             false,
@@ -278,6 +340,8 @@ impl TestServer {
             ext,
             NodeRuntime::off(),
             clock::system(),
+            self.config.clone(),
+            None,
         )
         .await?;
         let listener = match server::serve(engine.clone(), "127.0.0.1:0").await {

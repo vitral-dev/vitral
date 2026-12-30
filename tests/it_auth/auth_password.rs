@@ -1,16 +1,16 @@
 //! Email and password. Each test opens its own schema and pool.
 //! Never prints tokens, codes, or passwords.
-#![allow(clippy::await_holding_lock)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::support::{key_settings, local_proxy, notices};
 use serde_json::{Value, json};
 use vitral::auth::AuthFail;
+use vitral::auth_config::AuthAdminConfig;
 use vitral::auth_session;
 use vitral::harness::{self, TestServer, WsClient};
-use crate::support::{env_lock, notices, set_master_key};
 
 const PASSWORD: &str = "secure-pass-1";
 const NEXT_PASSWORD: &str = "secure-pass-2";
@@ -47,17 +47,6 @@ query("whoami", {
   handler: async (ctx) => await ctx.auth.getUserIdentity(),
 });
 "#;
-
-struct RestoreProxy;
-
-impl Drop for RestoreProxy {
-    fn drop(&mut self) {
-        unsafe {
-            std::env::remove_var("VITRAL_TRUSTED_PROXIES");
-            std::env::remove_var("VITRAL_TRUSTED_PROXY_HEADER");
-        }
-    }
-}
 
 struct Scene {
     path: PathBuf,
@@ -180,9 +169,18 @@ async fn post_json(url: &str, origin: Option<&str>, bearer: Option<&str>, body: 
 }
 
 async fn start_with(config: &str, source: &str) -> (Scene, TestServer) {
-    set_master_key();
+    start_with_settings(config, source, key_settings()).await
+}
+
+async fn start_with_settings(
+    config: &str,
+    source: &str,
+    settings: AuthAdminConfig,
+) -> (Scene, TestServer) {
     let scene = Scene::write(config, source);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, settings)
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -466,7 +464,6 @@ async fn install_session_gate(pool: &sqlx::PgPool, schema: &str) {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn sign_up_leaves_no_residue_and_sign_in_does_not_enumerate() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -771,7 +768,6 @@ async fn sign_up_leaves_no_residue_and_sign_in_does_not_enumerate() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn recovery_revokes_every_session_and_change_keeps_the_current_one() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -935,7 +931,6 @@ async fn refresh(base: &str, token: &str) -> Reply {
 /// changed the password keeps both, and another user's session does not move.
 #[tokio::test]
 async fn change_cuts_the_subscriptions_of_the_other_sessions() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -999,13 +994,11 @@ async fn change_cuts_the_subscriptions_of_the_other_sessions() {
 
 #[tokio::test]
 async fn ip_is_last_forwarded_line() {
-    let _env = env_lock().lock().await;
-    unsafe {
-        std::env::set_var("VITRAL_TRUSTED_PROXIES", "127.0.0.1");
-        std::env::set_var("VITRAL_TRUSTED_PROXY_HEADER", "x-forwarded-for");
-    }
-    let _restore = RestoreProxy;
-    let (_scene, server) = start_main().await;
+    let proxied = AuthAdminConfig {
+        trusted_proxy: local_proxy(),
+        ..key_settings()
+    };
+    let (_scene, server) = start_with_settings(&config_with(full_native()), SCENE, proxied).await;
     let base = http_base(&server.url);
     let host = base.trim_start_matches("http://");
     let body = r#"{"email":"nobody@x.test","password":"secure-pass-1"}"#;
@@ -1036,7 +1029,6 @@ async fn ip_is_last_forwarded_line() {
 
 #[tokio::test]
 async fn callbacks_and_method_fail_clearly() {
-    let _env = env_lock().lock().await;
     let who = r#"
 query("whoami", {
   access: { public: "identity for the password test" },
@@ -1124,7 +1116,6 @@ internalMutation("email:sendAuthEmail", {
 
 #[tokio::test]
 async fn sign_in_cap_does_not_enumerate() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1170,7 +1161,6 @@ async fn sign_in_cap_does_not_enumerate() {
 
 #[tokio::test]
 async fn sign_in_does_not_rewrite_a_changed_phc() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1217,7 +1207,6 @@ async fn sign_in_does_not_rewrite_a_changed_phc() {
 
 #[tokio::test]
 async fn change_does_not_overwrite_an_already_changed_phc() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1268,7 +1257,6 @@ async fn change_does_not_overwrite_an_already_changed_phc() {
 
 #[tokio::test]
 async fn recovery_revokes_session_that_entered_under_lock() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_main().await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1335,61 +1323,5 @@ async fn recovery_revokes_session_that_entered_under_lock() {
         .unwrap();
     assert_eq!(sign_in(&base, "nora@x.test", PASSWORD).await.status, 401);
     assert_eq!(sign_in(&base, "nora@x.test", NEXT_PASSWORD).await.status, 200);
-    server.shutdown().await;
-}
-
-/// A Better Auth hash (`salt:key`, scrypt N=2^14 r=16 p=1, salt = hex text, NFKC)
-/// verifies on sign-in and is rewritten to argon2id. The vector lives in the fixture.
-#[tokio::test]
-async fn better_auth_hash_signs_in_and_moves_to_argon2id() {
-    let _env = env_lock().lock().await;
-    let (_scene, server) = start_main().await;
-    let base = http_base(&server.url);
-    let pool = server.pool();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/auth_import/better_auth_scrypt.json");
-    let fixture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    for (n, vector) in fixture["vectors"].as_array().unwrap().iter().enumerate() {
-        let password = vector["password"].as_str().unwrap();
-        let hash = vector["hash"].as_str().unwrap();
-        let phc = vitral::auth_password::better_auth_to_phc(hash).unwrap();
-        assert!(phc.starts_with("$scrypt$ln=14,r=16,p=1$"));
-        let user_id = format!("ba-user-{n}");
-        let email = format!("ba{n}@x.test");
-        sqlx::query("INSERT INTO auth_passwords (user_id, phc) VALUES ($1, $2)")
-            .bind(&user_id)
-            .bind(&phc)
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO auth_verified_emails (email, user_id) VALUES ($1, $2)")
-            .bind(&email)
-            .bind(&user_id)
-            .execute(pool)
-            .await
-            .unwrap();
-        let wrong = sign_in(&base, &email, "some-other-password").await;
-        assert_eq!(wrong.status, 401, "{}", error_text(&wrong.body));
-        assert_eq!(phc_of(pool, &user_id).await, phc, "a failure does not rewrite");
-        if let Some(normalized) = vector["normalized"].as_str() {
-            // The NFKC form also signs in: it is the one Better Auth hashed.
-            assert_ne!(normalized, password);
-            let ok = sign_in(&base, &email, normalized).await;
-            assert_eq!(ok.status, 200, "{}", error_text(&ok.body));
-            sqlx::query("UPDATE auth_passwords SET phc = $2 WHERE user_id = $1")
-                .bind(&user_id)
-                .bind(&phc)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-        let ok = sign_in(&base, &email, password).await;
-        assert_eq!(ok.status, 200, "{}", error_text(&ok.body));
-        let stored = phc_of(pool, &user_id).await;
-        assert!(stored.starts_with("$argon2id$v=19$"), "did not move to argon2id");
-        // The rehash is of the password as typed: the same one signs in again.
-        let again = sign_in(&base, &email, password).await;
-        assert_eq!(again.status, 200, "{}", error_text(&again.body));
-    }
-    assert_eq!(vitral::auth_password::hashes_in_flight(), 0);
     server.shutdown().await;
 }

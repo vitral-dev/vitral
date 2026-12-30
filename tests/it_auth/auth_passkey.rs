@@ -1,10 +1,11 @@
 //! Passkeys. Each test opens its own schema and pool. The ceremony is real:
 //! `webauthn-authenticator-rs` SoftPasskey signs and `webauthn-rs` verifies.
 //! It never prints secrets, tokens or the credential id.
-#![allow(clippy::await_holding_lock, clippy::too_many_lines, clippy::cognitive_complexity)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::path::PathBuf;
 
+use crate::support::{key_settings, notices, test_master_key};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::Url;
@@ -15,7 +16,6 @@ use vitral::harness::TestServer;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
-use crate::support::{env_lock, notices, set_master_key};
 
 const PASSWORD: &str = "secure-password-1";
 const SEND: &str = "email:sendAuthEmail";
@@ -142,9 +142,10 @@ async fn post_json(url: &str, origin: Option<&str>, bearer: Option<&str>, body: 
 }
 
 async fn start_with(methods: &[&str], rp_id: Option<&str>, origins: &[&str]) -> (Scene, TestServer) {
-    set_master_key();
     let scene = Scene::write(&config_with(methods, rp_id, origins));
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -524,7 +525,6 @@ async fn add_passkey(
 
 #[tokio::test]
 async fn registers_lists_renames_and_signs_in_without_second_factor() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), working_origins()).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -672,7 +672,6 @@ async fn registers_lists_renames_and_signs_in_without_second_factor() {
 
 #[tokio::test]
 async fn active_totp_still_asks_for_challenge() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey", "totp"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -680,7 +679,7 @@ async fn active_totp_still_asks_for_challenge() {
     let mut token = Token::new();
     let (_id, cred) = add_passkey(&base, &access, &user, &mut token, Some("key"), "").await;
     let secret = "JBSWY3DPEHPK3PXP";
-    let key = envvars::master_key().unwrap().unwrap();
+    let key = test_master_key().unwrap().unwrap();
     let (nonce, ct) = envvars::encrypt(&key, &format!("totp:{user}"), secret).unwrap();
     sqlx::query(
         "INSERT INTO auth_totp (user_id, status, secret_ciphertext, secret_nonce, confirmed_at) \
@@ -719,7 +718,6 @@ async fn active_totp_still_asks_for_challenge() {
 /// The software authenticator sends no `User-Agent`, so its sessions are `Unknown`.
 #[tokio::test]
 async fn a_passkey_sign_in_reports_a_new_device_and_a_step_up_does_not() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -756,7 +754,6 @@ async fn a_passkey_sign_in_reports_a_new_device_and_a_step_up_does_not() {
 
 #[tokio::test]
 async fn counter_rejects_clone_and_stores_higher_value() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -827,7 +824,6 @@ async fn counter_rejects_clone_and_stores_higher_value() {
 
 #[tokio::test]
 async fn rp_id_required_and_foreign_origin_fails() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["passkey"], None, &[ORIGIN]).await;
     let base = http_base(&server.url);
     let missing = auth_start(&base, None, json!({})).await;
@@ -861,7 +857,6 @@ async fn rp_id_required_and_foreign_origin_fails() {
 
 #[tokio::test]
 async fn step_up_renews_access_for_same_session() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -914,7 +909,6 @@ async fn step_up_renews_access_for_same_session() {
 
 #[tokio::test]
 async fn old_session_cannot_add_or_remove_passkey() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -972,7 +966,6 @@ async fn old_session_cannot_add_or_remove_passkey() {
 
 #[tokio::test]
 async fn recent_step_up_allows_registering_another_key() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey", "totp"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1031,7 +1024,6 @@ async fn recent_step_up_allows_registering_another_key() {
 
 #[tokio::test]
 async fn sixth_bad_complete_is_429_and_success_resets_buckets() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1093,7 +1085,6 @@ async fn sixth_bad_complete_is_429_and_success_resets_buckets() {
 
 #[tokio::test]
 async fn disabled_user_is_rejected_and_cap_is_ten() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "passkey"], Some(RP_ID), &[ORIGIN]).await;
     let base = http_base(&server.url);
     let pool = server.pool();

@@ -1,16 +1,15 @@
 //! Sessions, refresh, and liveness. There is no public sign-in: the tests use the internal helper.
 //! The master key comes from `tests/it_auth/support.rs`. The plaintext refresh token is never printed.
-#![allow(clippy::await_holding_lock)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::key_settings;
 use serde_json::{Value, json};
 use vitral::auth::AuthFail;
 use vitral::auth_session::{self, NewSession, SessionErr};
 use vitral::harness::{self, TestServer, WsClient};
-use crate::support::{env_lock, set_master_key};
 
 const CONFIG: &str = r#"{
   "native": { "applicationID": "native-app" },
@@ -139,9 +138,10 @@ async fn start() -> (Scene, TestServer) {
 }
 
 async fn start_with(config: &str) -> (Scene, TestServer) {
-    set_master_key();
     let scene = Scene::with_config(config);
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -189,7 +189,6 @@ async fn wait_entered(gap: &mut vitral::subscribe::SessionGap) {
 
 #[tokio::test]
 async fn session_access_does_not_carry_sid_in_get_user_identity() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let base = http_base(&server.url);
     let created = auth_session::create_session(server.pool(), "ana").await.unwrap();
@@ -223,7 +222,6 @@ async fn session_access_does_not_carry_sid_in_get_user_identity() {
 
 #[tokio::test]
 async fn refresh_state_machine_and_spent_token_revokes() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let base = http_base(&server.url);
     let created = auth_session::create_session(server.pool(), "ana").await.unwrap();
@@ -340,7 +338,6 @@ async fn refresh_state_machine_and_spent_token_revokes() {
 
 #[tokio::test]
 async fn dropped_refresh_revokes_and_refresh_does_not_touch_row() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let quiet = auth_session::create_session(server.pool(), "ana").await.unwrap();
     let before = xmin(server.pool(), &quiet.session_id).await;
@@ -419,7 +416,6 @@ async fn dropped_refresh_revokes_and_refresh_does_not_touch_row() {
 
 #[tokio::test]
 async fn refresh_session_lifetime_and_inactivity_caps() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let pool = server.pool();
     let created = auth_session::create_session(pool, "ana").await.unwrap();
@@ -519,7 +515,6 @@ async fn refresh_session_lifetime_and_inactivity_caps() {
 
 #[tokio::test]
 async fn repeated_id_or_hash_is_23505() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let pool = server.pool();
     let first = auth_session::create_session_with(
@@ -579,7 +574,6 @@ async fn repeated_id_or_hash_is_23505() {
 
 #[tokio::test]
 async fn signing_out_session_a_closes_tab_b_and_leaves_the_rest() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let base = http_base(&server.url);
     let session_a = auth_session::create_session(server.pool(), "ana").await.unwrap();
@@ -756,7 +750,6 @@ async fn signing_out_session_a_closes_tab_b_and_leaves_the_rest() {
 
 #[tokio::test]
 async fn two_sessions_of_the_same_user_do_not_share_an_execution() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let left = auth_session::create_session(server.pool(), "ana").await.unwrap();
     let right = auth_session::create_session(server.pool(), "ana").await.unwrap();
@@ -809,7 +802,6 @@ async fn two_sessions_of_the_same_user_do_not_share_an_execution() {
 
 #[tokio::test]
 async fn provider_jwt_with_same_sub_does_not_touch_native_session() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&config_with_provider()).await;
     let base = http_base(&server.url);
     let created = auth_session::create_session(server.pool(), "ana").await.unwrap();
@@ -885,7 +877,6 @@ async fn provider_jwt_with_same_sub_does_not_touch_native_session() {
 /// `visto` would end up at that commit or beyond.
 #[tokio::test]
 async fn revoking_between_read_and_snapshot_does_not_register_subscription() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let session = auth_session::create_session(server.pool(), "ana").await.unwrap();
     let access = server
@@ -896,7 +887,7 @@ async fn revoking_between_read_and_snapshot_does_not_register_subscription() {
     let client = Arc::new(WsClient::connect_anonymous(&server.url).await.unwrap());
     client.authenticate(Some(&access)).await.unwrap();
 
-    let mut gap = vitral::subscribe::arm_session_gap();
+    let mut gap = server.engine.arm_session_gap();
     let worker = Arc::clone(&client);
     let pending = tokio::spawn(async move { worker.subscribe("s", "countNotes", json!({})).await });
     wait_entered(&mut gap).await;
@@ -928,7 +919,6 @@ async fn revoking_between_read_and_snapshot_does_not_register_subscription() {
 
 #[tokio::test]
 async fn revoking_between_read_and_fanout_does_not_deliver() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let session = auth_session::create_session(server.pool(), "ana").await.unwrap();
     let access = server
@@ -942,7 +932,7 @@ async fn revoking_between_read_and_fanout_does_not_deliver() {
     assert_eq!(first["result"], json!(0), "{first}");
     harness::settle_fanout(&server.engine, &client).await;
 
-    let mut gap = vitral::subscribe::arm_session_gap();
+    let mut gap = server.engine.arm_session_gap();
     let done = client.mutate("m", "addNote", json!({})).await.unwrap();
     assert_eq!(done["type"], "mutation_ok", "{done}");
     server.engine.schedule_drain();
@@ -1003,7 +993,6 @@ async fn whoami_value(base: &str, access: &str) -> Value {
 /// `auth_time` are still not copied.
 #[tokio::test]
 async fn refresh_keeps_the_verified_email() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let base = http_base(&server.url);
     sqlx::query("INSERT INTO auth_verified_emails (email, user_id) VALUES ('ana@example.test', 'ana')")
@@ -1063,7 +1052,6 @@ async fn refresh_keeps_the_verified_email() {
 /// A token whose subject does not own its session is not logged in, wherever liveness is read.
 #[tokio::test]
 async fn token_of_another_users_session_is_not_logged_in() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start().await;
     let base = http_base(&server.url);
     let pool = server.pool();

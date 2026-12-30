@@ -86,10 +86,11 @@ pub(super) async fn ensure(
 /// The master key (`VITRAL_MASTER_KEY`, read here: the CLI has no engine) has to open the current
 /// key; otherwise nothing is retired.
 pub async fn rotate_signing_key(pool: &PgPool) -> Result<String, String> {
-    rotate_with(pool, &require_master()?).await
+    rotate_signing_key_with(pool, &require_master()?).await
 }
 
-async fn rotate_with(pool: &PgPool, master: &[u8; 32]) -> Result<String, String> {
+/// [`rotate_signing_key`] with the given master key.
+pub async fn rotate_signing_key_with(pool: &PgPool, master: &[u8; 32]) -> Result<String, String> {
     let mut tx = lock_tx(pool).await?;
     let previous = checked_current_kid(&mut tx, master).await?;
     let issued = generate_key(master)?;
@@ -156,9 +157,17 @@ pub struct EmergencyRotation {
 /// revocation commits itself, which notifies every running engine: they drop the live
 /// subscriptions of the revoked sessions.
 pub async fn emergency_rotate_signing_key(pool: &PgPool) -> Result<EmergencyRotation, String> {
+    emergency_rotate_signing_key_with(pool, &require_master()?).await
+}
+
+/// [`emergency_rotate_signing_key`] with the given master key.
+pub async fn emergency_rotate_signing_key_with(
+    pool: &PgPool,
+    master: &[u8; 32],
+) -> Result<EmergencyRotation, String> {
     let mut actor = Map::new();
     actor.insert("actor".into(), Value::String("cli".into()));
-    let mut done = emergency_rotate(pool, &require_master()?, &actor, None).await?;
+    let mut done = emergency_rotate(pool, master, &actor, None).await?;
     let kick = crate::sequence::Kick::new();
     for id in &done.commits {
         if kick.settle(pool, *id).await.is_err() {
@@ -386,7 +395,7 @@ impl NativeAuth {
     }
 
     pub(super) async fn rotate(&self) -> Result<String, String> {
-        let kid = rotate_with(&self.pool, &self.master).await?;
+        let kid = rotate_signing_key_with(&self.pool, &self.master).await?;
         if let Err(err) = self.reload_current().await {
             eprintln!(
                 "vitral: native auth: the rotation was saved (kid {kid}); this process did not reload the key ({err})"

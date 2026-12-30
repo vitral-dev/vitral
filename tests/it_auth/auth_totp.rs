@@ -1,9 +1,10 @@
 //! TOTP and backup codes. Each test opens its own schema and pool.
 //! Never prints secrets, codes, or tokens.
-#![allow(clippy::await_holding_lock, clippy::too_many_lines, clippy::cognitive_complexity)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::path::PathBuf;
 
+use crate::support::{key_settings, test_master_key};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -11,7 +12,6 @@ use vitral::auth_session;
 use vitral::auth_totp;
 use vitral::envvars;
 use vitral::harness::TestServer;
-use crate::support::{env_lock, set_master_key};
 
 const PASSWORD: &str = "secure-pass-1";
 const SEND: &str = "email:sendAuthEmail";
@@ -139,9 +139,10 @@ async fn post_json(url: &str, origin: Option<&str>, bearer: Option<&str>, body: 
 }
 
 async fn start_with(methods: &[&str]) -> (Scene, TestServer) {
-    set_master_key();
     let scene = Scene::write(&config_with(methods));
-    let server = TestServer::start(&scene.path, false).await.unwrap();
+    let server = TestServer::start_with_config(&scene.path, false, key_settings())
+        .await
+        .unwrap();
     (scene, server)
 }
 
@@ -452,7 +453,7 @@ fn item_is_hex(value: &str) -> bool {
 }
 
 async fn insert_active(pool: &sqlx::PgPool, user: &str, secret: &str) {
-    let key = envvars::master_key().unwrap().unwrap();
+    let key = test_master_key().unwrap().unwrap();
     let (nonce, ct) = envvars::encrypt(&key, &format!("totp:{user}"), secret).unwrap();
     sqlx::query(
         "INSERT INTO auth_totp (user_id, status, secret_ciphertext, secret_nonce, confirmed_at) \
@@ -468,7 +469,6 @@ async fn insert_active(pool: &sqlx::PgPool, user: &str, secret: &str) {
 
 #[tokio::test]
 async fn pending_does_not_require_second_factor_and_active_does() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "magic", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -562,7 +562,7 @@ async fn pending_does_not_require_second_factor_and_active_does() {
         .await
         .unwrap();
     assert!(ct.windows(secret.len()).all(|window| window != secret.as_bytes()), "secret in plaintext");
-    let key = envvars::master_key().unwrap().unwrap();
+    let key = test_master_key().unwrap().unwrap();
     assert!(envvars::decrypt(&key, "totp:other", &nonce, &ct).is_err());
     assert!(envvars::decrypt(&[7_u8; 32], &format!("totp:{user}"), &nonce, &ct).is_err());
     let opened = envvars::decrypt(&key, &format!("totp:{user}"), &nonce, &ct).unwrap();
@@ -674,7 +674,6 @@ async fn pending_does_not_require_second_factor_and_active_does() {
 
 #[tokio::test]
 async fn backup_code_works_once_and_regenerating_invalidates_the_set() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -792,7 +791,6 @@ async fn hash_present(pool: &sqlx::PgPool, user: &str, code: &str) -> bool {
 
 #[tokio::test]
 async fn sign_up_verify_with_active_totp_requires_challenge() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -830,7 +828,6 @@ async fn sign_up_verify_with_active_totp_requires_challenge() {
 
 #[tokio::test]
 async fn without_method_enrollment_fails_and_active_factor_is_still_required() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -858,7 +855,6 @@ async fn without_method_enrollment_fails_and_active_factor_is_still_required() {
 
 #[tokio::test]
 async fn disabled_user_cannot_sign_in_and_origin_is_enforced() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -954,7 +950,6 @@ async fn age_sessions(pool: &sqlx::PgPool, user: &str) {
 
 #[tokio::test]
 async fn enrolling_needs_a_recent_sign_in_and_removing_does_not() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1000,7 +995,6 @@ async fn enrolling_needs_a_recent_sign_in_and_removing_does_not() {
 
 #[tokio::test]
 async fn sixth_failure_is_429_and_success_refunds_attempt() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password", "totp"]).await;
     let base = http_base(&server.url);
     let pool = server.pool();
@@ -1072,7 +1066,6 @@ async fn sixth_failure_is_429_and_success_refunds_attempt() {
 
 #[tokio::test]
 async fn sweep_deletes_expired_pending_and_unconsumed_challenges() {
-    let _env = env_lock().lock().await;
     let (_scene, server) = start_with(&["password"]).await;
     let pool = server.pool();
     let nonce = vec![1_u8; 12];

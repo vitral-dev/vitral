@@ -817,7 +817,7 @@ impl Evaluator {
     }
 }
 
-/// Configuration from the environment. `Ok(None)` if alerts are off.
+/// What the alerts do. The process reads it with [`from_env`]; a test may give the engine its own.
 pub struct Config {
     pub interval: Duration,
     pub repeat_secs: f64,
@@ -929,6 +929,7 @@ pub fn apply_overrides(rules: &mut [Rule], text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Configuration from the environment. `Ok(None)` if alerts are off.
 pub fn from_env() -> Result<Option<Config>, String> {
     if !on("VITRAL_ALERTS", false) {
         return Ok(None);
