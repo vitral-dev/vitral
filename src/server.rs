@@ -183,7 +183,7 @@ pub async fn serve(engine: Arc<Engine>, addr: &str) -> Result<Listener, String> 
         .route("/api", any(crate::http_api::handle))
         .route("/api/{*rest}", any(crate::http_api::handle))
         .route("/http/{*rest}", any(crate::http_routes::handle))
-        .merge(admin_routes())
+        .merge(admin_routes(&engine))
         .layer(axum::middleware::from_fn(track_http))
         .with_state(engine);
     let handle = tokio::spawn(async move {
@@ -198,8 +198,8 @@ pub async fn serve(engine: Arc<Engine>, addr: &str) -> Result<Listener, String> 
 
 /// `/admin/*` only exists with `VITRAL_ADMIN_TOKEN` (see `admin.rs`). `/admin/auth/*` is mounted
 /// from `auth_admin::ROUTES`.
-fn admin_routes() -> Router<Arc<Engine>> {
-    if !crate::admin::enabled() {
+fn admin_routes(engine: &Engine) -> Router<Arc<Engine>> {
+    if !crate::admin::enabled(engine) {
         return Router::new();
     }
     crate::auth_admin::mount(Router::new())

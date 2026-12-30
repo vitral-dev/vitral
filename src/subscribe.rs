@@ -161,10 +161,10 @@ enum Prepared {
 
 pub struct Engine {
     auth: AuthConfig,
-    /// Trusted proxies read at startup. Each `TestServer` sees the environment from its own boot.
-    auth_proxy: crate::auth_limits::TrustedProxy,
-    /// Client id, secret and redirect for Google, GitHub and Claude. Read at startup.
-    oauth: crate::auth_oauth::Settings,
+    /// Auth and admin settings (admin token, master key, proxies, OAuth…). Read once at startup.
+    auth_admin: crate::auth_config::AuthAdminConfig,
+    /// Keys of the user handles, derived from the master key.
+    handle_keys: crate::auth_admin::HandleKeys,
     pool: PgPool,
     /// Separate pool for the fanout (see `limits::fanout_limits`).
     fanout_pool: PgPool,
@@ -289,6 +289,24 @@ impl Engine {
         ext: crate::extwrites::Config,
         node: crate::node::runtime::NodeRuntime,
     ) -> Result<Arc<Self>, String> {
+        let auth_admin = crate::auth_config::AuthAdminConfig::from_env();
+        Self::boot_with_config(pool, scenes_dir, worker, file_root, access, source, ext, node, auth_admin).await
+    }
+
+    /// `boot_with_node` with the auth and admin settings as a parameter (the process reads them
+    /// from the environment here, once; tests pass their own).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn boot_with_config(
+        pool: PgPool,
+        scenes_dir: &Path,
+        worker: bool,
+        file_root: PathBuf,
+        access: crate::access::Mode,
+        source: crate::deploy::ScenesSource,
+        ext: crate::extwrites::Config,
+        node: crate::node::runtime::NodeRuntime,
+        auth_admin: crate::auth_config::AuthAdminConfig,
+    ) -> Result<Arc<Self>, String> {
         use crate::deploy::ScenesSource;
         std::fs::create_dir_all(&file_root)
             .map_err(|err| format!("file directory: {err}"))?;
@@ -305,7 +323,7 @@ impl Engine {
         let env = crate::envvars::load(&pool).await?;
         let mut auth = AuthConfig::load(scenes_dir)?;
         // Before any task: if the issuer fails, no stray writer or worker is left behind.
-        auth.activate_native(&pool).await?;
+        auth.activate_native(&pool, &auth_admin).await?;
         let mut boot_error = None;
         let (mut units, mut applied_at) = match source {
             // `SCENES_DIR` is the app unit alone.
@@ -423,13 +441,12 @@ impl Engine {
         // The hash of the live units list (in dir mode the app unit alone): the same `sha256` a
         // deploy of it stores.
         let deploys = crate::deploy::Tracker::new(source, &units, applied_at, boot_error);
-        let auth_proxy = crate::auth_limits::TrustedProxy::from_env();
-        let oauth = crate::auth_oauth::Settings::from_env();
-        oauth.note_closed(auth.has_method("google"), auth.has_method("github"), auth.has_method("claude"));
+        auth_admin.trusted_proxy.note_closed();
+        auth_admin.oauth.note_closed(auth.has_method("google"), auth.has_method("github"), auth.has_method("claude"));
         let engine = Arc::new(Self {
             auth,
-            auth_proxy,
-            oauth,
+            handle_keys: crate::auth_admin::HandleKeys::new(auth_admin.master_key.clone().ok().flatten()),
+            auth_admin,
             pool,
             query_pool,
             fanout_pool,
@@ -717,11 +734,20 @@ impl Engine {
     }
 
     pub fn auth_proxy(&self) -> &crate::auth_limits::TrustedProxy {
-        &self.auth_proxy
+        &self.auth_admin.trusted_proxy
     }
 
     pub fn oauth(&self) -> &crate::auth_oauth::Settings {
-        &self.oauth
+        &self.auth_admin.oauth
+    }
+
+    /// The auth and admin settings this engine started with.
+    pub fn auth_admin_config(&self) -> &crate::auth_config::AuthAdminConfig {
+        &self.auth_admin
+    }
+
+    pub(crate) fn handle_keys(&self) -> &crate::auth_admin::HandleKeys {
+        &self.handle_keys
     }
 
     /// `internalMutation` with a null identity and a hook in the same transaction.

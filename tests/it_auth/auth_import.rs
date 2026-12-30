@@ -421,21 +421,27 @@ async fn abort_lock_and_exit_codes() {
 async fn import_over_http() {
     let _env = env_lock().lock().await;
     let _guard = EnvGuard::take();
+    let body = file(&[json!({"userId": "usr_h", "verifiedEmails": ["h@x.test"]})]);
+
+    // The switch is read at startup: one engine without it and another with it.
+    let (_scene, closed) = start_native().await;
+    let (_, closed_key) = admin_key(&closed, "auth-console", "auth:admin").await;
+    let url = format!("{}/admin/auth/import?dryRun=true", http_base(&closed));
+    let off = send("POST", &url, Some(&closed_key), Some(body.clone()), &[]).await;
+    assert_eq!(off.status, 403, "{}", off.text);
+    assert_eq!(off.code(), "import_disabled");
+    closed.shutdown().await;
+
+    set_var("VITRAL_AUTH_IMPORT", "1");
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
     let (key_id, auth_key) = admin_key(&server, "auth-console", "auth:admin").await;
     let (_, write_key) = admin_key(&server, "editor", "data:write").await;
-    let body = file(&[json!({"userId": "usr_h", "verifiedEmails": ["h@x.test"]})]);
     let url = |query: &str| format!("{base}/admin/auth/import{query}");
     let send_import = |query: String, token: String, body: Vec<u8>| async move {
         send("POST", &query, Some(&token), Some(body), &[]).await
     };
-
-    let off = send_import(url("?dryRun=true"), auth_key.clone(), body.clone()).await;
-    assert_eq!(off.status, 403, "{}", off.text);
-    assert_eq!(off.code(), "import_disabled");
-    set_var("VITRAL_AUTH_IMPORT", "1");
 
     let scope = send_import(url("?dryRun=true"), write_key.clone(), body.clone()).await;
     assert_eq!(scope.status, 403);
@@ -503,6 +509,7 @@ const UNBLOCK_IMPORT_AUDIT: &str = "ALTER TABLE auth_audit DROP CONSTRAINT test_
 async fn failed_audit_is_flagged_in_report() {
     let _env = env_lock().lock().await;
     let _guard = EnvGuard::take();
+    set_var("VITRAL_AUTH_IMPORT", "1");
     let (_scene, server) = start_native().await;
     let base = http_base(&server);
     let pool = server.pool();
@@ -534,7 +541,6 @@ async fn failed_audit_is_flagged_in_report() {
     assert_eq!(serde_json::to_value(&mixed).unwrap()["auditWritten"], false);
 
     // Over HTTP: 200 with the report and the flag.
-    set_var("VITRAL_AUTH_IMPORT", "1");
     let body = file(&[json!({"userId": "usr_h1", "verifiedEmails": ["h1@x.test"]})]);
     let reply = send("POST", &format!("{base}/admin/auth/import?dryRun=false"), Some(ADMIN), Some(body), &[]).await;
     assert_eq!(reply.status, 200, "{}", reply.text);

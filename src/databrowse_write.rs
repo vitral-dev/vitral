@@ -151,19 +151,8 @@ pub struct EngineCapabilities {
     pub version: bool,
 }
 
-/// `1`, `true`, `on`, or `yes`, case-insensitive. Anything else is off.
-pub fn writes_enabled() -> bool {
-    match std::env::var("VITRAL_DATA_BROWSER_WRITES") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        ),
-        Err(_) => false,
-    }
-}
-
-pub fn engine_capabilities() -> EngineCapabilities {
-    let writes = writes_enabled();
+/// `writes` is the engine's `AuthAdminConfig::data_browser_writes`.
+pub fn engine_capabilities(writes: bool) -> EngineCapabilities {
     EngineCapabilities {
         writes,
         write_ops: if writes { WRITE_OP_KINDS.to_vec() } else { Vec::new() },
@@ -804,14 +793,12 @@ mod tests {
         let notes = write_target("notes", &registry);
         assert!(!notes.declared && !notes.has_vector_index);
         assert_eq!(WRITE_OP_KINDS.len(), 4);
-        let caps = engine_capabilities();
-        assert!(caps.version);
-        assert_eq!(caps.writes, writes_enabled());
-        if caps.writes {
-            assert_eq!(caps.write_ops, WRITE_OP_KINDS.to_vec());
-        } else {
-            assert!(caps.write_ops.is_empty());
-        }
+        let on = engine_capabilities(true);
+        assert!(on.version && on.writes);
+        assert_eq!(on.write_ops, WRITE_OP_KINDS.to_vec());
+        let off = engine_capabilities(false);
+        assert!(off.version && !off.writes);
+        assert!(off.write_ops.is_empty());
         assert!(tenant_id_ok("acme"));
         assert!(tenant_id_ok("a.b_c-d"));
         assert!(tenant_id_ok("--"));

@@ -406,7 +406,7 @@ pub async fn remove(
 
 async fn enroll_tx(engine: &Engine, user: &str) -> Result<Value, Box<Response>> {
     let secret = generate_secret();
-    let (nonce, ct) = seal(&secret, user)?;
+    let (nonce, ct) = seal(engine, &secret, user)?;
     let mut tx = engine.pool().begin().await.map_err(db_response)?;
     if auth_session::user_disabled(&mut *tx, user).await.map_err(db_response)? {
         return Err(bad(StatusCode::UNAUTHORIZED, "NOT_LOGGED_IN"));
@@ -428,7 +428,7 @@ async fn confirm_enroll(engine: &Engine, user: &str, code: &str) -> Result<Value
     if row.status != "pending" || row.past {
         return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE));
     }
-    let step = match totp_step(&row, user, code) {
+    let step = match totp_step(engine, &row, user, code) {
         Ok(step) => step,
         Err(ProofErr::Bad) => return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE)),
         Err(ProofErr::Internal) => return Err(internal()),
@@ -482,7 +482,7 @@ async fn verify_login_tx(
     if row.status != "active" {
         return Err(fail_login(engine, tx, Some(&user)).await);
     }
-    let held = match hold_proof(&mut tx, &row, &user, proof).await {
+    let held = match hold_proof(engine, &mut tx, &row, &user, proof).await {
         Ok(held) => held,
         Err(ProofErr::Bad) => return Err(fail_login(engine, tx, Some(&user)).await),
         Err(ProofErr::Internal) => return Err(internal()),
@@ -551,7 +551,7 @@ async fn verify_step_tx(engine: &Engine, user: &str, sid: &str, proof: &Proof) -
     if row.status != "active" {
         return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE));
     }
-    let held = match hold_proof(&mut tx, &row, user, proof).await {
+    let held = match hold_proof(engine, &mut tx, &row, user, proof).await {
         Ok(held) => held,
         Err(ProofErr::Bad) => return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE)),
         Err(ProofErr::Internal) => return Err(internal()),
@@ -597,7 +597,7 @@ async fn regenerate_tx(engine: &Engine, user: &str, code: &str) -> Result<Value,
     if row.status != "active" {
         return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE));
     }
-    let step = match totp_step(&row, user, code) {
+    let step = match totp_step(engine, &row, user, code) {
         Ok(step) => step,
         Err(ProofErr::Bad) => return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE)),
         Err(ProofErr::Internal) => return Err(internal()),
@@ -621,7 +621,7 @@ async fn remove_tx(engine: &Engine, user: &str, proof: &Proof) -> Result<Value, 
     if row.status != "active" {
         return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE));
     }
-    let held = match hold_proof(&mut tx, &row, user, proof).await {
+    let held = match hold_proof(engine, &mut tx, &row, user, proof).await {
         Ok(held) => held,
         Err(ProofErr::Bad) => return Err(bad(StatusCode::BAD_REQUEST, MSG_BAD_CODE)),
         Err(ProofErr::Internal) => return Err(internal()),
@@ -744,19 +744,20 @@ async fn lock_mfa(
     .map_err(db_response)
 }
 
-fn totp_step(row: &TotpRow, user: &str, code: &str) -> Result<i64, ProofErr> {
-    let raw = open_secret(user, &row.secret_nonce, &row.secret_ciphertext)?;
+fn totp_step(engine: &Engine, row: &TotpRow, user: &str, code: &str) -> Result<i64, ProofErr> {
+    let raw = open_secret(engine, user, &row.secret_nonce, &row.secret_ciphertext)?;
     accept_code(&raw, code, row.last_used_counter, unix_now()).ok_or(ProofErr::Bad)
 }
 
 async fn hold_proof(
+    engine: &Engine,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     row: &TotpRow,
     user: &str,
     proof: &Proof,
 ) -> Result<Held, ProofErr> {
     match proof {
-        Proof::Totp(code) => Ok(Held::Totp(totp_step(row, user, code)?)),
+        Proof::Totp(code) => Ok(Held::Totp(totp_step(engine, row, user, code)?)),
         Proof::Backup(code) => {
             let hash = auth_session::token_hash(code);
             let found: Option<i32> = sqlx::query_scalar(
@@ -1224,8 +1225,8 @@ fn internal() -> Box<Response> {
     bad(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-fn seal(secret: &str, user: &str) -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
-    let key = master_key()?;
+fn seal(engine: &Engine, secret: &str, user: &str) -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
+    let key = master_key(engine)?;
     let aad = format!("totp:{user}");
     crate::envvars::encrypt(&key, &aad, secret).map_err(|_| {
         eprintln!("vitral: auth totp: could not encrypt");
@@ -1233,8 +1234,8 @@ fn seal(secret: &str, user: &str) -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
     })
 }
 
-fn open_secret(user: &str, nonce: &[u8], ct: &[u8]) -> Result<Vec<u8>, ProofErr> {
-    let key = master_key().map_err(|_| ProofErr::Internal)?;
+fn open_secret(engine: &Engine, user: &str, nonce: &[u8], ct: &[u8]) -> Result<Vec<u8>, ProofErr> {
+    let key = master_key(engine).map_err(|_| ProofErr::Internal)?;
     let aad = format!("totp:{user}");
     let text = crate::envvars::decrypt(&key, &aad, nonce, ct).map_err(|_| {
         eprintln!("vitral: auth totp: could not decrypt");
@@ -1246,8 +1247,8 @@ fn open_secret(user: &str, nonce: &[u8], ct: &[u8]) -> Result<Vec<u8>, ProofErr>
     })
 }
 
-fn master_key() -> Result<[u8; 32], Box<Response>> {
-    match crate::envvars::master_key() {
+fn master_key(engine: &Engine) -> Result<[u8; 32], Box<Response>> {
+    match engine.auth_admin_config().master_key {
         Ok(Some(key)) => Ok(key),
         Ok(None) | Err(_) => {
             eprintln!("vitral: auth totp: missing the master key");

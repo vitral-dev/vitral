@@ -300,7 +300,11 @@ impl AuthConfig {
 
     /// Creates the issuer and the key the first time. Without `VITRAL_MASTER_KEY` native auth stays off
     /// and the process keeps going. A malformed master key has already failed in `envvars::load`.
-    pub async fn activate_native(&mut self, pool: &sqlx::PgPool) -> Result<(), String> {
+    pub async fn activate_native(
+        &mut self,
+        pool: &sqlx::PgPool,
+        config: &crate::auth_config::AuthAdminConfig,
+    ) -> Result<(), String> {
         let Some(app) = self.native_application_id.clone() else {
             if self.native_without_id {
                 eprintln!(
@@ -309,7 +313,7 @@ impl AuthConfig {
             }
             return Ok(());
         };
-        let master = match crate::envvars::master_key()? {
+        let master = match config.master_key.clone()? {
             Some(key) => key,
             None => {
                 eprintln!(
@@ -323,7 +327,7 @@ impl AuthConfig {
         eprintln!("vitral: native auth active (iss {}, kid {})", native.issuer(), native.kid());
         self.native = Some(native);
         if let Some(bot) = &self.bot_protection {
-            bot.warn_if_unusable();
+            bot.warn_if_unusable(config.bot_secret.as_deref());
         }
         Ok(())
     }

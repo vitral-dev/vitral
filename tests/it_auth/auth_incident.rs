@@ -12,6 +12,7 @@ use support::*;
 use vitral::access::Mode;
 use vitral::auth::AuthFail;
 use vitral::deploy::ScenesSource;
+use vitral::envvars;
 use vitral::harness::{self, TestServer, WsClient};
 use vitral::subscribe::Engine;
 
@@ -53,6 +54,39 @@ async fn jwks_kids(base: &str) -> Vec<String> {
 
 async fn stored_kids(pool: &sqlx::PgPool) -> Vec<String> {
     sqlx::query_scalar("SELECT kid FROM auth_signing_keys ORDER BY created_at").fetch_all(pool).await.unwrap()
+}
+
+/// `kid`, nonce and ciphertext of the current signing key.
+type StoredSecret = (String, Vec<u8>, Vec<u8>);
+
+async fn stored_secret(pool: &sqlx::PgPool) -> StoredSecret {
+    sqlx::query_as(
+        "SELECT kid, private_key_nonce, private_key_ciphertext FROM auth_signing_keys WHERE retired_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn store_secret(pool: &sqlx::PgPool, (kid, nonce, ciphertext): &StoredSecret) {
+    let done = sqlx::query(
+        "UPDATE auth_signing_keys SET private_key_nonce = $2, private_key_ciphertext = $3 WHERE kid = $1",
+    )
+    .bind(kid)
+    .bind(nonce)
+    .bind(ciphertext)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
+/// The same signing key, encrypted with another master key.
+fn reencrypted((kid, nonce, ciphertext): &StoredSecret, from: &str, to: &str) -> StoredSecret {
+    let key = |raw: &str| envvars::parse_key(raw).unwrap();
+    let pem = envvars::decrypt(&key(from), kid, nonce, ciphertext).unwrap();
+    let (nonce, ciphertext) = envvars::encrypt(&key(to), kid, &pem).unwrap();
+    (kid.clone(), nonce, ciphertext)
 }
 
 async fn open_sessions(pool: &sqlx::PgPool) -> i64 {
@@ -229,11 +263,19 @@ async fn emergency_rotation_refusals_change_nothing() {
     assert_eq!(send("POST", &url, None, Some(b"{}".to_vec()), &[]).await.status, 401);
     assert_eq!(post(&url, &auth_key, r#"{"dryRun":true}"#).await.status, 400);
     assert_eq!(get(&url, &auth_key).await.status, 405);
-    // A master key that cannot open the current key would leave a key nobody can read.
-    set_var("VITRAL_MASTER_KEY", WRONG_MASTER_KEY);
+    // A master key that cannot open the current key would leave a key nobody can read. The engine
+    // keeps the master key of its startup, so the stored key is the one that changes: it is
+    // encrypted with another master key, as another deployment on this database would leave it.
+    let original = stored_secret(pool).await;
+    let foreign = reencrypted(&original, TEST_MASTER_KEY, WRONG_MASTER_KEY);
+    store_secret(pool, &foreign).await;
     let wrong = post(&url, &auth_key, "{}").await;
     assert_eq!(wrong.status, 500, "{}", wrong.text);
-    assert!(!wrong.dump().contains(WRONG_MASTER_KEY));
+    assert!(!wrong.dump().contains(WRONG_MASTER_KEY) && !wrong.dump().contains(TEST_MASTER_KEY));
+    assert_eq!(stored_secret(pool).await, foreign, "the refused rotation touched the key");
+    store_secret(pool, &original).await;
+    // The CLI has no engine: it reads the environment.
+    set_var("VITRAL_MASTER_KEY", WRONG_MASTER_KEY);
     let err = vitral::auth::emergency_rotate_signing_key(pool).await.unwrap_err();
     assert!(err.contains("could not decrypt") && !err.contains(WRONG_MASTER_KEY), "{err}");
     set_master_key();

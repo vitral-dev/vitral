@@ -38,7 +38,7 @@ use crate::databrowse_write::{
     self, EngineCapabilities, TableAccess, WriteOp, WriteRequest, WriteResponse, WriteResult,
     already_exists, conflict_retry, engine_capabilities, immutable_field, protected_table,
     read_only_key, schema_violation, tenant_id_ok, validate_write, version_conflict, write_target,
-    writes_disabled, writes_enabled,
+    writes_disabled,
 };
 use crate::direct::{self, AuditStamp, DirectOp, WriteErr};
 use crate::registry::Registry;
@@ -2597,7 +2597,11 @@ async fn undeclared_table_exists(pool: &PgPool, table: &str) -> Result<bool, Bro
 }
 
 /// Catalog. Runs as the engine role: names and estimates, never rows.
-pub async fn query_tables(pool: &PgPool, registry: &Registry) -> Result<TablesResponse, BrowseFail> {
+pub async fn query_tables(
+    pool: &PgPool,
+    registry: &Registry,
+    capabilities: EngineCapabilities,
+) -> Result<TablesResponse, BrowseFail> {
     let browser = ready(pool, registry).await?;
     let (views, skipped) = planned_views(registry, browser.as_ref());
     let names = loose_names(pool).await?;
@@ -2661,7 +2665,7 @@ pub async fn query_tables(pool: &PgPool, registry: &Registry) -> Result<TablesRe
         tables,
         skipped: omit_hidden_skipped(skipped),
         server_time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        capabilities: engine_capabilities(),
+        capabilities,
     })
 }
 
@@ -3080,8 +3084,8 @@ impl DataCaller {
 /// Admin token or a live `vak_` with a data scope or `auth:admin`. The token is compared by SHA-256
 /// in constant time. The `vak_` is looked up by hash and the digest is compared the same way.
 /// A request that looks like a browser's, with a valid credential, is [`CallerFail::Forbidden`].
-pub async fn resolve_caller(pool: &PgPool, headers: &HeaderMap) -> Result<DataCaller, CallerFail> {
-    let admin = match crate::admin::allowed(headers) {
+pub async fn resolve_caller(engine: &Engine, headers: &HeaderMap) -> Result<DataCaller, CallerFail> {
+    let admin = match crate::admin::allowed(engine, headers) {
         Ok(()) => true,
         Err(response) if response.status() == StatusCode::UNAUTHORIZED => false,
         Err(_) => return Err(CallerFail::NotMounted),
@@ -3093,7 +3097,7 @@ pub async fn resolve_caller(pool: &PgPool, headers: &HeaderMap) -> Result<DataCa
         return Ok(DataCaller::AdminToken);
     }
     let presented = crate::admin::bearer_token(headers);
-    let key = match crate::adminkeys::authenticate(pool, presented).await {
+    let key = match crate::adminkeys::authenticate(engine.pool(), presented).await {
         Ok(key) => key,
         Err(crate::adminkeys::AuthError::Unauthorized) => return Err(CallerFail::Unauthorized),
         Err(crate::adminkeys::AuthError::Unavailable) => return Err(CallerFail::Unavailable),
@@ -3123,7 +3127,7 @@ impl FromRequestParts<Arc<Engine>> for DataCaller {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &Arc<Engine>) -> Result<Self, Self::Rejection> {
-        resolve_caller(state.pool(), &parts.headers).await.map_err(caller_rejection)
+        resolve_caller(state, &parts.headers).await.map_err(caller_rejection)
     }
 }
 
@@ -3223,14 +3227,15 @@ pub async fn http_tables(State(engine): State<Arc<Engine>>, headers: HeaderMap, 
     let registry = engine.registry_snapshot();
     // A data scope sees documents. `auth:admin` (or the admin token) also sees the
     // redacted view, and only when native auth is requested: without it the catalog stays as before.
+    let capabilities = engine_capabilities(engine.auth_admin_config().data_browser_writes);
     let outcome = if caller.allows_read() {
-        query_tables(engine.pool(), &registry).await
+        query_tables(engine.pool(), &registry, capabilities).await
     } else {
         Ok(TablesResponse {
             tables: Vec::new(),
             skipped: Vec::new(),
             server_time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            capabilities: engine_capabilities(),
+            capabilities,
         })
     };
     let outcome = outcome.map(|mut body| {
@@ -3302,7 +3307,7 @@ pub async fn http_rows(
     let registry = engine.registry_snapshot();
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
-        Ok(true) => crate::auth_redacted::rows(engine.pool(), &table, &req).await,
+        Ok(true) => crate::auth_redacted::rows(&engine, &table, &req).await,
         Ok(false) => query_rows(engine.pool(), &registry, &table, &req).await,
     };
     drop(permit);
@@ -3342,7 +3347,7 @@ pub async fn http_row(
     let registry = engine.registry_snapshot();
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
-        Ok(true) => crate::auth_redacted::row(engine.pool(), &table, &id).await,
+        Ok(true) => crate::auth_redacted::row(&engine, &table, &id).await,
         Ok(false) => query_row(engine.pool(), &registry, &table, &id).await,
     };
     drop(permit);
@@ -3396,7 +3401,7 @@ pub async fn http_count(
     let registry = engine.registry_snapshot();
     let outcome = match table_route(&engine, &caller, &table) {
         Err(err) => Err(BrowseFail::Api(err)),
-        Ok(true) => crate::auth_redacted::count(engine.pool(), &table, &req).await,
+        Ok(true) => crate::auth_redacted::count(&engine, &table, &req).await,
         Ok(false) => query_count(engine.pool(), &registry, &table, &req).await,
     };
     drop(permit);
@@ -3477,7 +3482,7 @@ pub async fn http_reveal(
             return error_response(&err);
         }
     };
-    let outcome = crate::auth_redacted::reveal(engine.pool(), &table, &value, caller.auth_actor()).await;
+    let outcome = crate::auth_redacted::reveal(&engine, &table, &value, caller.auth_actor()).await;
     drop(permit);
     match outcome {
         Ok(body) => {
@@ -3507,7 +3512,7 @@ pub async fn http_writes(
 ) -> Response {
     let started = Instant::now();
     let actor = actor_of(&headers);
-    if !writes_enabled() {
+    if !engine.auth_admin_config().data_browser_writes {
         log_request(&actor, &caller, &table, "sort=- filters=-", None, started, "writes_disabled");
         return error_response(&writes_disabled());
     }
@@ -5886,14 +5891,12 @@ mod tests {
                 "notes.auth_sessions: the name exceeds 63 bytes".to_string(),
             ]
         );
-        let caps = engine_capabilities();
-        assert!(caps.version);
-        assert_eq!(caps.writes, writes_enabled());
-        if caps.writes {
-            assert_eq!(caps.write_ops, crate::databrowse_write::WRITE_OP_KINDS.to_vec());
-        } else {
-            assert!(caps.write_ops.is_empty());
-        }
+        let on = engine_capabilities(true);
+        assert!(on.version && on.writes);
+        assert_eq!(on.write_ops, crate::databrowse_write::WRITE_OP_KINDS.to_vec());
+        let off = engine_capabilities(false);
+        assert!(off.version && !off.writes);
+        assert!(off.write_ops.is_empty());
     }
 
     #[test]

@@ -59,17 +59,23 @@ impl BotProtection {
     }
 
     /// One line at startup when it is on and cannot work.
-    pub(crate) fn warn_if_unusable(&self) {
-        if secret().is_none() {
+    pub(crate) fn warn_if_unusable(&self, secret: Option<&str>) {
+        if secret.is_none() {
             eprintln!(
                 "vitral: auth bot check: native.botProtection is on but {SECRET_VAR} is missing: sign-up and recovery are rejected"
             );
         }
     }
 
-    /// `token` is the request's `botToken`. `remote_ip` is the client's address only when a trusted
+    /// `secret` is the engine's `AuthAdminConfig::bot_secret`. `token` is the request's `botToken`.
+    /// `remote_ip` is the client's address only when a trusted
     /// proxy named it.
-    pub(crate) async fn check(&self, token: Option<&Value>, remote_ip: Option<IpAddr>) -> Result<(), BotFail> {
+    pub(crate) async fn check(
+        &self,
+        secret: Option<&str>,
+        token: Option<&Value>,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<(), BotFail> {
         let token = match token {
             None | Some(Value::Null) => return Err(BotFail::Required),
             Some(Value::String(token)) if token.is_empty() => return Err(BotFail::Required),
@@ -79,11 +85,11 @@ impl BotProtection {
         if token.len() > MAX_TOKEN_BYTES || token.chars().any(char::is_control) {
             return Err(BotFail::Rejected);
         }
-        let Some(secret) = secret() else {
+        let Some(secret) = secret else {
             eprintln!("vitral: auth bot check: {SECRET_VAR} is missing");
             return Err(BotFail::Unavailable);
         };
-        let answer = self.ask(&secret, token, remote_ip).await?;
+        let answer = self.ask(secret, token, remote_ip).await?;
         judge(&answer)
     }
 
@@ -161,10 +167,6 @@ fn unavailable(what: &'static str) -> BotFail {
     BotFail::Unavailable
 }
 
-fn secret() -> Option<String> {
-    std::env::var(SECRET_VAR).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
-}
-
 /// `success` decides. With `false`, a code that blames the secret or the verifier is an outage of
 /// the check, not a bad token.
 fn judge(answer: &Value) -> Result<(), BotFail> {
@@ -221,10 +223,12 @@ mod tests {
         // Nothing listens on port 1: reaching the network would be `Unavailable`.
         let bot = BotProtection { verify_url: "http://127.0.0.1:1/".into() };
         for missing in [None, Some(json!(null)), Some(json!(""))] {
-            assert_eq!(bot.check(missing.as_ref(), None).await, Err(BotFail::Required));
+            assert_eq!(bot.check(Some("secret"), missing.as_ref(), None).await, Err(BotFail::Required));
         }
         for bad in [json!(7), json!({"a": 1}), json!("a\nb"), json!("x".repeat(MAX_TOKEN_BYTES + 1))] {
-            assert_eq!(bot.check(Some(&bad), None).await, Err(BotFail::Rejected));
+            assert_eq!(bot.check(Some("secret"), Some(&bad), None).await, Err(BotFail::Rejected));
         }
+        // Without the secret a good-looking token is not sent either.
+        assert_eq!(bot.check(None, Some(&json!("token")), None).await, Err(BotFail::Unavailable));
     }
 }
