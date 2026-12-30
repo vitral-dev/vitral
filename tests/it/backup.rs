@@ -8,6 +8,8 @@ use vitral::backup::{self, Config, S3, Target};
 use vitral::harness::{self, TestServer, WsClient};
 use serde_json::json;
 
+use super::common::wait_until;
+
 fn tools() -> bool {
     let ok = std::process::Command::new("pg_dump").arg("--version").output().is_ok_and(|o| o.status.success());
     if !ok {
@@ -299,8 +301,16 @@ async fn uploads_to_s3_prunes_and_restores_from_s3() {
     let target = Target::of(server.pool(), &url, &server.file_root).await.unwrap();
     let mut names = Vec::new();
     for _ in 0..3 {
+        // Names carry the second: a second backup in the same one would only add a suffix to the
+        // first name, and the check below looks for that name.
+        if let Some(last) = names.last() {
+            let format = "vitral-%Y%m%dT%H%M%SZ";
+            wait_until("the last backup's second is over", || async {
+                chrono::Utc::now().format(format).to_string() != *last
+            })
+            .await;
+        }
         names.push(backup::run(server.pool(), &target, &cfg).await.unwrap().name);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
     }
     // keep = 2, locally and in S3.
     assert_eq!(backup::list_local(&cfg).unwrap().len(), 2);

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use vitral::access::Mode;
 use vitral::deploy::ScenesSource;
 use vitral::extwrites::Config;
@@ -14,6 +14,7 @@ use vitral::harness::{self, TestServer, WsClient};
 use vitral::metrics::{Counter, counter};
 use vitral::subscribe::Engine;
 
+use super::common::wait_until;
 use super::external_writes::{WAIT, count, dir, ext_commits, ids, quiesce, raw, run, start, wait_ids};
 
 /// `INSERT` of one `items` document (the table has an index and a search index).
@@ -46,6 +47,38 @@ async fn wait_count(pool: &PgPool, sql: &str, want: i64) {
             "{sql}: wanted {want}, got {got}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Announces a change to `notes` (it must be captured; it has nothing derived, so nothing is rebuilt)
+/// for a tenant nobody reads, and waits until the reconciler's cursor is past it. Numbers follow the
+/// order of the commits: every earlier commit was in reach of that pass or of one before it. Once
+/// per server.
+async fn fence(pool: &PgPool, psql: &mut PgConnection) {
+    run(psql, "SELECT vitral_ext_hint('notes', 'fence')").await;
+    let passed = "SELECT count(*) FROM ext_reconcile_state WHERE cursor >= \
+                  (SELECT num FROM commits WHERE origin = 'ext-hint' AND tenants = '{fence}')";
+    wait_count(pool, passed, 1).await;
+}
+
+/// Waits until the reconciler has made a whole pass that found nothing to do. A pass like that
+/// renews `scanned_at` when it is over a minute old. The first round may be served by a pass that
+/// was already running; the second one starts after it.
+async fn idle_pass(pool: &PgPool) {
+    for _ in 0..2 {
+        sqlx::query("UPDATE ext_reconcile_state SET scanned_at = now() - interval '2 minutes'")
+            .execute(pool)
+            .await
+            .unwrap();
+        wait_until("the reconciler made a pass", || async {
+            count(
+                pool,
+                "SELECT count(*) FROM ext_reconcile_state WHERE scanned_at > now() - interval '1 minute'",
+            )
+            .await
+                == 1
+        })
+        .await;
     }
 }
 
@@ -103,7 +136,8 @@ async fn boot_second(server: &TestServer, ext: Config) -> std::sync::Arc<Engine>
 
 #[tokio::test]
 async fn raw_writes_keep_the_index_current_and_a_with_index_query_converges() {
-    let server = start("items").await;
+    // `notes` is only for the fence at the end.
+    let server = start("items,notes").await;
     let pool = server.pool();
     let c = WsClient::connect(&server.url).await.unwrap();
     assert!(ids(&sub(&c, "x", "itemsByKind", json!({"tenantId": "A", "kind": "x"})).await).is_empty());
@@ -145,7 +179,8 @@ async fn raw_writes_keep_the_index_current_and_a_with_index_query_converges() {
     wait_count(pool, CURSOR_AT_NEWEST, 1).await;
     let settled = reconcile_commits(pool).await;
     assert!(settled >= 3, "one per statement at least: {settled}");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    fence(pool, &mut psql).await;
+    quiesce(&server, &c).await;
     assert_eq!(reconcile_commits(pool).await, settled);
 
     // Tenant B read nothing of tenant A's: no re-run, from either commit.
@@ -300,7 +335,7 @@ async fn a_document_that_keeps_failing_is_quarantined_and_the_others_carry_on() 
     // It stays quiet: the cursor is at the newest commit and nothing retries the document.
     let attempts = count(pool, "SELECT attempts::bigint FROM ext_reconcile_skipped").await;
     assert_eq!(attempts, 3, "one count per pass, none extra for the pass that quarantined it");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    idle_pass(pool).await;
     assert_eq!(
         count(pool, "SELECT attempts::bigint FROM ext_reconcile_skipped").await,
         attempts
@@ -631,6 +666,8 @@ async fn only_one_engine_reconciles_a_schema_and_another_takes_over() {
     let pool = server.pool();
     wait_leader(pool, server.schema(), 1).await;
     let second = boot_second(&server, Config::parse("items").unwrap()).await;
+    // The second engine asks for the lock when it starts and then every second. A refused request
+    // leaves nothing to wait for, so this spans a few of them by the wall clock.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(leader_locks(pool, server.schema()).await, 1, "still one");
 
@@ -671,8 +708,8 @@ async fn engine_writes_and_tables_without_derived_data_are_left_alone() {
          ('notes', 'n1', 'A', '{\"id\":\"n1\",\"tenantId\":\"A\"}', 1)",
     )
     .await;
+    // Both commits are behind the cursor, and a pass announces what it did before it moves it.
     wait_count(pool, CURSOR_AT_NEWEST, 1).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(ext_commits(pool).await, 1);
     assert_eq!(reconcile_commits(pool).await, 0, "nothing was announced");
     assert_eq!(count(pool, ENTRIES).await, 1, "the engine's own entry, untouched");
@@ -687,6 +724,8 @@ async fn engine_writes_and_tables_without_derived_data_are_left_alone() {
 async fn with_the_feature_off_nothing_reconciles() {
     let server = TestServer::start_ext(&dir(), Config::off()).await.unwrap();
     let pool = server.pool();
+    // No task runs with the feature off, so there is no event to wait for, here or below: both
+    // waits span more than the reconciler's poll (a second), by the wall clock.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(leader_locks(pool, server.schema()).await, 0);
     let state: Option<String> = sqlx::query_scalar("SELECT to_regclass('ext_reconcile_state')::text")

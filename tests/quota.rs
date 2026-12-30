@@ -6,6 +6,8 @@ use std::time::Duration;
 use vitral::harness::{self, TestServer, WsClient};
 use serde_json::{Value, json};
 
+mod common;
+
 fn write_limits(dir: &std::path::Path, per_sec: f64, burst: u32) {
     let limits = json!({
         "default": { "mutationsPerSec": 1000, "mutationsBurst": 1000 },
@@ -259,8 +261,16 @@ async fn per_tenant_limits() {
 
     // limits.json is reloaded: with the old rate (0.01/s, burst 2, already spent) not a single one would pass;
     // with the new one, 5 in a row pass without a restart.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    write_limits(&dir, 1000.0, 50);
+    // The reload looks at the modification time, so the new file needs a different one (on a file
+    // system with coarse timestamps the first write may not get it).
+    let file = dir.join("limits.json");
+    let modified = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = modified();
+    common::wait_until("limits.json has a new modification time", || async {
+        write_limits(&dir, 1000.0, 50);
+        modified() != before
+    })
+    .await;
     let mut ok = false;
     'wait: for i in 0..60 {
         tokio::time::sleep(Duration::from_millis(250)).await;
